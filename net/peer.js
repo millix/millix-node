@@ -210,7 +210,7 @@ class Peer {
             });
 
             if (nodes.length === 0) {
-                return;
+                return resolve();
             }
 
             nodes.push({
@@ -250,6 +250,7 @@ class Peer {
                     }
                 });
             }
+            resolve();
         });
     }
 
