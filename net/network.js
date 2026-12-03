@@ -390,7 +390,7 @@ class Network {
     }
 
     _doHandshake(ws, isInboundConnection) {
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             let node;
 
             let url = config.WEBSOCKET_PROTOCOL + this.nodePublicIp + ':' + config.NODE_PORT;
@@ -420,7 +420,7 @@ class Network {
                 catch (e) {
                     console.log('[network warn]: cannot get node identity.' + e.message);
                     ws.terminate();
-                    return;
+                    return reject('cannot_get_node_identity');
                 }
 
                 database.getRepository('node')
