@@ -625,7 +625,7 @@ class Wallet {
                       }
                   }
                   else {
-                      /* the smallest outputs first, the rest made up with the least change, and no dust: a remainder too small for change is paid into the fee (output-selection.js) */
+                      /* the fewest outputs that pay it, of those the least change; a remainder under WALLET_TRANSACTION_CHANGE_MIN goes into the fee (output-selection.js) */
                       const selection = selectOutputs(outputs, transactionAmount, {
                           inputMax : config.TRANSACTION_INPUT_MAX,
                           changeMin: config.WALLET_TRANSACTION_CHANGE_MIN,
