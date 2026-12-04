@@ -8,8 +8,9 @@ import walletUtils from '../core/wallet/wallet-utils';
 import {findChosenOutputs, selectOutputs} from '../core/wallet/output-selection';
 import {stubRepositories} from './helper';
 
-// which unspent outputs pay a transaction: the least change, never dust, at
-// most TRANSACTION_INPUT_MAX inputs; and the outputs a sender names
+// which unspent outputs pay a transaction: the smallest first, the rest made
+// up with the least change, never dust, at most TRANSACTION_INPUT_MAX inputs;
+// and the outputs a sender names
 
 const OPTIONS = {
     inputMax : 128,
@@ -25,17 +26,18 @@ const amounts = selection => _.sortBy(selection.output_list.map(o => o.amount));
 const sum     = selection => _.sum(selection.output_list.map(o => o.amount));
 
 describe('the output selection', () => {
-    test('an exact combination is spent whole: no change, nothing extra in the fee', () => {
+    test('the smallest outputs first, the rest made up exactly: no change, nothing extra in the fee', () => {
         const selection = selectOutputs(outputs([70000, 50000, 30000, 20000, 5000]), 55000, OPTIONS);
-        assert.deepEqual(amounts(selection), [5000, 50000]);
+        assert.deepEqual(amounts(selection), [5000, 20000, 30000]);
         assert.equal(selection.change, 0);
         assert.equal(selection.fee_extra, 0);
     });
 
-    test('of the combinations that cover it, the one that leaves the least', () => {
-        // smallest first would spend 10k, 20k, 30k and 40k and leave 9,000 as change; 61k and 30k pay it exactly
+    test('one small output fewer when that pays it without change', () => {
+        // smallest first spends 10k, 20k, 30k and 40k and makes 9,000 of change (four outputs gone, one made);
+        // 10k, 20k and 61k pay it exactly (three gone, none made) and leave nothing pending
         const selection = selectOutputs(outputs([61000, 50000, 40000, 30000, 20000, 10000]), 91000, OPTIONS);
-        assert.deepEqual(amounts(selection), [30000, 61000]);
+        assert.deepEqual(amounts(selection), [10000, 20000, 61000]);
         assert.equal(selection.change, 0);
     });
 
@@ -65,6 +67,16 @@ describe('the output selection', () => {
         assert.ok(selection.output_list.length <= OPTIONS.inputMax);
         assert.ok(selection.change === 0 || selection.change >= OPTIONS.changeMin);
         assert.equal(sum(selection), 2001000 + selection.change + selection.fee_extra);
+        // and it spends small outputs too: the smallest of the wallet goes, and more inputs than the fewest largest would need (83)
+        assert.ok(selection.output_list.some(o => o.amount === _.min(list.map(o => o.amount))));
+        assert.ok(selection.output_list.length > 83, `${selection.output_list.length} inputs`);
+    });
+
+    test('a small payment from many small outputs spends only what covers it, not every small output', () => {
+        const list      = outputs(_.times(500, i => 5000 + i));
+        const selection = selectOutputs(list, 20000, OPTIONS);
+        assert.ok(selection.output_list.length <= 4);
+        assert.ok(selection.change === 0 || selection.change >= OPTIONS.changeMin);
     });
 
     test('the search stops at its bound and still answers', () => {
@@ -200,9 +212,17 @@ describe('the wallet\'s send', () => {
         Object.assign(wallet, saved);
     });
 
-    test('spends the combination that leaves the least change, not the smallest outputs first', async() => {
-        await send([1000, 2000, 3000, 50000, 99000].map(freeOutput), 49000);   // 49,000 and the 1,000 fee: 50,000 exactly
-        assert.deepEqual(signed.srcInputs.map(i => i.amount), [50000]);
+    test('spends the smallest outputs first and makes up the rest with the least change', async() => {
+        // 49,000 and the 1,000 fee: 1k, 2k and 3k first, then 50k of 50k and 99k; 6,000 back as change
+        await send([1000, 2000, 3000, 50000, 99000].map(freeOutput), 49000);
+        assert.deepEqual(_.sortBy(signed.srcInputs.map(i => i.amount)), [1000, 2000, 3000, 50000]);
+        assert.equal(signed.dstOutputs[1].amount, 6000);
+        assert.equal(signed.outputFee.amount, 1000);
+    });
+
+    test('pays exactly without change when that spends as many outputs', async() => {
+        await send([1000, 2000, 47000, 60000].map(freeOutput), 49000);
+        assert.deepEqual(_.sortBy(signed.srcInputs.map(i => i.amount)), [1000, 2000, 47000]);
         assert.equal(signed.dstOutputs.length, 1, 'no change output');
         assert.equal(signed.outputFee.amount, 1000);
     });
