@@ -1,4 +1,5 @@
 import walletUtils from './wallet-utils';
+import {selectOutputs} from './output-selection';
 import walletSync from './wallet-sync';
 import walletTransactionConsensus from './wallet-transaction-consensus';
 import database from '../../database/database';
@@ -599,36 +600,55 @@ class Wallet {
                   }
                   outputs = _.orderBy(outputs, ['amount'], ['asc']);
 
-                  const transactionAmount   = _.sum(_.map(dstOutputs, o => o.amount)) + outputFee.amount;
-                  let remainingAmount       = transactionAmount;
-                  const outputsToUse        = [];
-                  const privateKeyMap       = {};
-                  const addressAttributeMap = {};
-
-                  for (let i = 0; i < outputs.length && remainingAmount > 0; i++) {
-
-                      if (i === config.TRANSACTION_INPUT_MAX) { /* we cannot add more inputs and still we did not aggregate the required amount for the transaction */
-                          return Promise.reject({
-                              error: 'transaction_input_max_error',
-                              data : {amount_max: transactionAmount - remainingAmount}
-                          });
+                  const transactionAmount = _.sum(_.map(dstOutputs, o => o.amount)) + outputFee.amount;
+                  let outputsToUse;
+                  if (srcOutputs) {
+                      /* the caller named the outputs: spend them smallest first until the amount is covered */
+                      outputsToUse        = [];
+                      let remainingAmount = transactionAmount;
+                      for (let i = 0; i < outputs.length && remainingAmount > 0; i++) {
+                          if (i === config.TRANSACTION_INPUT_MAX) { /* we cannot add more inputs and still we did not aggregate the required amount for the transaction */
+                              return Promise.reject({
+                                  error: 'transaction_input_max_error',
+                                  data : {amount_max: transactionAmount - remainingAmount}
+                              });
+                          }
+                          remainingAmount -= outputs[i].amount;
+                          outputsToUse.push(outputs[i]);
                       }
 
-                      let output                               = outputs[i];
-                      remainingAmount -= output.amount;
-                      const extendedPrivateKey                 = this.getActiveWalletKey(this.getDefaultActiveWallet());
+                      if (remainingAmount > 0) {
+                          return Promise.reject({
+                              error: 'insufficient_balance',
+                              data : {balance_stable: transactionAmount - remainingAmount}
+                          });
+                      }
+                  }
+                  else {
+                      /* the fewest outputs that pay it, of those the least change; a remainder under WALLET_TRANSACTION_CHANGE_MIN goes into the fee (output-selection.js) */
+                      const selection = selectOutputs(outputs, transactionAmount, {
+                          inputMax : config.TRANSACTION_INPUT_MAX,
+                          changeMin: config.WALLET_TRANSACTION_CHANGE_MIN,
+                          tryMax   : config.WALLET_TRANSACTION_SELECTION_TRY_MAX
+                      });
+                      outputsToUse    = selection.output_list;
+                      if (selection.fee_extra > 0) {
+                          outputFee = {
+                              ...outputFee,
+                              amount: outputFee.amount + selection.fee_extra
+                          };
+                      }
+                  }
+
+                  const privateKeyMap       = {};
+                  const addressAttributeMap = {};
+                  const extendedPrivateKey  = this.getActiveWalletKey(this.getDefaultActiveWallet());
+                  for (const output of outputsToUse) {
                       const privateKeyBuf                      = walletUtils.derivePrivateKey(extendedPrivateKey, 0, output.address_position);
                       privateKeyMap[output.address_base]       = privateKeyBuf.toString('hex');
                       addressAttributeMap[output.address_base] = output.address_attribute;
-                      outputsToUse.push(output);
                   }
 
-                  if (remainingAmount > 0) {
-                      return Promise.reject({
-                          error: 'insufficient_balance',
-                          data : {balance_stable: transactionAmount - remainingAmount}
-                      });
-                  }
                   let keyMap      = {
                       'transaction_id'  : 'output_transaction_id',
                       'transaction_date': 'output_transaction_date',
