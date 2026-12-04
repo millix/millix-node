@@ -878,6 +878,8 @@ export const TRANSACTION_INPUT_MAX                             = 128;
 export const TRANSACTION_OUTPUT_MAX                            = 128;
 export const TRANSACTION_PARENT_MAX                            = 16;
 export const TRANSACTION_SIGNATURE_MAX                         = 128;
+export const WALLET_TRANSACTION_CHANGE_MIN                      = TRANSACTION_FEE_DEFAULT; /* change smaller than this is not made: it goes into the fee */
+export const WALLET_TRANSACTION_SELECTION_TRY_MAX               = 100000; /* the most steps the output selection searches */
 export const TRANSACTION_CLOCK_SKEW_TOLERANCE                  = 10;
 export const TRANSACTION_PROGRESSIVE_SYNC_TIMESPAN             = 60;
 export const TRANSACTION_OUTPUT_REFRESH_OLDER_THAN             = 10;
@@ -1259,6 +1261,8 @@ export default {
     TRANSACTION_OUTPUT_MAX,
     TRANSACTION_PARENT_MAX,
     TRANSACTION_SIGNATURE_MAX,
+    WALLET_TRANSACTION_CHANGE_MIN,
+    WALLET_TRANSACTION_SELECTION_TRY_MAX,
     TRANSACTION_RETRY_SYNC_MAX,
     TRANSACTION_CLOCK_SKEW_TOLERANCE,
     TRANSACTION_PROGRESSIVE_SYNC_TIMESPAN,
