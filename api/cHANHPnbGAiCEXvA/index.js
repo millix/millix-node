@@ -18,8 +18,9 @@ class _cHANHPnbGAiCEXvA extends Endpoint {
      * @param req (p0: address_key_identifier<require>, p1: is_stable (1
      *     stable, 0 pending, empty both), p2: offset=0, p3: record_limit=20
      *     (at most 1000), p4: order_by="transaction_date desc"
-     *     (transaction_date or amount; asc or desc), p5: search (the start of
-     *     a transaction id or an amount))
+     *     (transaction_date, amount or stable_date, a pending output the
+     *     latest; asc or desc), p5: search (the start of a transaction id or
+     *     an amount))
      * @param res
      */
     handler(app, req, res) {
@@ -35,7 +36,7 @@ class _cHANHPnbGAiCEXvA extends Endpoint {
         if (page.error || !order) {
             return res.status(400).send({
                 api_status : 'fail',
-                api_message: page.error || 'p4<order_by> must be transaction_date or amount, then asc or desc'
+                api_message: page.error || 'p4<order_by> must be transaction_date, amount or stable_date, then asc or desc'
             });
         }
         const stable = String(parameters.p1 ?? '');

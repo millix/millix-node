@@ -15,7 +15,8 @@ const ORDER_COLUMNS = {
     },
     unspent    : {
         transaction_date: ['transaction_date'],
-        amount          : ['amount']
+        amount          : ['amount'],
+        stable_date     : ['stable_at']
     }
 };
 
@@ -178,7 +179,8 @@ export function unspentOutputQuery(key, {isStable = null, search = {}} = {}) {
         where.push(any.length ? `(${any.join(' OR ')})` : '0');
     }
     return {
-        sql: `SELECT {columns} FROM (SELECT o.transaction_id, o.output_position, o.shard_id, o.address, o.address_key_identifier, o.amount, o.is_stable, o.stable_date, o.is_double_spend, t.transaction_date
+        sql: `SELECT {columns} FROM (SELECT o.transaction_id, o.output_position, o.shard_id, o.address, o.address_key_identifier, o.amount, o.is_stable, o.stable_date, o.is_double_spend, t.transaction_date,
+                COALESCE(o.stable_date, 9007199254740991) AS stable_at
             FROM transaction_output o JOIN \`transaction\` t ON t.transaction_id = o.transaction_id WHERE ${where.join(' AND ')})`,
         parameters
     };

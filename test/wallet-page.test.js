@@ -36,8 +36,8 @@ async function add(db, id, date, {inputs = [], outputs = [], status = 1}) {
             [id, 'shard', i, `${input.key}0a0${input.key}`, input.key, input.double ? 1 : 0, status]);
     }
     for (const [i, output] of outputs.entries()) {
-        await run(db, 'INSERT INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier, amount, is_stable, is_spent, status) VALUES (?,?,?,?,?,?,?,?,?)',
-            [id, 'shard', output.position ?? i, `${output.key}0a0${output.key}`, output.key, output.amount, output.stable === false ? 0 : 1, output.spent ? 1 : 0, status]);
+        await run(db, 'INSERT INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier, amount, is_stable, stable_date, is_spent, status) VALUES (?,?,?,?,?,?,?,?,?,?)',
+            [id, 'shard', output.position ?? i, `${output.key}0a0${output.key}`, output.key, output.amount, output.stable === false ? 0 : 1, output.stable === false ? null : date + 60, output.spent ? 1 : 0, status]);
     }
 }
 
@@ -209,6 +209,13 @@ describe('list_unspent_output_page', () => {
             amounts.push(...(await ask(unspentPage, {p0: KEY, p2: offset, p3: 8, p4: 'amount desc'})).body.transaction_output_list.map(o => o.amount));
         }
         assert.deepEqual(amounts, _.orderBy(unspent().map(o => o.amount), [], ['desc']));
+    });
+
+    test('by stable date, a pending output the latest', async() => {
+        const {body} = await ask(unspentPage, {p0: KEY, p3: 1000, p4: 'stable_date desc'});
+        const pending = unspent().filter(o => !o.stable).length;
+        assert.ok(body.transaction_output_list.slice(0, pending).every(o => o.is_stable === 0));
+        assert.ok(body.transaction_output_list.slice(pending).every(o => o.is_stable === 1));
     });
 
     test('a search by amount', async() => {
