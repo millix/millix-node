@@ -240,18 +240,19 @@ export default class Transaction {
     }
 
     getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList) {
-        const params = [addressKeyIdentifier].concat(excludeTransactionIDList);
-        return new Promise(resolve => {
-            this.database.all(/* get transaction by wallet output */
-                'SELECT DISTINCT `transaction`.* FROM `transaction` ' +
-                'INNER JOIN transaction_output ON transaction_output.transaction_id = `transaction`.transaction_id ' +
-                'WHERE transaction_output.address_key_identifier = ?1 ' + (excludeTransactionIDList && excludeTransactionIDList.length > 0 ? 'AND `transaction`.transaction_id NOT IN (' + excludeTransactionIDList.map((_, idx) => `?${idx + 2}`).join(',') + ')' : '') + 'AND transaction_output.is_stable = 0 LIMIT 100',
-                params, (err, rows) => {
-                    if (err) {
-                        console.log('[database] error', err);
-                    }
-                    resolve(rows || []);
-                });
+        return new Promise((resolve, reject) => {
+            this.database.all(`SELECT DISTINCT t.*
+                               FROM \`transaction\` t
+                               INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id
+                               WHERE o.address_key_identifier = ? AND o.is_stable = 0
+                                 AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
+                               ORDER BY t.transaction_date ASC, t.transaction_id ASC
+                               LIMIT 1`, [addressKeyIdentifier, JSON.stringify(excludeTransactionIDList || [])], (err, rows) => {
+                if (err) {
+                    return reject(err);
+                }
+                resolve(rows);
+            });
         });
     }
 
@@ -2004,29 +2005,28 @@ export default class Transaction {
     }
 
     findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
-        return new Promise((resolve, reject) => {
-            const insertDate      = Math.floor(Date.now() / 1000) - 30;
-            let unstableDateStart = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
-            unstableDateStart     = Math.floor(unstableDateStart / 1000);
-            let sql, params;
-            if (!returnHibernatedTransactions) {
-                sql    = 'SELECT DISTINCT `transaction`.* FROM `transaction` INNER JOIN  transaction_output ON `transaction`.transaction_id = transaction_output.transaction_id WHERE (`transaction`.transaction_date > ? OR ' + hasUnboundSignerSQL('`transaction`.transaction_id') + ') AND `transaction`.create_date < ? AND `transaction`.is_stable = 0 ' + (excludeTransactionIDList && excludeTransactionIDList.length > 0 ? 'AND `transaction`.transaction_id NOT IN (' + excludeTransactionIDList.map(() => '?').join(',') + ')' : '') + ' AND `transaction`.status != 3 ORDER BY transaction_date DESC LIMIT ' + config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX;
-                params = [
-                    unstableDateStart,
-                    insertDate
-                ].concat(excludeTransactionIDList);
-            }
-            else {
-                sql    = 'SELECT DISTINCT `transaction`.* FROM `transaction` INNER JOIN  transaction_output ON `transaction`.transaction_id = transaction_output.transaction_id WHERE `transaction`.create_date < ? AND `transaction`.is_stable = 0 ' + (excludeTransactionIDList && excludeTransactionIDList.length > 0 ? 'AND `transaction`.transaction_id NOT IN (' + excludeTransactionIDList.map(() => '?').join(',') + ')' : '') + ' AND `transaction`.status != 3 ORDER BY transaction_date DESC LIMIT ' + config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX;
-                params = [insertDate].concat(excludeTransactionIDList);
-            }
+        const insertDate = Math.floor(Date.now() / 1000) - 30;
+        const params = [insertDate, JSON.stringify(excludeTransactionIDList || [])];
+        let expirationFilter = '';
+        if (!returnHibernatedTransactions) {
+            const unstableDateStart = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
+            expirationFilter = `AND (t.transaction_date > ? OR ${hasUnboundSignerSQL('t.transaction_id')})`;
+            params.push(Math.floor(unstableDateStart / 1000));
+        }
 
-            this.database.all(sql, params, (err, rows) => {
+        return new Promise((resolve, reject) => {
+            this.database.all(`SELECT t.*
+                               FROM \`transaction\` t
+                               WHERE t.create_date < ? AND t.is_stable = 0 AND t.status != 3
+                                 AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)
+                                 AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
+                                 ${expirationFilter}
+                               ORDER BY t.transaction_date ASC, t.transaction_id ASC
+                               LIMIT 1`, params, (err, rows) => {
                 if (err) {
-                    console.log(err);
                     return reject(err);
                 }
-                return resolve(rows);
+                resolve(rows);
             });
         });
     }

@@ -188,7 +188,7 @@ test('concurrent calls keep their reservations when an active round finishes dur
     assert.equal(consensus.isRunningValidationForWalletTransaction(), false);
 });
 
-test('empty selection, retry deferral, and selection failure release the reservation', {timeout: 5000}, async t => {
+test('empty selection, late eligibility changes, and selection failure release the reservation', {timeout: 5000}, async t => {
     const {consensus, reads, rounds} = setup(t);
     consensus._lastTransactionValidatedTimestamp = Date.now();
     const empty = consensus.doValidateTransaction();
@@ -197,10 +197,16 @@ test('empty selection, retry deferral, and selection failure release the reserva
     assertSlots(consensus, 0, 0);
     assert.equal(consensus._lastTransactionValidatedTimestamp, undefined);
 
-    consensus.getRetryTransactionList().deferred = Date.now() + 60000;
     const retry = consensus.doValidateTransaction();
+    consensus.getRetryTransactionList().deferred = Date.now() + 60000;
     await select(reads[1], 'deferred');
     await retry;
+    assertSlots(consensus, 0, 0);
+
+    const rejected = consensus.doValidateTransaction();
+    consensus.getRejectedTransactionList().add('rejected');
+    await select(reads[2], 'rejected');
+    await rejected;
     assertSlots(consensus, 0, 0);
     assert.equal(rounds.length, 0);
 
@@ -212,7 +218,7 @@ test('empty selection, retry deferral, and selection failure release the reserva
     assertSlots(consensus, 0, 0);
 
     const resumed = consensus.doValidateTransaction();
-    await select(reads[2], 'ready');
+    await select(reads[3], 'ready');
     assertSlots(consensus, 1, 0);
     rounds[0].reject(new Error('round ended'));
     await resumed;

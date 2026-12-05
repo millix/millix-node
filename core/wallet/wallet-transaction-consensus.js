@@ -1414,86 +1414,101 @@ export class WalletTransactionConsensus {
         return this._getActiveConsensusRoundTransactionIDs().length;
     }
 
-    async _selectPendingTransaction(reservations) {
-        const consensusRoundState  = this._consensusRoundState;
-        let excludeTransactionList = Array.from(this._transactionValidationRejected);
-        if (excludeTransactionList.length > 900) { //max sqlite parameters are 999
-            excludeTransactionList = _.sample(excludeTransactionList, 900);
+    _getPendingTransactionExclusions() {
+        const now = Date.now();
+        const excluded = new Set([...this._transactionValidationRejected, ...Object.keys(this._consensusRoundState)]);
+        for (const [transactionID, retryAt] of Object.entries(this._transactionRetryValidation)) {
+            if (retryAt > now) {
+                excluded.add(transactionID);
+            }
         }
+        return Array.from(excluded);
+    }
+
+    async _readPendingTransactionShards(readShard) {
+        let failure;
+        const rows = await database.applyShards(async shardID => {
+            try {
+                return await readShard(database.getRepository('transaction', shardID));
+            }
+            catch (error) {
+                // applyShards normally treats a failed shard as an empty result.
+                failure ??= new Error(`Pending transaction query failed on shard ${shardID}`, {cause: error});
+                return [];
+            }
+        });
+        if (failure) {
+            console.log('[wallet-transaction-consensus-validation]', failure);
+            throw failure;
+        }
+        return rows;
+    }
+
+    async _selectPendingTransaction(reservations) {
+        const addressKeyIdentifiers = [wallet.defaultKeyIdentifier, ...config.EXTERNAL_WALLET_KEY_IDENTIFIER];
+        const readWalletTransactions = excluded => this._readPendingTransactionShards(async repository => {
+            const candidates = [];
+            for (const addressKeyIdentifier of addressKeyIdentifiers) {
+                const transactions = await repository.getWalletUnstableTransactions(addressKeyIdentifier, excluded);
+                candidates.push(...transactions);
+            }
+            return candidates;
+        });
+        const oldestTransaction = transactions => _.sortBy(transactions, ['transaction_date', 'transaction_id'])[0];
 
         console.log('[wallet-transaction-consensus-status] get wallet unstable transactions');
-        let startTime = Date.now();
-        let pendingTransactions = await database.applyShards(shardID => {
-            return new Promise(resolve => {
-                async.mapSeries([
-                    wallet.defaultKeyIdentifier,
-                    ...config.EXTERNAL_WALLET_KEY_IDENTIFIER
-                ], (addressKeyIdentifier, callback) => {
-                    database.getRepository('transaction', shardID)
-                            .getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionList)
-                            .then(transactions => {
-                                console.log(`[wallet-transaction-consensus-validation] ${transactions.length} pending transactions found for ${addressKeyIdentifier} (before filter)`);
-                                // filter out recently synced transactions and ones already tracked by consensus
-                                const transactionList = _.filter(transactions, transaction => !(Date.now() - transaction.create_date < 30 || consensusRoundState[transaction.transaction_id]));
-                                console.log(`[wallet-transaction-consensus-validation] ${transactionList.length} pending transactions can be processed for ${addressKeyIdentifier} (after filter)`);
-                                callback(null, transactionList);
-                            })
-                            .catch(() => callback(null, []));
-                }, (err, data) => resolve(Array.prototype.concat.apply([], data)));
-            });
-        }, 'transaction_date');
-
+        const walletQueryStart = Date.now();
+        let excluded = this._getPendingTransactionExclusions();
+        let walletTransactions = await readWalletTransactions(excluded);
         if (reservations !== this._validationReservations) {
             return;
         }
 
-        console.log(`[wallet-transaction-consensus-validation] get wallet unstable transactions took ${Date.now() - startTime}ms and retrieved ${pendingTransactions.length} pending transactions`);
-        const isTransactionFundingWallet = pendingTransactions.length > 0;
-        if (isTransactionFundingWallet) {
-            cache.setCacheItem('wallet-consensus', 'transaction_rejected_updated', true);
-        }
-        else {
-            if (!cache.getCacheItem('wallet-consensus', 'update_transaction_rejected')) {
-                cache.setCacheItem('wallet-consensus', 'update_transaction_rejected', false, 60000);
-                console.log('[wallet-transaction-consensus-validation] update rejected transaction using output status');
-                const unstableTransactionList = await database.applyShards(shardID => {
-                    const transactionRepository = database.getRepository('transaction', shardID);
-                    return transactionRepository.listTransactionOutput({
-                        address_key_identifier        : wallet.defaultKeyIdentifier,
-                        is_double_spend               : 0,
-                        'transaction_output.is_stable': 0,
-                        is_spent                      : 0
-                    });
-                });
+        if (walletTransactions.length === 0 && !cache.getCacheItem('wallet-consensus', 'update_transaction_rejected')) {
+            cache.setCacheItem('wallet-consensus', 'update_transaction_rejected', false, 60000);
+            console.log('[wallet-transaction-consensus-validation] update rejected transaction using output status');
+            const unstableOutputs = await this._readPendingTransactionShards(repository => repository.listTransactionOutput({
+                address_key_identifier        : wallet.defaultKeyIdentifier,
+                is_double_spend               : 0,
+                'transaction_output.is_stable': 0,
+                is_spent                      : 0
+            }));
+            if (reservations !== this._validationReservations) {
+                return;
+            }
+
+            let rejectionCleared = false;
+            for (const {transaction_id} of unstableOutputs) {
+                if (this._transactionValidationRejected.delete(transaction_id)) {
+                    rejectionCleared = true;
+                }
+            }
+            if (rejectionCleared) {
+                excluded = this._getPendingTransactionExclusions();
+                walletTransactions = await readWalletTransactions(excluded);
                 if (reservations !== this._validationReservations) {
                     return;
                 }
-                unstableTransactionList.forEach(transaction => this._transactionValidationRejected.delete(transaction.transaction_id));
             }
+        }
 
+        console.log(`[wallet-transaction-consensus-validation] get wallet unstable transactions took ${Date.now() - walletQueryStart}ms and retrieved ${walletTransactions.length} candidates`);
+        const pendingTransaction = oldestTransaction(walletTransactions);
+        if (!pendingTransaction) {
             console.log('[wallet-transaction-consensus-validation] get all unstable transactions');
-            startTime = Date.now();
-            const transactions = await database.applyShards(shardID => {
-                return database.getRepository('transaction', shardID)
-                               .findUnstableTransaction(excludeTransactionList, config.MODE_NODE_VALIDATION_FULL);
-            }, 'transaction_date');
-            console.log(`[wallet-transaction-consensus-validation] ${transactions.length} pending transactions found (before filter)`);
-            pendingTransactions = _.filter(transactions, transaction => !(Date.now() - transaction.create_date < 30 || consensusRoundState[transaction.transaction_id]));
-            console.log(`[wallet-transaction-consensus-validation] ${pendingTransactions.length} pending transactions can be processed (after filter)`);
-            console.log(`[wallet-transaction-consensus-validation] get unstable transactions took ${Date.now() - startTime}ms and retrieved ${transactions.length} pending transactions`);
+            const startTime = Date.now();
+            const transactions = await this._readPendingTransactionShards(repository => repository.findUnstableTransaction(excluded, config.MODE_NODE_VALIDATION_FULL));
+            if (reservations !== this._validationReservations) {
+                return;
+            }
+            console.log(`[wallet-transaction-consensus-validation] get unstable transactions took ${Date.now() - startTime}ms and retrieved ${transactions.length} candidates`);
+            return [oldestTransaction(transactions), false];
         }
 
-        const rejectedCandidates = _.remove(pendingTransactions, transaction => this._transactionValidationRejected.has(transaction.transaction_id) || consensusRoundState[transaction.transaction_id]);
-        const pendingTransaction = _.minBy(pendingTransactions, 'transaction_date') || _.minBy(rejectedCandidates, 'transaction_date');
-        if (!pendingTransaction || !isTransactionFundingWallet) {
-            return [pendingTransaction, isTransactionFundingWallet];
-        }
-
+        cache.setCacheItem('wallet-consensus', 'transaction_rejected_updated', true);
         console.log('[wallet-transaction-consensus-validation] start verification of pending transaction outputs');
-        startTime = Date.now();
-        const outputs = await database.applyShards(shardID => {
-            return database.getRepository('transaction', shardID).getTransactionOutputs(pendingTransaction.transaction_id);
-        });
+        const startTime = Date.now();
+        const outputs = await this._readPendingTransactionShards(repository => repository.getTransactionOutputs(pendingTransaction.transaction_id));
         if (reservations !== this._validationReservations) {
             return;
         }
@@ -1515,7 +1530,7 @@ export class WalletTransactionConsensus {
         }
 
         console.log(`[wallet-transaction-consensus-validation] verification of pending transaction outputs took ${Date.now() - startTime}ms`);
-        return [pendingTransaction, isTransactionFundingWallet];
+        return [pendingTransaction, true];
     }
 
     async doValidateTransaction() {
@@ -1562,8 +1577,9 @@ export class WalletTransactionConsensus {
                 }
 
                 transactionID = transaction.transaction_id;
-                if (this._consensusRoundState[transactionID] || this._transactionRetryValidation[transactionID] > Date.now()) {
-                    console.log('[wallet-transaction-consensus-validation] consensus already tracked or retry deferred for transaction', transactionID);
+                if (this._consensusRoundState[transactionID] || this._transactionValidationRejected.has(transactionID) ||
+                    this._transactionRetryValidation[transactionID] > Date.now()) {
+                    console.log('[wallet-transaction-consensus-validation] transaction no longer eligible for validation', transactionID);
                     return;
                 }
 
