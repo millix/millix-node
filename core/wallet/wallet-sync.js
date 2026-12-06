@@ -1,8 +1,7 @@
 import config, {SHARD_ZERO_NAME} from '../config/config';
 import fs from 'fs';
 import path from 'path';
-import {setTimeout as delay} from 'timers/promises';
-import WalletSyncQueue from './wallet-sync-queue';
+import WalletSyncQueue, {WalletSyncCancellation} from './wallet-sync-queue';
 import peer from '../../net/peer';
 import network from '../../net/network';
 import SqliteStore from '../../database/queue-sqlite';
@@ -39,9 +38,8 @@ export class WalletSync {
             fs.mkdirSync(config.DATABASE_CONNECTION.FOLDER);
         }
 
-        const controller = new AbortController();
-        const {signal} = controller;
-        const session = this.session = {controller};
+        const signal = new WalletSyncCancellation();
+        const session = this.session = {signal};
         const transactionQueue = this.queue = new WalletSyncQueue((batch, done) => {
             async.eachSeries(batch, (job, callback) => {
                 if (signal.aborted || !job.transaction_id) {
@@ -321,11 +319,11 @@ export class WalletSync {
     }
 
     _finishSpendBatch(queue, tasks, done, signal) {
-        delay(60000, undefined, {signal}).then(() => {
+        signal.wait(60000).then(() => {
             if (signal.aborted) return;
             done();
             tasks.forEach(task => this._enqueueLive(queue, task));
-        }, () => {});
+        });
     }
 
     _enqueueLive(queue, task) {
@@ -353,7 +351,7 @@ export class WalletSync {
         const session = this.session;
         if (!session) return;
         this.getTransactionUnresolvedData(transactionID).then(async unresolvedTransaction => {
-            if (session.controller.signal.aborted) return;
+            if (session.signal.aborted) return;
             const {
                       delay,
                       priority
@@ -365,7 +363,7 @@ export class WalletSync {
                 return;
             }
             else if (wallet.isProcessingTransaction(transactionID) || await this.hasPendingTransaction(transactionID) ||
-                     session.controller.signal.aborted) {
+                     session.signal.aborted) {
                 return;
             }
 
@@ -414,7 +412,7 @@ export class WalletSync {
         this.scheduledQueueAdd[transactionID] = setTimeout(async () => {
             delete this.scheduledQueueAdd[transactionID];
             if (!data.dispatch_request && await this.hasPendingTransaction(transactionID)) return;
-            if (session.controller.signal.aborted) return;
+            if (session.signal.aborted) return;
 
             this.pendingTransactions[transactionID] = true;
             const queued = await this._enqueueLive(session.transactionQueue, data);
@@ -477,7 +475,7 @@ export class WalletSync {
         if (!session) return this.closing;
 
         this.session = null;
-        session.controller.abort();
+        session.signal.abort();
         Object.values(this.scheduledQueueAdd).forEach(clearTimeout);
         this.scheduledQueueAdd = {};
         this.pendingTransactions = {};
@@ -539,7 +537,7 @@ export class WalletSync {
         }
 
         const outputKeys = new Set([walletKey, ...config.EXTERNAL_WALLET_KEY_IDENTIFIER].filter(Boolean));
-        const {signal} = session.controller;
+        const {signal} = session;
         session.backfill = this._backfillSpendQueues(session, walletKey, outputKeys, force, signal)
                                .catch(error => {
                                    if (!signal.aborted) console.error('[wallet-sync] startup spend scan failed', error);
@@ -552,7 +550,7 @@ export class WalletSync {
         console.log('[wallet-sync] starting spend queue backfill', {force});
         try {
             // Give service startup and event handlers a turn before the first read.
-            await delay(SPEND_QUEUE_PAGE_DELAY, undefined, {signal});
+            await signal.wait(SPEND_QUEUE_PAGE_DELAY);
             const shardIDs = Object.keys(database.shards);
             const rootIndex = shardIDs.indexOf(SHARD_ZERO_NAME);
             if (rootIndex !== -1) {
@@ -581,7 +579,7 @@ export class WalletSync {
                             }
                             const {cursor, cursor_date} = page[page.length - 1];
                             after = {cursor, cursor_date};
-                            await delay(SPEND_QUEUE_PAGE_DELAY, undefined, {signal});
+                            await signal.wait(SPEND_QUEUE_PAGE_DELAY);
                             if (page.length < SPEND_QUEUE_PAGE_SIZE) break;
                         }
                     }
@@ -621,7 +619,7 @@ export class WalletSync {
 
     async _retrySpendPage(operation, signal) {
         for (let attempt = 0; ; attempt++) {
-            signal.throwIfAborted();
+            if (signal.aborted) throw new Error('spend queue backfill cancelled');
             try {
                 return await operation();
             }
@@ -630,7 +628,7 @@ export class WalletSync {
                 // message, but structured cloning drops the custom code property.
                 const code = error?.code || error?.message?.split(':', 1)[0];
                 if (!['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(code) || attempt === SPEND_QUEUE_RETRY_DELAYS.length) throw error;
-                await delay(SPEND_QUEUE_RETRY_DELAYS[attempt], undefined, {signal});
+                await signal.wait(SPEND_QUEUE_RETRY_DELAYS[attempt]);
             }
         }
     }

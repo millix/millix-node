@@ -1,4 +1,31 @@
+import {EventEmitter} from 'events';
 import Queue from 'better-queue';
+
+export class WalletSyncCancellation extends EventEmitter {
+    constructor() {
+        super();
+        this.aborted = false;
+    }
+
+    abort() {
+        if (this.aborted) return;
+        this.aborted = true;
+        this.emit('abort');
+    }
+
+    wait(milliseconds) {
+        if (this.aborted) return Promise.resolve();
+        return new Promise(resolve => {
+            const finish = () => {
+                clearTimeout(timer);
+                this.removeListener('abort', finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, milliseconds);
+            this.once('abort', finish);
+        });
+    }
+}
 
 // Keep bulk admissions and the queue's live read/merge/write path in order.
 // The consumer still takes and releases jobs through better-queue.
@@ -9,9 +36,9 @@ export default class WalletSyncQueue extends Queue {
         this.admissions = Promise.resolve();
         this.ready = new Promise(resolve => {
             const abort = () => resolve(false);
-            signal.addEventListener('abort', abort, {once: true});
+            signal.once('abort', abort);
             this._store.ready.then(ready => {
-                signal.removeEventListener('abort', abort);
+                signal.removeListener('abort', abort);
                 resolve(ready);
             });
         });
@@ -36,17 +63,17 @@ export default class WalletSyncQueue extends Queue {
         return this._admit(() => new Promise((resolve, reject) => {
             const id = task[this.id];
             const abort = () => resolve(0);
-            this.signal.addEventListener('abort', abort, {once: true});
+            this.signal.once('abort', abort);
             this.push(task)
                 .once('queued', () => {
-                    this.signal.removeEventListener('abort', abort);
+                    this.signal.removeListener('abort', abort);
                     delete this._tickets[id];
                     delete this._queuedTime[id];
                     delete this._retries[id];
                     resolve(1);
                 })
                 .once('failed', error => {
-                    this.signal.removeEventListener('abort', abort);
+                    this.signal.removeListener('abort', abort);
                     reject(new Error(String(error)));
                 });
         }));

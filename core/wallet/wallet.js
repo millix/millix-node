@@ -2125,9 +2125,9 @@ class Wallet {
 
     async _initializeEvents() {
         const syncSession = await walletSync.initialize();
-        if (!syncSession || syncSession.controller.signal.aborted) return;
+        if (!syncSession || syncSession.signal.aborted) return;
         await walletTransactionConsensus.initialize();
-        if (syncSession.controller.signal.aborted) return;
+        if (syncSession.signal.aborted) return;
         task.scheduleTask('transaction_propagate', this._propagateTransactions.bind(this), 10000);
         task.scheduleTask('auto_aggregate_transaction', this._doAutoAggregateTransaction.bind(this), config.WALLET_AGGREGATION_AUTO_INTERVAL);
         this.autoAggregateStartupTimer = setTimeout(() => this._doAutoAggregateTransaction(), 150000 /*2.5 min*/);

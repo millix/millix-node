@@ -10,7 +10,7 @@ import eventBus from '../core/event-bus';
 import task from '../core/task';
 import wallet from '../core/wallet/wallet';
 import walletSync, {WalletSync} from '../core/wallet/wallet-sync';
-import WalletSyncQueue from '../core/wallet/wallet-sync-queue';
+import WalletSyncQueue, {WalletSyncCancellation} from '../core/wallet/wallet-sync-queue';
 import database from '../database/database';
 import SqliteStore from '../database/queue-sqlite';
 import Transaction from '../database/repositories/transaction';
@@ -225,7 +225,7 @@ test('closing waits for the current page and a new session can skip seeding with
 });
 
 test('a bulk insert wakes the consumer and preserves queue length during an active batch', {timeout: 3000}, async t => {
-    const controller = new AbortController();
+    const signal = new WalletSyncCancellation();
     const entered = deferred();
     const release = deferred();
     const processed = [];
@@ -242,10 +242,10 @@ test('a bulk insert wakes the consumer and preserves queue length during an acti
         store: new SqliteStore(),
         batchSize: 2,
         priority: (job, callback) => callback(null, job.priority || 0)
-    }, controller.signal);
+    }, signal);
     t.after(() => {
         release.resolve();
-        controller.abort();
+        signal.abort();
         return callbackResult(callback => queue.destroy(callback));
     });
 
@@ -258,6 +258,20 @@ test('a bulk insert wakes the consumer and preserves queue length during an acti
     assert.deepEqual(processed, ['first', 'second', 'live', 'third']);
     assert.equal(queue.length, 0);
     assert.deepEqual(await taskIDs(queue), []);
+});
+
+test('spend queue cancellation releases pending timers and their listeners', {timeout: 1000}, async () => {
+    const signal = new WalletSyncCancellation();
+    await signal.wait(1);
+    assert.equal(signal.listenerCount('abort'), 0);
+
+    const waiting = [signal.wait(60000), signal.wait(60000)];
+    assert.equal(signal.listenerCount('abort'), 2);
+    signal.abort();
+    await Promise.all(waiting);
+    await signal.wait(60000);
+    assert.equal(signal.aborted, true);
+    assert.equal(signal.listenerCount('abort'), 0);
 });
 
 test('a wallet cursor excludes rows appended after its upper bound', async t => {
