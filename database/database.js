@@ -13,6 +13,7 @@ import Shard from './shard';
 import _ from 'lodash';
 import eventBus from '../core/event-bus';
 import {Pool} from './pool/pool';
+import walletSync from '../core/wallet/wallet-sync';
 
 
 export class Database {
@@ -593,7 +594,8 @@ export class Database {
         return Promise.resolve();
     }
 
-    close() {
+    async close() {
+        await walletSync.close();
         return new Promise(resolve => {
             async.waterfall([
                 (callback) => {

@@ -1,8 +1,8 @@
-import config from '../config/config';
+import config, {SHARD_ZERO_NAME} from '../config/config';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
-import Queue from 'better-queue';
+import {setTimeout as delay} from 'timers/promises';
+import WalletSyncQueue from './wallet-sync-queue';
 import peer from '../../net/peer';
 import network from '../../net/network';
 import SqliteStore from '../../database/queue-sqlite';
@@ -12,6 +12,9 @@ import async from 'async';
 import _ from 'lodash';
 import eventBus from '../event-bus';
 
+const SPEND_QUEUE_PAGE_SIZE = 200;
+const SPEND_QUEUE_PAGE_DELAY = 10;
+const SPEND_QUEUE_RETRY_DELAYS = [250, 1000, 4000];
 
 export class WalletSync {
 
@@ -22,16 +25,26 @@ export class WalletSync {
         this.pendingTransactions         = {};
         this.scheduledQueueAdd           = {};
         this.CARGO_MAX_LENGHT            = config.NODE_CONNECTION_OUTBOUND_MAX * 10;
+        this.session                     = null;
+        this.closing                     = Promise.resolve();
+        this.generation                  = 0;
     }
 
-    initialize() {
+    async initialize() {
+        const generation = this.generation;
+        await this.closing;
+        if (generation !== this.generation || this.session) return this.session;
+
         if (!fs.existsSync(config.DATABASE_CONNECTION.FOLDER)) {
             fs.mkdirSync(config.DATABASE_CONNECTION.FOLDER);
         }
 
-        this.queue = new Queue((batch, done) => {
+        const controller = new AbortController();
+        const {signal} = controller;
+        const session = this.session = {controller};
+        const transactionQueue = this.queue = new WalletSyncQueue((batch, done) => {
             async.eachSeries(batch, (job, callback) => {
-                if (!job.transaction_id) {
+                if (signal.aborted || !job.transaction_id) {
                     return callback();
                 }
 
@@ -50,22 +63,26 @@ export class WalletSync {
                     return new Promise((resolve, reject) => transactionRepository.hasTransaction(job.transaction_id)
                                                                                  .then(hasTransaction => hasTransaction ? resolve(hasTransaction) : reject()));
                 }).then(hasTransaction => {
-                    if (!(hasTransaction && wallet.isProcessingTransaction(job.transaction_id))) {
+                    if (!signal.aborted && !(hasTransaction && wallet.isProcessingTransaction(job.transaction_id))) {
                         return peer.transactionSyncRequest(job.transaction_id, job);
                     }
                 })
                         .then(() => callback())
                         .catch(() => {
-                            this.addSchedule(job.transaction_id, {
-                                ...job,
-                                dispatch_request: true,
-                                queued          : true,
-                                attempt         : job.attempt + 1
-                            }, config.NETWORK_LONG_TIME_WAIT_MAX * 2);
+                            if (!signal.aborted) {
+                                this.addSchedule(job.transaction_id, {
+                                    ...job,
+                                    dispatch_request: true,
+                                    queued          : true,
+                                    attempt         : job.attempt + 1
+                                }, config.NETWORK_LONG_TIME_WAIT_MAX * 2);
+                            }
                             callback();
                         });
 
-            }, () => done());
+            }, () => {
+                if (!signal.aborted) done();
+            });
         }, {
             id                      : 'transaction_id',
             store                   : new SqliteStore({
@@ -88,17 +105,17 @@ export class WalletSync {
             setImmediate            : global.setImmediate,
             preconditionRetryTimeout: 10 * 1000 // If we go offline, retry
             // every 10s
-        });
+        }, signal);
 
-        this.transactionSpendWalletQueue = new Queue((batch, done) => {
-            console.log('[wallet-sync] wallet transaction output spend sync stats ', this.transactionSpendWalletQueue.getStats());
+        const walletQueue = this.transactionSpendWalletQueue = new WalletSyncQueue((batch, done) => {
+            console.log('[wallet-sync] wallet transaction output spend sync stats ', walletQueue.getStats());
             if (batch.length === 0) {
-                return setTimeout(done, 60000);
+                return this._finishSpendBatch(walletQueue, [], done, signal);
             }
 
             const transactionOutputToSyncList = [];
             async.eachSeries(batch, (job, callback) => {
-                if (!job.transaction_output_id) {
+                if (signal.aborted || !job.transaction_output_id) {
                     return callback();
                 }
                 let [transactionID, outputShardID, outputPosition] = job.transaction_output_id.split('_');
@@ -132,6 +149,7 @@ export class WalletSync {
                         return !!spendingTransaction ? [spendingTransaction] : [];
                     });
                 }).then(spendingTransactionList => {
+                    if (signal.aborted) return callback();
                     // skip if we already know that the tx is spent
                     if (spendingTransactionList.length > 0) {
                         return database.applyShardZeroAndShardRepository('transaction', outputShardID, transactionRepository => {
@@ -151,8 +169,11 @@ export class WalletSync {
             }, () => {
                 const transactionOutputToQueue = [];
                 async.eachSeries(transactionOutputToSyncList, (transactionOutput, callback) => {
+                    if (signal.aborted) return callback();
                     peer.transactionOutputSpendRequest(transactionOutput.transaction_id, transactionOutput.output_position)
-                        .then(data => _.each(data.transaction_list, transaction => eventBus.emit('transaction_new', transaction)))
+                        .then(data => {
+                            if (!signal.aborted) _.each(data.transaction_list, transaction => eventBus.emit('transaction_new', transaction));
+                        })
                         .catch(_ => _)
                         .then(() => {
                             transactionOutputToQueue.push({
@@ -160,15 +181,7 @@ export class WalletSync {
                             });
                             callback();
                         });
-                }, () => {
-                    return setTimeout(() => {
-                        done();
-                        transactionOutputToQueue.forEach(output => this.transactionSpendWalletQueue.push(output).on('queued', () => {
-                            delete this.queue._tickets[output.transaction_output_id];
-                            delete this.queue._retries[output.transaction_output_id];
-                        }));
-                    }, 60000);
-                });
+                }, () => this._finishSpendBatch(walletQueue, transactionOutputToQueue, done, signal));
             });
         }, {
             id                      : 'transaction_output_id',
@@ -193,16 +206,16 @@ export class WalletSync {
             setImmediate            : global.setImmediate,
             preconditionRetryTimeout: 10 * 1000 // If we go offline, retry
             // every 10s
-        });
+        }, signal);
 
-        this.transactionSpendQueue = new Queue((batch, done) => {
-            console.log('[wallet-sync] transaction output spend sync stats ', this.transactionSpendQueue.getStats());
+        const spendQueue = this.transactionSpendQueue = new WalletSyncQueue((batch, done) => {
+            console.log('[wallet-sync] transaction output spend sync stats ', spendQueue.getStats());
             if (batch.length === 0) {
-                return setTimeout(done, 60000);
+                return this._finishSpendBatch(spendQueue, [], done, signal);
             }
             const transactionOutputToSyncList = [];
             async.eachSeries(batch, (job, callback) => {
-                if (!job.transaction_output_id) {
+                if (signal.aborted || !job.transaction_output_id) {
                     return callback();
                 }
                 let [transactionID, outputShardID, outputPosition] = job.transaction_output_id.split('_');
@@ -236,6 +249,7 @@ export class WalletSync {
                         return !!spendingTransaction ? [spendingTransaction] : [];
                     });
                 }).then(spendingTransactionList => {
+                    if (signal.aborted) return callback();
                     // skip if we already know that the tx is spent
                     if (spendingTransactionList.length > 0) {
                         return database.applyShardZeroAndShardRepository('transaction', outputShardID, transactionRepository => {
@@ -255,6 +269,7 @@ export class WalletSync {
             }, () => {
                 const transactionOutputToQueue = [];
                 async.eachSeries(transactionOutputToSyncList, (transactionOutput, callback) => {
+                    if (signal.aborted) return callback();
                     peer.transactionOutputSpendRequest(transactionOutput.transaction_id, transactionOutput.output_position, true)
                         .then(_ => callback())
                         .catch(() => {
@@ -263,12 +278,7 @@ export class WalletSync {
                             });
                             callback();
                         });
-                }, () => {
-                    return setTimeout(() => {
-                        done();
-                        transactionOutputToQueue.forEach(output => this.transactionSpendQueue.push(output));
-                    }, 60000);
-                });
+                }, () => this._finishSpendBatch(spendQueue, transactionOutputToQueue, done, signal));
             });
         }, {
             id                      : 'transaction_output_id',
@@ -293,9 +303,9 @@ export class WalletSync {
             setImmediate            : global.setImmediate,
             preconditionRetryTimeout: 10 * 1000 // If we go offline, retry
             // every 10s
-        });
+        }, signal);
 
-        this.unresolvedTransactionQueue = new Queue(() => {
+        const unresolvedQueue = this.unresolvedTransactionQueue = new WalletSyncQueue(() => {
         }, {
             id          : 'id',
             store       : new SqliteStore({
@@ -304,9 +314,25 @@ export class WalletSync {
                 setImmediate: global.setImmediate
             }),
             setImmediate: global.setImmediate
-        });
+        }, signal);
 
-        return this.updateSyncTransactionSpend();
+        Object.assign(session, {transactionQueue, walletQueue, spendQueue, unresolvedQueue});
+        return session;
+    }
+
+    _finishSpendBatch(queue, tasks, done, signal) {
+        delay(60000, undefined, {signal}).then(() => {
+            if (signal.aborted) return;
+            done();
+            tasks.forEach(task => this._enqueueLive(queue, task));
+        }, () => {});
+    }
+
+    _enqueueLive(queue, task) {
+        return queue.enqueue(task).catch(error => {
+            console.error('[wallet-sync] failed to queue task', error);
+            return 0;
+        });
     }
 
     syncTransactionSpendingOutputs(transaction, isModeFullSync) {
@@ -314,31 +340,20 @@ export class WalletSync {
             wallet.getKeyIdentifier(),
             ...config.EXTERNAL_WALLET_KEY_IDENTIFIER
         ]);
-        for (let outputPosition = 0; outputPosition < transaction.transaction_output_list.length; outputPosition++) {
-            const transactionOutput   = transaction.transaction_output_list[outputPosition];
-            const transactionOutputID = `${transaction.transaction_id}_${transaction.shard_id}_${transactionOutput.output_position}`;
-            if (walletKeyIdentifierSet.has(transactionOutput.address_key_identifier)) {
-
-                this.transactionSpendWalletQueue.push({
-                    transaction_output_id: transactionOutputID
-                }).on('queued', () => {
-                    delete this.queue._tickets[transactionOutputID];
-                    delete this.queue._retries[transactionOutputID];
-                });
-            }
-            else if (isModeFullSync) {
-                this.transactionSpendQueue.push({
-                    transaction_output_id: transactionOutputID
-                }).on('queued', () => {
-                    delete this.queue._tickets[transactionOutputID];
-                    delete this.queue._retries[transactionOutputID];
-                });
-            }
+        for (const output of transaction.transaction_output_list) {
+            const queue = walletKeyIdentifierSet.has(output.address_key_identifier) ? this.transactionSpendWalletQueue :
+                          isModeFullSync ? this.transactionSpendQueue : null;
+            if (queue) this._enqueueLive(queue, {
+                transaction_output_id: `${transaction.transaction_id}_${transaction.shard_id}_${output.output_position}`
+            });
         }
     }
 
     add(transactionID, options) {
-        this.unresolvedTransactionQueue._store.getTask('transaction_' + transactionID, (err, unresolvedTransaction) => {
+        const session = this.session;
+        if (!session) return;
+        this.getTransactionUnresolvedData(transactionID).then(async unresolvedTransaction => {
+            if (session.controller.signal.aborted) return;
             const {
                       delay,
                       priority
@@ -349,7 +364,8 @@ export class WalletSync {
             if (unresolvedTransaction && (!unresolvedTransaction.data.transaction_sync_rejected || !(priority > 0 && attempt < config.TRANSACTION_RETRY_SYNC_MAX))) {
                 return;
             }
-            else if (!this.queue || this.pendingTransactions[transactionID] || wallet.isProcessingTransaction(transactionID)) {
+            else if (wallet.isProcessingTransaction(transactionID) || await this.hasPendingTransaction(transactionID) ||
+                     session.controller.signal.aborted) {
                 return;
             }
 
@@ -377,32 +393,32 @@ export class WalletSync {
             else {
                 this.removeSchedule(transactionID);
                 this.pendingTransactions[transactionID] = true;
-                this.queue.push({
+                const task = {
                     transaction_id  : transactionID,
                     dispatch_request: true,
                     timestamp,
                     attempt,
                     priority
-                }).on('queued', () => {
-                    delete this.queue._tickets[transactionID];
-                    delete this.queue._retries[transactionID];
+                };
+                this._enqueueLive(session.transactionQueue, task).then(queued => {
+                    if (!queued && this.session === session) delete this.pendingTransactions[transactionID];
                 });
             }
-        });
+        }).catch(error => console.error('[wallet-sync] failed to schedule transaction', error));
     }
 
     addSchedule(transactionID, data = {}, delay) {
-        this.scheduledQueueAdd[transactionID] = setTimeout(() => {
-            if (!this.queue || !data.dispatch_request && this.pendingTransactions[transactionID]) {
-                return;
-            }
+        const session = this.session;
+        if (!session) return;
+        this.removeSchedule(transactionID);
+        this.scheduledQueueAdd[transactionID] = setTimeout(async () => {
+            delete this.scheduledQueueAdd[transactionID];
+            if (!data.dispatch_request && await this.hasPendingTransaction(transactionID)) return;
+            if (session.controller.signal.aborted) return;
 
             this.pendingTransactions[transactionID] = true;
-            delete this.scheduledQueueAdd[transactionID];
-            this.queue.push(data).on('queued', () => {
-                delete this.queue._tickets[transactionID];
-                delete this.queue._retries[transactionID];
-            });
+            const queued = await this._enqueueLive(session.transactionQueue, data);
+            if (!queued && this.session === session) delete this.pendingTransactions[transactionID];
         }, delay);
     }
 
@@ -411,12 +427,21 @@ export class WalletSync {
         delete this.scheduledQueueAdd[transactionID];
     }
 
-    hasPendingTransaction(transactionID) {
-        return this.pendingTransactions[transactionID];
+    async hasPendingTransaction(transactionID) {
+        if (this.pendingTransactions[transactionID]) return true;
+        const queue = this.queue;
+        if (!queue) return false;
+        try {
+            return (await queue.existingIDs([transactionID])).length > 0 || !!this.pendingTransactions[transactionID];
+        }
+        catch (error) {
+            console.error('[wallet-sync] failed to check pending transaction', error);
+            return false;
+        }
     }
 
     clearTransactionSync(transactionID) {
-        this.queue.cancel(transactionID);
+        this.queue?.cancel(transactionID);
         delete this.pendingTransactions[transactionID];
     }
 
@@ -443,41 +468,34 @@ export class WalletSync {
             };
         }
 
-        this.unresolvedTransactionQueue.push(data);
+        if (this.unresolvedTransactionQueue) this._enqueueLive(this.unresolvedTransactionQueue, data);
     }
 
     close() {
-        return new Promise(resolve => {
-            if (this.queue) {
-                this.queue.destroy(() => resolve());
-            }
-            else {
-                resolve();
-            }
-        }).then(() => new Promise(resolve => {
-            if (this.transactionSpendWalletQueue) {
-                this.transactionSpendWalletQueue.destroy(() => resolve());
-            }
-            else {
-                resolve();
-            }
-        })).then(() => new Promise(resolve => {
-            if (this.transactionSpendQueue) {
-                this.transactionSpendQueue.destroy(() => resolve());
-            }
-            else {
-                resolve();
-            }
-        }));
+        this.generation++;
+        const session = this.session;
+        if (!session) return this.closing;
+
+        this.session = null;
+        session.controller.abort();
+        Object.values(this.scheduledQueueAdd).forEach(clearTimeout);
+        this.scheduledQueueAdd = {};
+        this.pendingTransactions = {};
+        this.queue = this.transactionSpendWalletQueue = this.transactionSpendQueue = this.unresolvedTransactionQueue = null;
+
+        const queues = [session.transactionQueue, session.walletQueue, session.spendQueue, session.unresolvedQueue];
+        this.closing = Promise.resolve(session.backfill)
+            .then(() => Promise.all(queues.map(queue => new Promise(resolve => {
+                queue.destroy(error => {
+                    if (error) console.error('[wallet-sync] failed to close queue', error);
+                    resolve();
+                });
+            }))));
+        return this.closing;
     }
 
     getTransactionSyncData(transactionID) {
-        return new Promise(resolve => {
-            if (!this.queue) {
-                return resolve();
-            }
-            this.queue._store.getTask(transactionID, (_, data) => resolve(data));
-        });
+        return this.queue?.getTask(transactionID).catch(() => undefined) || Promise.resolve();
     }
 
     getTransactionData(transactionID) {
@@ -507,84 +525,114 @@ export class WalletSync {
     }
 
     getTransactionUnresolvedData(transactionID) {
-        return new Promise(resolve => {
-            if (!this.unresolvedTransactionQueue) {
-                return resolve();
+        return this.unresolvedTransactionQueue?.getTask('transaction_' + transactionID).catch(() => undefined) || Promise.resolve();
+    }
+
+    startSpendQueueBackfill(session = this.session) {
+        if (!session || this.session !== session || session.backfill) return;
+
+        const walletKey = wallet.getKeyIdentifier();
+        const force = config.FORCE_QUEUE_UPDATE;
+        if (!walletKey && !force) {
+            console.log('[wallet-sync] skipping startup spend scan: wallet key unavailable');
+            return;
+        }
+
+        const outputKeys = new Set([walletKey, ...config.EXTERNAL_WALLET_KEY_IDENTIFIER].filter(Boolean));
+        const {signal} = session.controller;
+        session.backfill = this._backfillSpendQueues(session, walletKey, outputKeys, force, signal)
+                               .catch(error => {
+                                   if (!signal.aborted) console.error('[wallet-sync] startup spend scan failed', error);
+                               });
+    }
+
+    async _backfillSpendQueues(session, walletKey, outputKeys, force, signal) {
+        const startedAt = Date.now();
+        const sources = force ? ['inputs', 'outputs'] : ['wallet'];
+        console.log('[wallet-sync] starting spend queue backfill', {force});
+        try {
+            // Give service startup and event handlers a turn before the first read.
+            await delay(SPEND_QUEUE_PAGE_DELAY, undefined, {signal});
+            const shardIDs = Object.keys(database.shards);
+            const rootIndex = shardIDs.indexOf(SHARD_ZERO_NAME);
+            if (rootIndex !== -1) {
+                shardIDs.splice(rootIndex, 1);
+                shardIDs.unshift(SHARD_ZERO_NAME);
             }
-            this.unresolvedTransactionQueue._store.getTask('transaction_' + transactionID, (_, data) => resolve(data));
-        });
+            for (const shardID of shardIDs) {
+                if (signal.aborted) break;
+                const shardStartedAt = Date.now();
+                let queued = 0;
+                try {
+                    const repository = database.getRepository('transaction', shardID);
+                    for (const source of sources) {
+                        if (signal.aborted) break;
+                        const end = await this._retrySpendPage(() => repository.getSpendQueueEnd(source, walletKey), signal);
+                        if (!end) continue;
+                        let after;
+                        while (!signal.aborted) {
+                            const page = await this._retrySpendPage(() => source === 'wallet'
+                                ? repository.getWalletSpendQueuePage(walletKey, after, end, SPEND_QUEUE_PAGE_SIZE)
+                                : repository.getSpendQueuePage(source, after, end, SPEND_QUEUE_PAGE_SIZE), signal);
+                            if (signal.aborted || !page.length) break;
+                            const batches = await this._getSpendQueueBatches(session, source, page, outputKeys, signal);
+                            for (const [queue, tasks] of batches) {
+                                queued += await this._retrySpendPage(() => queue.enqueueBatch(tasks), signal);
+                            }
+                            const {cursor, cursor_date} = page[page.length - 1];
+                            after = {cursor, cursor_date};
+                            await delay(SPEND_QUEUE_PAGE_DELAY, undefined, {signal});
+                            if (page.length < SPEND_QUEUE_PAGE_SIZE) break;
+                        }
+                    }
+                }
+                catch (error) {
+                    if (!signal.aborted) console.error('[wallet-sync] spend queue backfill failed for shard', shardID, error);
+                }
+                console.log('[wallet-sync] spend queue backfill shard', shardID, {queued, elapsedMs: Date.now() - shardStartedAt});
+            }
+        }
+        finally {
+            console.log('[wallet-sync] spend queue backfill', signal.aborted ? 'cancelled' : 'finished', {elapsedMs: Date.now() - startedAt});
+        }
     }
 
-    updateSyncWalletTransactionSpend() {
-        return database.applyShards(shardID => {
-            // add all unspent outputs to transaction
-            // spend sync
-            const transactionRepository = database.getRepository('transaction', shardID);
-            return transactionRepository.listTransactionOutput({
-                address_key_identifier        : wallet.defaultKeyIdentifier,
-                is_spent                      : 0,
-                is_double_spend               : 0,
-                'transaction_output.is_stable': 1,
-                '`transaction`.status!'       : 3
-            }, 'transaction_date')
-                                        .then(transactionOutputList => {
-                                            transactionOutputList.forEach(transactionOutput => {
-                                                const outputTransactionID = `${transactionOutput.transaction_id}_${transactionOutput.shard_id}_${transactionOutput.output_position}`;
-                                                this.transactionSpendWalletQueue.push({transaction_output_id: outputTransactionID}).on('queued', () => {
-                                                    delete this.queue._tickets[outputTransactionID];
-                                                    delete this.queue._retries[outputTransactionID];
-                                                });
-                                            });
-                                        });
-        });
+    async _getSpendQueueBatches(session, source, page, outputKeys, signal) {
+        if (source === 'inputs') {
+            const ids = [...new Set(page.map(row => row.missing_transaction_id).filter(Boolean))];
+            const unresolvedIDs = await this._retrySpendPage(() => session.unresolvedQueue.existingIDs(ids.map(id => 'transaction_' + id)), signal);
+            const unresolved = new Set(unresolvedIDs);
+            const now = Date.now();
+            const tasks = ids.filter(id => !unresolved.has('transaction_' + id) &&
+                                          !this.pendingTransactions[id] && !wallet.isProcessingTransaction(id))
+                             .map(transaction_id => ({transaction_id, timestamp: now, attempt: 1, dispatch_request: true}));
+            return [[session.transactionQueue, tasks]];
+        }
+
+        const walletTasks = [];
+        const otherTasks = [];
+        for (const row of page) {
+            if (!row.eligible) continue;
+            const tasks = source === 'wallet' || outputKeys.has(row.address_key_identifier) ? walletTasks : otherTasks;
+            tasks.push({transaction_output_id: `${row.transaction_id}_${row.shard_id}_${row.output_position}`});
+        }
+        return [[session.walletQueue, walletTasks], [session.spendQueue, otherTasks]];
     }
 
-    updateSyncTransactionSpend() {
-        if (!this.transactionSpendWalletQueue || !this.transactionSpendQueue) {
-            return Promise.resolve();
+    async _retrySpendPage(operation, signal) {
+        for (let attempt = 0; ; attempt++) {
+            signal.throwIfAborted();
+            try {
+                return await operation();
+            }
+            catch (error) {
+                // SQLite errors crossing the database worker boundary retain their
+                // message, but structured cloning drops the custom code property.
+                const code = error?.code || error?.message?.split(':', 1)[0];
+                if (!['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(code) || attempt === SPEND_QUEUE_RETRY_DELAYS.length) throw error;
+                await delay(SPEND_QUEUE_RETRY_DELAYS[attempt], undefined, {signal});
+            }
         }
-
-        if (!config.FORCE_QUEUE_UPDATE) {
-            return this.updateSyncWalletTransactionSpend(); /* only update wallet transactions */
-        }
-
-        const walletKeyIdentifierSet = new Set([
-            wallet.getKeyIdentifier(),
-            ...config.EXTERNAL_WALLET_KEY_IDENTIFIER
-        ]);
-
-        return database.applyShards(shardID => {
-            // add all unspent outputs to transaction
-            // spend sync
-            const transactionRepository = database.getRepository('transaction', shardID);
-            return transactionRepository.getMissingInputTransactions().then(transactions => transactions.forEach(transaction => this.add(transaction.transaction_id)))
-                                        .then(() => transactionRepository.listTransactionOutput({
-                                            is_spent               : 0,
-                                            is_double_spend        : 0,
-                                            '`transaction`.status!': 3
-                                        }, 'transaction_date'))
-                                        .then(transactionOutputList => {
-                                            transactionOutputList.forEach(transactionOutput => {
-                                                const transactionOutputID = `${transactionOutput.transaction_id}_${transactionOutput.shard_id}_${transactionOutput.output_position}`;
-                                                if (walletKeyIdentifierSet.has(transactionOutput.address_key_identifier)) {
-                                                    this.transactionSpendWalletQueue.push({
-                                                        transaction_output_id: transactionOutputID
-                                                    }).on('queued', () => {
-                                                        delete this.queue._tickets[transactionOutputID];
-                                                        delete this.queue._retries[transactionOutputID];
-                                                    });
-                                                }
-                                                else {
-                                                    this.transactionSpendQueue.push({
-                                                        transaction_output_id: transactionOutputID
-                                                    }).on('queued', () => {
-                                                        delete this.queue._tickets[transactionOutputID];
-                                                        delete this.queue._retries[transactionOutputID];
-                                                    });
-                                                }
-                                            });
-                                        });
-        });
     }
 
 }

@@ -10,11 +10,14 @@ function SqliteStore(opts) {
     self._tableName = opts.tableName || 'task';
     self.setImmediate = opts.setImmediate || setImmediate;
     self.clearDB = opts.clear;
+    self.ready = new Promise(resolve => self._markReady = resolve);
 }
 
 SqliteStore.prototype.connect = function (cb) {
     const self = this;
+    if (self._closed) return;
     self._db = new sqlite.Database(self._path, function (err) {
+        if (self._closed) return;
         if (err) return cb(err);
         self._db.exec(`
       CREATE TABLE IF NOT EXISTS ${self._tableName} (id TEXT UNIQUE, lock TEXT, task TEXT, priority NUMERIC, added INTEGER PRIMARY KEY AUTOINCREMENT);
@@ -24,10 +27,14 @@ SqliteStore.prototype.connect = function (cb) {
       PRAGMA journal_mode=MEMORY;
       PRAGMA temp_store=MEMORY;
       `, function (err) {
+            if (self._closed) return;
             if (err) return cb(err);
             self._db.get(`SELECT COUNT (*) FROM ${self._tableName} WHERE lock = ""`, function (err, results) {
+                if (self._closed) return;
                 if (err) return cb(err);
-                return cb(null, results['COUNT (*)']);
+                self._opened = true;
+                self._markReady(true);
+                cb(null, results['COUNT (*)']);
             });
         });
     });
@@ -104,11 +111,35 @@ SqliteStore.prototype.putTask = function (taskId, task, priority, cb) {
     self.setImmediate(cb);
 };
 
+// Callers serialize queue admission around this statement so the consumer's
+// in-memory length can be updated by the number SQLite actually inserted.
+SqliteStore.prototype.putTasksIfAbsent = function (tasks, cb) {
+    if (tasks.length === 0) return cb(null, 0);
+    this._afterWritten(() => {
+        const values = tasks.map(() => "(?, '', ?, ?)").join(', ');
+        const parameters = tasks.flatMap(({id, task, priority}) => [id, JSON.stringify(task), priority]);
+        this._db.serialize(() => {
+            this._db.run(`INSERT INTO ${this._tableName} (id, lock, task, priority) VALUES ${values} ON CONFLICT(id) DO NOTHING`,
+                parameters, function (err) {
+                    cb(err, err ? 0 : this.changes);
+                });
+        });
+    });
+};
+
+SqliteStore.prototype.getExistingTaskIDs = function (ids, cb) {
+    if (ids.length === 0) return cb(null, []);
+    this._afterWritten(() => {
+        const parameters = ids.map(() => '?').join(', ');
+        this._db.all(`SELECT id FROM ${this._tableName} WHERE id IN (${parameters})`, ids, cb);
+    });
+};
 
 SqliteStore.prototype.getLock = function (lockId, cb) {
+    if (!lockId) return cb(null, {});
     const self = this;
     self._afterWritten(function () {
-        self._db.all(`SELECT id, task FROM ${self._tableName} WHERE lock = ?`, [lockId || ''], function (err, rows) {
+        self._db.all(`SELECT id, task FROM ${self._tableName} WHERE lock = ?`, [lockId], function (err, rows) {
             if (err) return cb(err);
             const tasks = {};
             rows.forEach(function (row) {
@@ -153,9 +184,11 @@ SqliteStore.prototype.releaseLock = function (lockId, cb) {
 
 
 SqliteStore.prototype.close = function (cb) {
-    const self = this;
-    if (self._db) return self._db.close(cb);
-    cb();
+    this._closed = true;
+    this._markReady(false);
+    if (!this._db) return cb();
+    if (this._opened) return this._afterWritten(() => this._db.close(cb));
+    return this._db.close(cb);
 };
 
 
@@ -180,11 +213,6 @@ SqliteStore.prototype.takeLastN = function (num, cb) {
             cb(null, this.changes ? lockId : '');
         });
     });
-};
-
-SqliteStore.prototype.close = function (cb) {
-    if (this.adapter) return this.adapter.close(cb);
-    cb();
 };
 
 module.exports = SqliteStore;

@@ -785,7 +785,7 @@ class Wallet {
             }).then(async hasCompleteCopy => {
                 if (!hasCompleteCopy) {
                     await walletSync.clearUnresolvedTransactionSync(transactionID);
-                    if (!walletSync.hasPendingTransaction(transactionID)) {
+                    if (!await walletSync.hasPendingTransaction(transactionID)) {
                         await this.requestTransactionFromNetwork(transactionID, {priority: 1, dispatch_request: true});
                     }
                 }
@@ -2075,18 +2075,16 @@ class Wallet {
         if (transactions && transactions.length > 0) {
             mutex.lock(['transaction-list-propagate'], unlock => {
                 async.eachSeries(transactions, (transaction, callback) => {
-                    if (!!cache.getCacheItem('propagation', transaction.transaction_id) ||
-                        walletSync.hasPendingTransaction(transaction.transaction_id)) {
-                        return callback();
-                    }
-                    else {
-                        peer.transactionSyncRequest(transaction.transaction_id, {
-                            dispatch_request  : true,
-                            force_request_sync: true
-                        }).then(_ => _).catch(_ => _);
-                        cache.setCacheItem('propagation', transaction.transaction_id, true, config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN * 60 * 1000);
-                        callback();
-                    }
+                    if (cache.getCacheItem('propagation', transaction.transaction_id)) return callback();
+                    walletSync.hasPendingTransaction(transaction.transaction_id).then(pending => {
+                        if (!pending) {
+                            peer.transactionSyncRequest(transaction.transaction_id, {
+                                dispatch_request  : true,
+                                force_request_sync: true
+                            }).then(_ => _).catch(_ => _);
+                            cache.setCacheItem('propagation', transaction.transaction_id, true, config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN * 60 * 1000);
+                        }
+                    }).then(() => callback(), callback);
                 }, () => unlock());
             });
         }
@@ -2125,31 +2123,32 @@ class Wallet {
                 });
     }
 
-    _initializeEvents() {
-        walletSync.initialize()
-                  .then(() => walletTransactionConsensus.initialize())
-                  .then(() => {
-                      task.scheduleTask('transaction_propagate', this._propagateTransactions.bind(this), 10000);
-                      task.scheduleTask('auto_aggregate_transaction', this._doAutoAggregateTransaction.bind(this), config.WALLET_AGGREGATION_AUTO_INTERVAL);
-                      setTimeout(() => this._doAutoAggregateTransaction(), 150000 /*2.5 min*/);
+    async _initializeEvents() {
+        const syncSession = await walletSync.initialize();
+        if (!syncSession || syncSession.controller.signal.aborted) return;
+        await walletTransactionConsensus.initialize();
+        if (syncSession.controller.signal.aborted) return;
+        task.scheduleTask('transaction_propagate', this._propagateTransactions.bind(this), 10000);
+        task.scheduleTask('auto_aggregate_transaction', this._doAutoAggregateTransaction.bind(this), config.WALLET_AGGREGATION_AUTO_INTERVAL);
+        this.autoAggregateStartupTimer = setTimeout(() => this._doAutoAggregateTransaction(), 150000 /*2.5 min*/);
 
-                      eventBus.on('transaction_list_propagate', this.onPropagateTransactionList.bind(this));
-                      eventBus.on('peer_connection_new', this._onNewPeerConnection.bind(this));
-                      eventBus.on('peer_connection_closed', this._onPeerConnectionClosed.bind(this));
-                      eventBus.on('transaction_new_request_proxy', this._onTransactionProxyRequest.bind(this));
-                      eventBus.on('transaction_new_proxy', this._onTransactionProxy.bind(this));
-                      eventBus.on('transaction_new', this._onNewTransaction.bind(this));
-                      eventBus.on('transaction_sync', this._onSyncTransaction.bind(this));
-                      eventBus.on('transaction_sync_response', this._onTransactionSyncResponse.bind(this));
-                      eventBus.on('shard_sync_request', this._onSyncShard.bind(this));
-                      eventBus.on('wallet_transaction_sync', this._onSyncWalletBalance.bind(this));
-                      eventBus.on('wallet_transaction_sync_response', this._onSyncWalletBalanceResponse.bind(this));
-                      eventBus.on('transaction_validation_start', this._onTransactionValidationRequest.bind(this));
-                      eventBus.on('transaction_validation_response', this._onTransactionValidationResponse.bind(this));
-                      eventBus.on('transaction_spend_request', this._onSyncTransactionSpendTransaction.bind(this));
-                      eventBus.on('transaction_output_spend_request', this._onSyncOutputSpendTransaction.bind(this));
-                      eventBus.on('transaction_output_spend_response', this._onSyncOutputSpendTransactionResponse.bind(this));
-                  });
+        eventBus.on('transaction_list_propagate', this.onPropagateTransactionList.bind(this));
+        eventBus.on('peer_connection_new', this._onNewPeerConnection.bind(this));
+        eventBus.on('peer_connection_closed', this._onPeerConnectionClosed.bind(this));
+        eventBus.on('transaction_new_request_proxy', this._onTransactionProxyRequest.bind(this));
+        eventBus.on('transaction_new_proxy', this._onTransactionProxy.bind(this));
+        eventBus.on('transaction_new', this._onNewTransaction.bind(this));
+        eventBus.on('transaction_sync', this._onSyncTransaction.bind(this));
+        eventBus.on('transaction_sync_response', this._onTransactionSyncResponse.bind(this));
+        eventBus.on('shard_sync_request', this._onSyncShard.bind(this));
+        eventBus.on('wallet_transaction_sync', this._onSyncWalletBalance.bind(this));
+        eventBus.on('wallet_transaction_sync_response', this._onSyncWalletBalanceResponse.bind(this));
+        eventBus.on('transaction_validation_start', this._onTransactionValidationRequest.bind(this));
+        eventBus.on('transaction_validation_response', this._onTransactionValidationResponse.bind(this));
+        eventBus.on('transaction_spend_request', this._onSyncTransactionSpendTransaction.bind(this));
+        eventBus.on('transaction_output_spend_request', this._onSyncOutputSpendTransaction.bind(this));
+        eventBus.on('transaction_output_spend_response', this._onSyncOutputSpendTransactionResponse.bind(this));
+        walletSync.startSpendQueueBackfill(syncSession);
     }
 
     initialize(initializeEventsOnly, createWalletIfNotExists) {
@@ -2189,7 +2188,6 @@ class Wallet {
                                });
                            }
 
-                           this._initializeEvents();
                            return database.getRepository('keychain').getWalletDefaultKeyIdentifier(walletID)
                                           .then(defaultKeyIdentifier => {
                                               const extendedPrivateKey           = this.getActiveWalletKey(this.getDefaultActiveWallet());
@@ -2208,7 +2206,7 @@ class Wallet {
 
                                               this._generateWalletAddresses();
 
-                                              return walletID;
+                                              return this._initializeEvents().then(() => walletID);
                                           });
                        })
                        .catch((err) => {
@@ -2219,9 +2217,8 @@ class Wallet {
                        });
         }
         else {
-            this._initializeEvents();
             this.initialized = true;
-            return Promise.resolve(this.getDefaultActiveWallet());
+            return this._initializeEvents().then(() => this.getDefaultActiveWallet());
         }
     }
 
@@ -2229,6 +2226,7 @@ class Wallet {
         this.initialized = false;
         walletSync.close().then(_ => _).catch(_ => _);
         walletTransactionConsensus.stop();
+        clearTimeout(this.autoAggregateStartupTimer);
         task.removeTask('transaction_propagate');
         task.removeTask('auto_aggregate_transaction');
         eventBus.removeAllListeners('peer_connection_new');
@@ -2241,7 +2239,7 @@ class Wallet {
         eventBus.removeAllListeners('shard_sync_request');
         eventBus.removeAllListeners('wallet_transaction_sync');
         eventBus.removeAllListeners('wallet_transaction_sync_response');
-        eventBus.removeAllListeners('transaction_validation_request');
+        eventBus.removeAllListeners('transaction_validation_start');
         eventBus.removeAllListeners('transaction_validation_response');
         eventBus.removeAllListeners('transaction_spend_request');
         eventBus.removeAllListeners('transaction_output_spend_request');

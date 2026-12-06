@@ -993,7 +993,7 @@ class Peer {
         return content;
     }
 
-    transactionSyncRequest(transactionID, options = {}) {
+    async transactionSyncRequest(transactionID, options = {}) {
         const {
                   depth          : currentDepth,
                   request_node_id: requestNodeID,
@@ -1006,8 +1006,8 @@ class Peer {
                   attempt
               } = options;
 
-        if (!forceRequestSync && !dispatchRequest && walletSync.hasPendingTransaction(transactionID)) {
-            return Promise.resolve();
+        if (!forceRequestSync && !dispatchRequest && await walletSync.hasPendingTransaction(transactionID)) {
+            return;
         }
 
         wallet.flagTransactionAsRequested(transactionID);

@@ -2971,17 +2971,83 @@ export default class Transaction {
         });
     }
 
-    getMissingInputTransactions() {
+    _readSpendQueueRows(sql, parameters) {
         return new Promise((resolve, reject) => {
-            this.database.all('select output_transaction_id as transaction_id from transaction_input where output_transaction_id not in (select transaction_id from `transaction`)',
-                (err, transactions) => {
-                    if (err) {
-                        console.log(err);
-                        return reject(err);
-                    }
-                    resolve(transactions);
-                });
+            this.database.all(sql, parameters, (error, rows) => error ? reject(error) : resolve(rows));
         });
+    }
+
+    async getSpendQueueEnd(source, walletKey) {
+        if (source === 'wallet') {
+            if (!walletKey) return undefined;
+            const [last] = await this._readSpendQueueRows(`
+                SELECT rowid AS cursor, create_date AS cursor_date,
+                       (SELECT max(rowid) FROM transaction_output) AS max_cursor
+                FROM transaction_output INDEXED BY idx_transaction_output_address_key_identifier_create_date
+                WHERE address_key_identifier = ?
+                ORDER BY create_date DESC, rowid DESC LIMIT 1`, [walletKey]);
+            return last;
+        }
+
+        const table = source === 'inputs' ? 'transaction_input' : 'transaction_output';
+        const [last] = await this._readSpendQueueRows(`SELECT rowid AS cursor FROM ${table} ORDER BY rowid DESC LIMIT 1`, []);
+        return last;
+    }
+
+    _readOutputSpendQueuePage(index, where, orderBy, parameters, limit, walletOnly = false) {
+        return this._readSpendQueueRows(`
+            WITH page AS (
+                SELECT o.rowid AS cursor, o.create_date AS cursor_date, o.transaction_id,
+                       o.shard_id, o.output_position, o.address_key_identifier,
+                       o.is_spent, o.is_double_spend, o.is_stable
+                FROM transaction_output AS o ${index}
+                WHERE ${where}
+                ORDER BY ${orderBy} LIMIT ?
+            )
+            SELECT page.cursor, page.cursor_date, page.transaction_id, page.shard_id,
+                   page.output_position, page.address_key_identifier,
+                   (page.is_spent = 0 AND page.is_double_spend = 0 AND t.status != 3
+                    ${walletOnly ? 'AND page.is_stable = 1' : ''}) AS eligible
+            FROM page LEFT JOIN \`transaction\` AS t ON t.transaction_id = page.transaction_id
+            ORDER BY ${walletOnly ? 'page.cursor_date, ' : ''}page.cursor`, [...parameters, limit]);
+    }
+
+    async getWalletSpendQueuePage(walletKey, after, end, limit) {
+        if (!walletKey) return [];
+        const index = 'INDEXED BY idx_transaction_output_address_key_identifier_create_date';
+        const keyFilter = 'o.address_key_identifier = ?';
+        let rows = [];
+        if (after) {
+            // Seeking within a timestamp avoids revisiting its earlier rowids
+            // when many outputs were created in the same second.
+            rows = await this._readOutputSpendQueuePage(index,
+                `${keyFilter} AND o.create_date = ? AND o.rowid > ? AND o.rowid <= ?`,
+                'o.rowid', [walletKey, after.cursor_date, after.cursor,
+                    after.cursor_date === end.cursor_date ? end.cursor : end.max_cursor], limit, true);
+            if (rows.length === limit || after.cursor_date === end.cursor_date) return rows;
+        }
+        const lowerBound = after ? ' AND o.create_date > ?' : '';
+        const later = await this._readOutputSpendQueuePage(index,
+            `${keyFilter}${lowerBound} AND o.create_date <= ? AND o.rowid <= ?
+             AND (o.create_date < ? OR o.rowid <= ?)`,
+            'o.create_date, o.rowid', [walletKey, ...(after ? [after.cursor_date] : []),
+                end.cursor_date, end.max_cursor, end.cursor_date, end.cursor], limit - rows.length, true);
+        return rows.concat(later);
+    }
+
+    getSpendQueuePage(source, after, end, limit) {
+        const range = after ? 'o.rowid > ? AND o.rowid <= ?' : 'o.rowid <= ?';
+        const parameters = after ? [after.cursor, end.cursor] : [end.cursor];
+        if (source !== 'inputs') {
+            // Drive the join from a physical page without a ledger-wide sort.
+            return this._readOutputSpendQueuePage('NOT INDEXED', range, 'o.rowid', parameters, limit);
+        }
+        return this._readSpendQueueRows(`
+            SELECT o.rowid AS cursor,
+                   CASE WHEN NOT EXISTS (SELECT 1 FROM \`transaction\` AS t WHERE t.transaction_id = o.output_transaction_id)
+                        THEN o.output_transaction_id END AS missing_transaction_id
+            FROM transaction_input AS o
+            WHERE ${range} ORDER BY o.rowid LIMIT ?`, [...parameters, limit]);
     }
 
     expireTransactions(expireTime, addressKeyIdentifierList) {
