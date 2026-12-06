@@ -3,6 +3,7 @@ import wallet from '../../core/wallet/wallet';
 import database from '../../database/database';
 import _ from 'lodash';
 import WalletUtils from '../../core/wallet/wallet-utils';
+import {sendApiError} from '../api-error';
 
 
 /**
@@ -51,7 +52,8 @@ class _OBexeX0f0MsnL1S3 extends Endpoint {
                                 address_public_key    : publicKey
                             }
                         });
-                    });
+                    })
+                    .catch(e => sendApiError(res, 'could not read the wallet public key', e));
         }
     }
 }

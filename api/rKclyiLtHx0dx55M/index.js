@@ -9,6 +9,7 @@ import config from '../../core/config/config';
 import cache from '../../core/cache';
 import mutex from '../../core/mutex';
 import walletTransactionConsensus from '../../core/wallet/wallet-transaction-consensus';
+import {sendApiError} from '../api-error';
 
 // a wallet with more unspent outputs than this has its balance summed at most
 // once every CAPPED_WALLET_CACHE_TIME instead of every WALLET_CACHE_TIME:
@@ -165,18 +166,33 @@ class _rKclyiLtHx0dx55M extends Endpoint {
         const walletReady = keyIdentifier !== undefined && keyIdentifier !== null;
         database.getRepository('address');
         mutex.lock(['get_stat_summary'], unlock => {
+            // the lock is released once, whether the answer was sent or failed
+            let released  = false;
+            const release = () => {
+                if (!released) {
+                    released = true;
+                    unlock();
+                }
+            };
+            // what was being done, for the answer when it fails
+            let stage     = 'counting the wallet balance';
             this.getWalletBalance(keyIdentifier)
                 .then(([unspentOutputCount, stable, unstable]) => {
+                    stage = 'counting the wallet transactions';
                     return (walletReady ? this.getCachedIfPresent(this.walletCacheKey('count_wallet_total', keyIdentifier), () => wallet.getTransactionCount()) : Promise.resolve(null))
                         .then(transactionCount => {
+                            stage                       = 'counting the wallet pending transactions';
                             const transactionRepository = database.getRepository('transaction', genesisConfig.genesis_shard_id);
                             return (walletReady ? this.getCachedIfPresent(this.walletCacheKey('count_wallet_unstable', keyIdentifier), () => transactionRepository.countWalletUnstableTransactions(keyIdentifier)) : Promise.resolve(null))
                                 .then(pendingTransactionCount => {
+                                    stage = 'counting unstable transactions';
                                     return this.getLedgerCount('count_unstable', () => transactionRepository.countAllUnstableTransactions())
                                                .then(countAllUnstableTransactions => {
+                                                   stage = 'counting all transactions';
                                                    return this.getLedgerCount('count_all', () => transactionRepository.countAllTransactions())
                                                               .then(countAllTransactions => {
-                                                                  unlock();
+                                                                  release();
+                                                                  stage = 'sending the answer';
                                                                   res.send({
                                                                       balance    : {
                                                                           stable,
@@ -210,11 +226,8 @@ class _rKclyiLtHx0dx55M extends Endpoint {
                                 });
                         });
                 }).catch(e => {
-                unlock();
-                res.send({
-                    api_status : 'fail',
-                    api_message: `unexpected generic api error: (${e})`
-                });
+                release();
+                sendApiError(res, `stat summary failed while ${stage}`, e);
             });
         });
     }

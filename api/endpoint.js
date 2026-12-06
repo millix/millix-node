@@ -1,6 +1,7 @@
 import database from '../database/database';
 import walletUtils from '../core/wallet/wallet-utils';
 import server from './server';
+import {sendApiError} from './api-error';
 
 export default class Endpoint {
     constructor(endpoint) {
@@ -10,6 +11,19 @@ export default class Endpoint {
 
     handler() {
         throw new Error('You must to implement the method handler!');
+    }
+
+    /**
+     * runs the handler: an error it throws is answered as this api's failure
+     * (an error in a promise the handler starts is the handler's to answer)
+     */
+    runHandler(app, req, res) {
+        try {
+            this.handler(app, req, res);
+        }
+        catch (e) {
+            sendApiError(res, `api ${this.endpoint} failed`, e);
+        }
     }
 
     onRequest(app, permission, req, res) {
@@ -38,15 +52,12 @@ export default class Endpoint {
                             });
                         }
 
-                        this.handler(app, req, res);
+                        this.runHandler(app, req, res);
                     })
-                    .catch(e => res.send({
-                        api_status : 'fail',
-                        api_message: `unexpected generic api error: (${e})`
-                    }));
+                    .catch(e => sendApiError(res, 'could not check the node identity', e));
         }
         else {
-            this.handler(app, req, res);
+            this.runHandler(app, req, res);
         }
     }
 

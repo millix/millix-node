@@ -56,7 +56,7 @@ export default class Node {
                     nodeID
                 ], (err, row) => {
                     if (err) {
-                        return reject();
+                        return reject(err);
                     }
                     resolve(row ? row.value : undefined);
                 });
@@ -71,7 +71,7 @@ export default class Node {
                     nodeID
                 ], (err, row) => {
                     if (err) {
-                        return reject();
+                        return reject(err);
                     }
                     resolve(row ? row.value : undefined);
                 });
@@ -207,7 +207,7 @@ export default class Node {
                               }            = Database.buildUpdate('UPDATE node', set, {node_id: node.node_id});
                         this.database.run(sql, parameters, err => {
                             console.log(`[database] update node ${url} with id ${node.node_id}`);
-                            return err ? reject() : resolve();
+                            return err ? reject(err) : resolve();
                         });
                         return;
                     }

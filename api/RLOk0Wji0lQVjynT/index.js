@@ -1,6 +1,7 @@
 import Endpoint from '../endpoint';
 import os from 'os';
 import {NODE_MILLIX_BUILD_DATE, NODE_MILLIX_VERSION} from '../../core/config/config';
+import {sendApiError} from '../api-error';
 
 
 /**
@@ -65,10 +66,7 @@ class _RLOk0Wji0lQVjynT extends Endpoint {
             });
         }
         catch (e) {
-            res.send({
-                api_status : 'fail',
-                api_message: `unexpected generic api error: (${e})`
-            });
+            sendApiError(res, 'could not read the os info', e);
         }
     }
 }
