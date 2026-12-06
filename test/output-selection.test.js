@@ -5,7 +5,7 @@ import config from '../core/config/config';
 import database from '../database/database';
 import wallet from '../core/wallet/wallet';
 import walletUtils from '../core/wallet/wallet-utils';
-import {findChosenOutputs, selectOutputs} from '../core/wallet/output-selection';
+import {selectOutputs} from '../core/wallet/output-selection';
 import {stubRepositories} from './helper';
 
 // which unspent outputs pay a transaction: the fewest that pay it, of those
@@ -128,39 +128,6 @@ describe('the output selection', () => {
             error: 'transaction_input_max_error',
             data : {amount_max: 128000}
         });
-    });
-});
-
-describe('the outputs a sender names', () => {
-    const free = [
-        {transaction_id: 'a', output_position: 0, amount: 10},
-        {transaction_id: 'a', output_position: 1, amount: 20},
-        {transaction_id: 'b', output_position: 0, amount: 30}
-    ];
-
-    test('are found among the free outputs, in the order named', () => {
-        assert.deepEqual(findChosenOutputs(free, [
-            {transaction_id: 'b', output_position: 0},
-            {transaction_id: 'a', output_position: 1}
-        ], 128), [free[2], free[1]]);
-    });
-
-    test('one that is not a free output of the wallet is refused', () => {
-        assert.throws(() => findChosenOutputs(free, [{transaction_id: 'c', output_position: 0}], 128), {error: 'transaction_input_not_free'});
-    });
-
-    test('a list that is empty, malformed, repeats an output or is over the input limit is refused', () => {
-        assert.throws(() => findChosenOutputs(free, [], 128), {error: 'transaction_input_list_invalid'});
-        assert.throws(() => findChosenOutputs(free, 'a', 128), {error: 'transaction_input_list_invalid'});
-        assert.throws(() => findChosenOutputs(free, [{transaction_id: 'a', output_position: '0'}], 128), {error: 'transaction_input_list_invalid'});
-        assert.throws(() => findChosenOutputs(free, [
-            {transaction_id: 'a', output_position: 0},
-            {transaction_id: 'a', output_position: 0}
-        ], 128), {error: 'transaction_input_list_invalid'});
-        assert.throws(() => findChosenOutputs(free, [
-            {transaction_id: 'a', output_position: 0},
-            {transaction_id: 'a', output_position: 1}
-        ], 1), {error: 'transaction_input_max_error'});
     });
 });
 

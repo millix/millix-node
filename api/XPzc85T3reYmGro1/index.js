@@ -9,7 +9,6 @@ import base58 from 'bs58';
 import wallet from '../../core/wallet/wallet';
 import walletTransactionConsensus from '../../core/wallet/wallet-transaction-consensus';
 import config from '../../core/config/config';
-import {findChosenOutputs} from '../../core/wallet/output-selection';
 
 
 /**
@@ -22,26 +21,8 @@ class _XPzc85T3reYmGro1 extends Endpoint {
     }
 
     /**
-     * the wallet's free outputs a payload names to spend, or null when it
-     * names none
-     * @param transactionInputList [{transaction_id, output_position}]
-     * @returns {Promise<Array|null>}
-     */
-    getChosenOutputs(transactionInputList) {
-        if (transactionInputList === undefined || transactionInputList === null) {
-            return Promise.resolve(null);
-        }
-        return database.applyShards(shardID => database.getRepository('transaction', shardID).getFreeOutput(wallet.defaultKeyIdentifier))
-                       .then(outputs => findChosenOutputs(outputs, transactionInputList, config.TRANSACTION_INPUT_MAX));
-    }
-
-    /**
      * submits a new transaction from the active wallet, specifying the outputs
-     * and amounts to the node. this API builds the tx payload and submits it.
-     * the payload may name the outputs to spend in transaction_input_list:
-     * [{transaction_id, output_position}], free outputs of the wallet. the
-     * node spends from those only, smallest first until the amount and the
-     * fee are covered. without it the node chooses the outputs itself.
+     * and amounts to the node. this API builds the tx payload and submits it
      * @param app
      * @param req (p0: transaction_output_payload<require>)
      * @param res
@@ -115,8 +96,7 @@ class _XPzc85T3reYmGro1 extends Endpoint {
             }
 
             mutex.lock(['submit_transaction'], (unlock) => {
-                this.getChosenOutputs(transactionPartialPayload.transaction_input_list)
-                    .then(srcOutputs => wallet.addTransaction(transactionPartialPayload.transaction_output_list, transactionPartialPayload.transaction_output_fee, srcOutputs, transactionPartialPayload.version, transactionPartialPayload.transaction_output_attribute))
+                wallet.addTransaction(transactionPartialPayload.transaction_output_list, transactionPartialPayload.transaction_output_fee, null, transactionPartialPayload.version, transactionPartialPayload.transaction_output_attribute)
                       .then(transaction => {
                           unlock();
                           res.send({
