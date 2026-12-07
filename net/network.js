@@ -92,6 +92,10 @@ class Network {
         return false;
     }
 
+    _isInitialPeer(url) {
+        return config.NODE_INITIAL_LIST.some(({host, port_protocol: port}) => url === `${config.WEBSOCKET_PROTOCOL}${host}:${port}`);
+    }
+
     // general network functions
     _connectTo(prefix, ipAddress, port, portApi, id) {
         if (!this.initialized) {
@@ -103,7 +107,10 @@ class Network {
         else if (!prefix || !ipAddress || !port || portApi === undefined || id === this.nodeID) {
             return Promise.reject();
         }
-        else if (config.NODE_CONNECTION_OUTBOUND_WHITELIST.length > 0 && (!id || !config.NODE_CONNECTION_OUTBOUND_WHITELIST.includes(id))) {
+
+        const url = `${prefix}${ipAddress}:${port}`;
+        const whitelist = config.NODE_CONNECTION_OUTBOUND_WHITELIST;
+        if (whitelist.length > 0 && (id ? !whitelist.includes(id) : !this._isInitialPeer(url))) {
             return Promise.reject();
         }
 
@@ -113,8 +120,6 @@ class Network {
         }
 
         return new Promise((resolve, reject) => {
-
-            let url = prefix + ipAddress + ':' + port;
 
             if (!url || this._selfConnectionNode.has(url) || (id && this._nodeRegistry[id])) {
                 return reject(this._selfConnectionNode.has(url) ? 'self-connection' : `node ${id} is already connected`);
@@ -198,6 +203,11 @@ class Network {
         const content     = jsonMessage.content;
 
         statistics.newEvent(messageType);
+
+        if (messageType === 'node_handshake_challenge_response') {
+            ws.emit(jsonMessage.type, content);
+            return;
+        }
 
         eventBus.emit(jsonMessage.type, content, ws);
     }
@@ -408,7 +418,6 @@ class Network {
             };
 
             if (!isInboundConnection) {
-                // force node registration on new inbound node connection
                 let peerNodeID;
                 try {
                     peerNodeID = this.getNodeIdFromWebSocket(ws);
@@ -421,6 +430,20 @@ class Network {
                     console.log('[network warn]: cannot get node identity.' + e.message);
                     ws.terminate();
                     return reject('cannot_get_node_identity');
+                }
+
+                const whitelist = config.NODE_CONNECTION_OUTBOUND_WHITELIST;
+                if (whitelist.length > 0) {
+                    const nodeEntry = this._nodeList[ws.node];
+                    if (nodeEntry && !nodeEntry.node_id && this._isInitialPeer(ws.node)) {
+                        nodeEntry.node_id = peerNodeID;
+                    }
+
+                    if (!whitelist.includes(peerNodeID)) {
+                        console.log('[network warn]: node id not in NODE_CONNECTION_OUTBOUND_WHITELIST');
+                        ws.terminate();
+                        return reject('outbound_connection_blocked');
+                    }
                 }
 
                 database.getRepository('node')
@@ -472,114 +495,123 @@ class Network {
             }
         }).then(payload => {
             return new Promise((resolve, reject) => {
-                let callbackCalled = false;
-                eventBus.removeAllListeners('node_handshake_challenge_response:' + this.nodeConnectionID);
-                eventBus.once('node_handshake_challenge_response:' + this.nodeConnectionID, (eventData, _) => {
-                    if (!callbackCalled) {
-                        callbackCalled = true;
+                if (ws.readyState !== ws.OPEN) {
+                    return reject('handshake_connection_closed');
+                }
 
-                        if (!this.initialized) {
-                            return resolve('network_not_initialized');
-                        }
+                const responseEvent = 'node_handshake_challenge_response:' + payload.content.connection_id;
+                const cleanup = () => {
+                    clearTimeout(timeout);
+                    ws.removeListener(responseEvent, onResponse);
+                    ws.removeListener('close', onClose);
+                };
+                const onClose = () => {
+                    cleanup();
+                    reject('handshake_connection_closed');
+                };
+                const onResponse = eventData => {
+                    cleanup();
 
-                        let peerNodeID;
-                        const nodeRepository = database.getRepository('node');
-
-                        if (payload.content.registration_required) {
-                            peerNodeID = eventData.node_id;
-                            if (!walletUtils.isValidNodeIdentity(peerNodeID, eventData.public_key, this.nodeID, eventData.signature)) {
-                                console.log('[network warn]: invalid node identity.');
-                                ws.terminate();
-                                return reject('invalid_node_identity');
-                            }
-                            else if (ws.inBound && config.NODE_CONNECTION_INBOUND_WHITELIST.length > 0 && !config.NODE_CONNECTION_INBOUND_WHITELIST.includes(peerNodeID)) {
-                                console.log('[network warn]: node id not in NODE_CONNECTION_INBOUND_WHITELIST');
-                                ws.terminate();
-                                return reject('inbound_connection_blocked');
-                            }
-                            ws.nodeID = peerNodeID;
-                            nodeRepository.addNodeAttribute(peerNodeID, 'node_public_key', eventData.public_key)
-                                          .catch(() => {
-                                              console.log('[network warn]: registration error.');
-                                          });
-                        }
-                        else {
-                            const peerNodeID  = ws.nodeID;
-                            let nodePublicKey = this.getNodePublicKeyFromWebSocket(ws);
-                            if (!nodePublicKey) {
-                                console.log('[network warn]: cannot get node identity from certificate. ');
-                                ws.terminate();
-                                return reject('invalid_node_identity');
-                            }
-                            nodeRepository.addNodeAttribute(peerNodeID, 'node_public_key', nodePublicKey)
-                                          .catch(() => {
-                                              console.log('[network warn]: registration error.');
-                                          });
-                        }
-                        // set connection ready
-                        let extra = {};
-
-                        if (ws.inBound && this.hasOutboundConnectionsSlotAvailable() && !(config.NODE_CONNECTION_OUTBOUND_WHITELIST.length > 0 && !config.NODE_CONNECTION_OUTBOUND_WHITELIST.includes(peerNodeID))) {
-                            ws.reservedOutboundSlot = true;
-                            this._bidirectionalInboundConnectionCount++;
-                            extra['enable_inbound_stream'] = true;
-                        }
-
-                        peer.sendConnectionReady(extra, ws);
-
-                        // request peer attributes
-                        this._requestAllNodeAttribute(ws);
-                        // send peer list to the new node
-                        peer.sendNodeList(ws).then(_ => _);
-
-                        database.getRepository('node')
-                                .addNode({
-                                    ...this.nodeList[ws.node],
-                                    status: 2
-                                })
-                                .then(() => eventBus.emit('node_list_update'))
-                                .catch(() => eventBus.emit('node_list_update'));
-
-                        if (config.NODE_NAT_PMP_CHECK) {
-                            peer.sendNATCheck({
-                                url: config.WEBSOCKET_PROTOCOL + this.nodePublicIp + ':' + config.NODE_PORT
-                            }, ws);
-                        }
-
-                        if (config.NODE_STORAGE_PORT_CHECK && !sender.isPublic) {
-                            peer.sendEndpointProbeRequest({
-                                url          : `https://${this.nodePublicIp}:${config.NODE_PORT_STORAGE_PROVIDER}`,
-                                endpoint_type: 'https'
-                            }, ws);
-                        }
-
-                        if (config.NODE_STORAGE_PORT_CHECK && !receiver.isPublic) {
-                            peer.sendEndpointProbeRequest({
-                                url          : `https://${this.nodePublicIp}:${config.NODE_PORT_STORAGE_RECEIVER}`,
-                                endpoint_type: 'https'
-                            }, ws);
-                        }
-
-                        eventBus.emit('peer_connection_new', ws);
-                        eventBus.emit('node_status_update');
-                        resolve();
+                    if (!this.initialized) {
+                        return reject('network_not_initialized');
                     }
-                });
 
-                ws.readyState === ws.OPEN && ws.send(JSON.stringify(payload));
-
-                setTimeout(() => {
-                    if (!callbackCalled) {
-                        callbackCalled = true;
-                        eventBus.removeAllListeners('node_handshake_challenge_response:' + this.nodeConnectionID);
-                        ws.terminate();
-                        reject('handshake_timeout');
+                    const registrationRequired = payload.content.registration_required;
+                    const peerNodeID = registrationRequired ? eventData?.node_id : ws.nodeID;
+                    const whitelist = config.NODE_CONNECTION_OUTBOUND_WHITELIST;
+                    let nodePublicKey;
+                    if (registrationRequired) {
+                        nodePublicKey = eventData?.public_key;
+                        if (!peerNodeID || (!isInboundConnection && whitelist.length > 0 && peerNodeID !== ws.nodeID) ||
+                            !walletUtils.isValidNodeIdentity(peerNodeID, nodePublicKey, this.nodeID, eventData.signature)) {
+                            console.log('[network warn]: invalid node identity.');
+                            ws.terminate();
+                            return reject('invalid_node_identity');
+                        }
+                        if (ws.inBound && config.NODE_CONNECTION_INBOUND_WHITELIST.length > 0 && !config.NODE_CONNECTION_INBOUND_WHITELIST.includes(peerNodeID)) {
+                            console.log('[network warn]: node id not in NODE_CONNECTION_INBOUND_WHITELIST');
+                            ws.terminate();
+                            return reject('inbound_connection_blocked');
+                        }
+                        ws.nodeID = peerNodeID;
                     }
+                    else {
+                        nodePublicKey = this.getNodePublicKeyFromWebSocket(ws);
+                        if (!nodePublicKey) {
+                            console.log('[network warn]: cannot get node identity from certificate. ');
+                            ws.terminate();
+                            return reject('invalid_node_identity');
+                        }
+                    }
+
+                    const nodeRepository = database.getRepository('node');
+                    nodeRepository.addNodeAttribute(peerNodeID, 'node_public_key', nodePublicKey)
+                                  .catch(() => {
+                                      console.log('[network warn]: registration error.');
+                                  });
+
+                    let extra = {};
+                    if (ws.inBound && this.hasOutboundConnectionsSlotAvailable() && (whitelist.length === 0 || whitelist.includes(peerNodeID))) {
+                        ws.reservedOutboundSlot = true;
+                        this._bidirectionalInboundConnectionCount++;
+                        extra['enable_inbound_stream'] = true;
+                    }
+
+                    peer.sendConnectionReady(extra, ws);
+
+                    // request peer attributes
+                    this._requestAllNodeAttribute(ws);
+                    // send peer list to the new node
+                    peer.sendNodeList(ws).then(_ => _);
+
+                    nodeRepository.addNode({
+                                      ...this.nodeList[ws.node],
+                                      status: 2
+                                  })
+                                  .then(() => eventBus.emit('node_list_update'))
+                                  .catch(() => eventBus.emit('node_list_update'));
+
+                    if (config.NODE_NAT_PMP_CHECK) {
+                        peer.sendNATCheck({
+                            url: config.WEBSOCKET_PROTOCOL + this.nodePublicIp + ':' + config.NODE_PORT
+                        }, ws);
+                    }
+
+                    if (config.NODE_STORAGE_PORT_CHECK && !sender.isPublic) {
+                        peer.sendEndpointProbeRequest({
+                            url          : `https://${this.nodePublicIp}:${config.NODE_PORT_STORAGE_PROVIDER}`,
+                            endpoint_type: 'https'
+                        }, ws);
+                    }
+
+                    if (config.NODE_STORAGE_PORT_CHECK && !receiver.isPublic) {
+                        peer.sendEndpointProbeRequest({
+                            url          : `https://${this.nodePublicIp}:${config.NODE_PORT_STORAGE_RECEIVER}`,
+                            endpoint_type: 'https'
+                        }, ws);
+                    }
+
+                    eventBus.emit('peer_connection_new', ws);
+                    eventBus.emit('node_status_update');
+                    resolve();
+                };
+
+                const timeout = setTimeout(() => {
+                    cleanup();
+                    reject('handshake_timeout');
                 }, config.NETWORK_LONG_TIME_WAIT_MAX * 2);
+                ws.once(responseEvent, onResponse);
+                ws.once('close', onClose);
+                ws.send(JSON.stringify(payload));
             });
         }).catch(e => {
             console.log('[network warn]: error on connection handshake.', e);
-            ws.terminate();
+            if (ws.readyState === ws.OPEN) {
+                ws.terminate();
+            }
+            if (!isInboundConnection) {
+                throw e;
+            }
         });
     }
 
