@@ -11,6 +11,7 @@ import console from '../../core/console';
 import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
+import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 
 function hasUnboundSignerSQL(transactionIDColumn) {
     return `EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = ${transactionIDColumn} AND s.status = ${UNBOUND_SIGNER_STATUS})`;
@@ -533,6 +534,46 @@ export default class Transaction {
                     resolve(row.transaction_count);
                 }
             );
+        });
+    }
+
+    /**
+     * a wallet's transactions in this shard, sorted (core/wallet/wallet-page.js)
+     * @param keyIdentifier the wallet's address key identifier
+     * @param filter        {own, search}
+     * @param order         from parseOrder('transaction', ...)
+     * @param limit         the first rows in that order
+     */
+    listWalletTransactionPage(keyIdentifier, filter, order, limit) {
+        const {sql, parameters} = walletTransactionQuery(keyIdentifier, filter);
+        return this._allRows(`${sql.replace('{columns}', '*')} ORDER BY ${orderSQL(order)} LIMIT ${Number(limit)}`, parameters);
+    }
+
+    countWalletTransactionPage(keyIdentifier, filter) {
+        const {sql, parameters} = walletTransactionQuery(keyIdentifier, filter);
+        return this._allRows(sql.replace('{columns}', 'COUNT(*) AS total'), parameters).then(rows => rows[0].total);
+    }
+
+    /**
+     * a wallet's unspent outputs in this shard, sorted (core/wallet/wallet-page.js)
+     * @param keyIdentifier the wallet's address key identifier
+     * @param filter        {isStable, search}
+     * @param order         from parseOrder('unspent', ...)
+     * @param limit         the first rows in that order
+     */
+    listUnspentOutputPage(keyIdentifier, filter, order, limit) {
+        const {sql, parameters} = unspentOutputQuery(keyIdentifier, filter);
+        return this._allRows(`${sql.replace('{columns}', '*')} ORDER BY ${orderSQL(order)} LIMIT ${Number(limit)}`, parameters);
+    }
+
+    countUnspentOutputPage(keyIdentifier, filter) {
+        const {sql, parameters} = unspentOutputQuery(keyIdentifier, filter);
+        return this._allRows(sql.replace('{columns}', 'COUNT(*) AS total'), parameters).then(rows => rows[0].total);
+    }
+
+    _allRows(sql, parameters) {
+        return new Promise((resolve, reject) => {
+            this.database.all(sql, parameters, (err, rows) => err ? reject(err) : resolve(rows));
         });
     }
 
