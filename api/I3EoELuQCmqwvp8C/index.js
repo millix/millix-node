@@ -1,6 +1,7 @@
 import database from '../../database/database';
 import Endpoint from '../endpoint';
 import _ from 'lodash';
+import {isFlag, outputAmounts} from '../../core/wallet/ledger-read';
 
 
 /**
@@ -19,7 +20,10 @@ class _I3EoELuQCmqwvp8C extends Endpoint {
      *     address_key_identifier, p4: is_double_spend, p5:
      *     double_spend_date_begin, p6: double_spend_date_end, p7:
      *     output_transaction_id, p8: output_position, p9:
-     *     order_by="create_date desc", p10: record_limit=1000, p11: shard_id
+     *     order_by="create_date desc", p10: record_limit=1000, p11: shard_id,
+     *     p12: with_output_amount=0 (1 adds to each input output_amount: the
+     *     amount of the output it spends, from any shard; null when the node
+     *     does not hold it)
      * @param res
      */
     handler(app, req, res) {
@@ -45,7 +49,18 @@ class _I3EoELuQCmqwvp8C extends Endpoint {
                 'transaction_input.shard_id'      : shardID
             }, orderBy, limit);
         }, orderBy, limit, shardID)
-                .then(data => res.send(_.uniqBy(data, i => `${i.transaction_id}_${i.input_position}`)))
+                .then(data => _.uniqBy(data, i => `${i.transaction_id}_${i.input_position}`))
+                .then(data => !isFlag(req.query.p12) ? data : outputAmounts(database, data.map(input => ({
+                    transaction_id : input.output_transaction_id,
+                    output_position: input.output_position
+                }))).then(amounts => {
+                    data.forEach(input => {
+                        const amount        = amounts.get(`${input.output_transaction_id}:${input.output_position}`);
+                        input.output_amount = amount === undefined ? null : amount;
+                    });
+                    return data;
+                }))
+                .then(data => res.send(data))
                 .catch(e => res.send({
                     api_status : 'fail',
                     api_message: `unexpected generic api error: (${e})`

@@ -4,6 +4,7 @@ import async from 'async';
 import _ from 'lodash';
 import fileManager from '../../core/storage/file-manager';
 import wallet from '../../core/wallet/wallet';
+import {eachShard, isFlag, isKeyIdentifier, mergeSorted, parseListOrder, recipientsOf, SENT_ORDER} from '../../core/wallet/ledger-read';
 
 
 /**
@@ -23,10 +24,16 @@ class _F7APEv5JfCY1siyz extends Endpoint {
      *     create_date_end, p8: status, p9: version, p10:
      *     address_key_identifier, p11: attribute_type_id, p12: data_type,
      *     p13:order_by="create_date desc", p14: record_limit=1000, p15:
-     *     shard_id)
+     *     shard_id, p16: raw=0 (1: the data as stored, no file decrypted;
+     *     see _raw), p17: address_key_identifier_counterparty (with raw: only
+     *     transactions paying this key), p18: ids_only=0 (with raw: each row
+     *     only its transaction_id and dates))
      * @param res
      */
     handler(app, req, res) {
+        if (isFlag(req.query.p16)) {
+            return this._raw(req, res);
+        }
         const orderBy  = req.query.p13 || '`transaction`.create_date desc';
         const limit    = parseInt(req.query.p14) || 1000;
         const shardID  = req.query.p15 || undefined;
@@ -133,6 +140,57 @@ class _F7APEv5JfCY1siyz extends Endpoint {
             api_status : 'fail',
             api_message: `unexpected generic api error: (${e})`
         }));
+    }
+
+    /**
+     * the transactions a key sent (p10, required; any of their inputs is the
+     * key's) that carry the data attribute (p11, default
+     * transaction_output_metadata), its value as stored: no file is
+     * decrypted, and rows whose data has no file list are kept. each row has
+     * transaction_id, shard_id, transaction_date, transaction_create_date,
+     * version, attribute_value and recipient_list: every output not to the
+     * sender with its address, key identifier, amount and position, the fee
+     * left out. p17: only transactions paying that key; p18=1: each row only
+     * its transaction_id, shard_id, dates and version. p0-p9 filter as
+     * above; invalid transactions are left out unless p8 asks for a status.
+     * p12 (data_type) does not apply. order_by: create_date or
+     * transaction_date, asc or desc.
+     */
+    _raw(req, res) {
+        const key          = req.query.p10;
+        const counterparty = req.query.p17 || null;
+        const idsOnly      = isFlag(req.query.p18);
+        const limit        = parseInt(req.query.p14) || 1000;
+        const order        = parseListOrder(SENT_ORDER.columns, SENT_ORDER.tail, String(req.query.p13 || 'create_date desc').replace(/^`?transaction`?\./, ''));
+        if (!isKeyIdentifier(key) || (counterparty && !isKeyIdentifier(counterparty))) {
+            return res.status(400).send({
+                api_status : 'fail',
+                api_message: 'p10<address_key_identifier> is required with p16<raw>; p17 is a key identifier'
+            });
+        }
+        if (!order) {
+            return res.status(400).send({
+                api_status : 'fail',
+                api_message: 'p13<order_by> must be create_date or transaction_date, then asc or desc'
+            });
+        }
+        const filter = {
+            key,
+            counterparty,
+            attributeTypeID: req.query.p11 || undefined,
+            idsOnly
+        };
+        eachShard(database, repository => repository.listSentRaw(req.query, filter, order, limit), req.query.p15 || undefined)
+            .then(rows => _.uniqBy(mergeSorted(rows, order), 'transaction_id').slice(0, limit))
+            .then(rows => idsOnly ? rows : recipientsOf(database, rows.map(row => row.transaction_id), key).then(recipients => {
+                rows.forEach(row => row.recipient_list = recipients.get(row.transaction_id) || []);
+                return rows;
+            }))
+            .then(rows => res.send(rows))
+            .catch(e => res.send({
+                api_status : 'fail',
+                api_message: `unexpected generic api error: (${e})`
+            }));
     }
 }
 

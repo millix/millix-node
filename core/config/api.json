@@ -953,6 +953,69 @@
       "version_released": "1.26.1",
       "permission": "{\"require_identity\": true, \"private\": false}",
       "enable": true
+    },
+    {
+      "id": "vVim6LsH1WkJdjO0",
+      "name": "list_transaction_output_paid",
+      "description": "returns a page of the outputs paid to a key identifier (or one address of it) in every shard, each with its sender and the transaction's data as stored, no file decrypted",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "tOy0IYGOvwHQqZdb",
+      "name": "list_transaction_output_attribute_window",
+      "description": "returns the data attribute rows of each shard between two cursors, optionally only those containing a text, each with its transaction's date and sender, and every shard's newest cursor",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "5fwxqSDWGs0U1skC",
+      "name": "get_transaction_link",
+      "description": "returns a transaction's parents and children, two steps each way, over every shard, each with is_stable",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "nt9rTs7W0A9kD3Dz",
+      "name": "list_node_transaction_count",
+      "description": "returns, for the transactions dated in a range, how many each node made and proxied, its last date and its proxy fee address, and the range's total",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "nhWvzs0a86RgyysT",
+      "name": "get_wallet_summary",
+      "description": "returns a wallet's transaction counts and sums over every shard: received, paid, fees, its own moves, outputs paid to it and transactions spending from it",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "vRUcZSWAuwJWbqbk",
+      "name": "list_wallet_counterparty",
+      "description": "returns every key a wallet dealt with over every shard, from a cursor on: what it paid each, what each paid it, the payments to many at once and the last date",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
+    },
+    {
+      "id": "boGkUicY8ZncHAcr",
+      "name": "list_payment_received",
+      "description": "returns the payments others made to a key identifier over every shard, newest stored first, each with its sender, optionally with their count, sum and first date",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": false}",
+      "enable": true
     }
   ]
 }

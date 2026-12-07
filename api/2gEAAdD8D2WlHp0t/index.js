@@ -1,6 +1,7 @@
 import Endpoint from '../endpoint';
 import database from '../../database/database';
 import {isKeyIdentifier, parseOrder, parsePage, parseSearch, readPage, requestParameters} from '../../core/wallet/wallet-page';
+import {isFlag, withWalletAmounts} from '../../core/wallet/ledger-read';
 
 
 /**
@@ -20,7 +21,10 @@ class _2gEAAdD8D2WlHp0t extends Endpoint {
      *     record_limit=20 (at most 1000), p3: order_by="transaction_date
      *     desc" (transaction_date, amount or type; asc or desc), p4:
      *     include_own=1 (0 leaves out the wallet's own moves), p5: search
-     *     (the start of a transaction id, an amount or a key identifier))
+     *     (the start of a transaction id, an amount or a key identifier), p6:
+     *     with_amount=0 (1 adds to each row amount_received: its outputs to
+     *     the wallet, the fee output left out; amount_spent: the wallet's
+     *     outputs its inputs spent, from any shard; and is_stable))
      * @param res
      */
     handler(app, req, res) {
@@ -48,7 +52,12 @@ class _2gEAAdD8D2WlHp0t extends Endpoint {
             order,
             count: repository => repository.countWalletTransactionPage(parameters.p0, filter),
             list : (repository, o, n) => repository.listWalletTransactionPage(parameters.p0, filter, o, n)
-        }).then(({count, rows}) => res.send({
+        }).then(({count, rows}) => (isFlag(parameters.p6) ? withWalletAmounts(database, rows, parameters.p0) : Promise.resolve(rows))
+            .then(list => ({
+                count,
+                rows: list
+            }))
+        ).then(({count, rows}) => res.send({
             transaction_count: count,
             transaction_list : rows
         })).catch(e => res.send({

@@ -15,25 +15,29 @@ class _zLsiAkocn90e3K6R extends Endpoint {
      * returns the available (stable) balance and pending (unstable) balance of
      * an address
      * @param app
-     * @param req (p0: address<required>)
+     * @param req (p0: address<required unless p1>, p1: address_key_identifier
+     *     (when p0 is not given: the balance of every address of the key))
      * @param res
      * @returns {*}
      */
     handler(app, req, res) {
-        if (!req.query.p0) {
+        if (!req.query.p0 && !req.query.p1) {
             return res.status(400).send({
                 api_status : 'fail',
                 api_message: 'p0<address> is required'
             });
         }
 
+        // a key identifier's balance is its wallet's: every address of the key
+        const balance = (transactionRepository, stable) => req.query.p0 ? transactionRepository.getAddressBalance(req.query.p0, stable)
+                                                                        : transactionRepository.getWalletBalance(req.query.p1, stable);
         database.applyShards((shardID) => {
             const transactionRepository = database.getRepository('transaction', shardID);
-            return transactionRepository.getAddressBalance(req.query.p0, true);
+            return balance(transactionRepository, true);
         }).then(balances => _.sum(balances)).then(stable => {
             return database.applyShards((shardID) => {
                 const transactionRepository = database.getRepository('transaction', shardID);
-                return transactionRepository.getAddressBalance(req.query.p0, false);
+                return balance(transactionRepository, false);
             }).then(balances => _.sum(balances)).then(unstable => res.send({
                 stable,
                 unstable
