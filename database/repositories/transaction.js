@@ -12,6 +12,16 @@ import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
+import {
+    attributeWindowQuery,
+    marks,
+    nodeTransactionCountQuery,
+    orderSQL as ledgerOrderSQL,
+    outputPaidQuery,
+    paymentReceivedQuery,
+    sentRawQuery,
+    WALLET_SUMMARY
+} from '../../core/wallet/ledger-read';
 
 function hasUnboundSignerSQL(transactionIDColumn) {
     return `EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = ${transactionIDColumn} AND s.status = ${UNBOUND_SIGNER_STATUS})`;
@@ -574,6 +584,165 @@ export default class Transaction {
     _allRows(sql, parameters) {
         return new Promise((resolve, reject) => {
             this.database.all(sql, parameters, (err, rows) => err ? reject(err) : resolve(rows));
+        });
+    }
+
+    // reads for list_transaction_output_paid, list_transaction_output_attribute_window,
+    // get_transaction_link, list_node_transaction_count, get_wallet_summary,
+    // list_wallet_counterparty, list_payment_received and the optional
+    // modes of the endpoints they extend (core/wallet/ledger-read.js)
+
+    // the outputs of these transactions (optionally only those to a key)
+    listTransactionOutputOf(transactionIDList, keyIdentifier) {
+        const parameters = [...transactionIDList];
+        let sql          = `SELECT transaction_id, output_position, address, address_key_identifier, amount FROM transaction_output WHERE transaction_id IN (${marks(transactionIDList)})`;
+        if (keyIdentifier) {
+            parameters.push(keyIdentifier);
+            sql += ' AND address_key_identifier = ?';
+        }
+        return this._allRows(sql, parameters);
+    }
+
+    // the inputs of these transactions (optionally only those from a key)
+    listTransactionInputOf(transactionIDList, keyIdentifier) {
+        const parameters = [...transactionIDList];
+        let sql          = `SELECT transaction_id, input_position, output_transaction_id, output_position, address_key_identifier FROM transaction_input WHERE transaction_id IN (${marks(transactionIDList)})`;
+        if (keyIdentifier) {
+            parameters.push(keyIdentifier);
+            sql += ' AND address_key_identifier = ?';
+        }
+        return this._allRows(sql, parameters);
+    }
+
+    listTransactionHeaderOf(transactionIDList) {
+        return this._allRows(`SELECT transaction_id, transaction_date, is_stable, status FROM \`transaction\` WHERE transaction_id IN (${marks(transactionIDList)})`, transactionIDList);
+    }
+
+    // the parent links of these transactions (direction 'parent') or the
+    // links to them from their children (direction 'child')
+    listTransactionParentOf(transactionIDList, direction) {
+        const column = direction === 'parent' ? 'transaction_id_child' : 'transaction_id_parent';
+        return this._allRows(`SELECT transaction_id_child, transaction_id_parent FROM transaction_parent WHERE ${column} IN (${marks(transactionIDList)})`, transactionIDList);
+    }
+
+    // the inputs spending a transaction's outputs, with their transaction's status
+    listTransactionSpender(transactionID) {
+        return this._allRows('SELECT i.transaction_id, i.output_position, i.status, i.is_double_spend, t.status AS transaction_status FROM transaction_input i LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id WHERE i.output_transaction_id = ?', [transactionID]);
+    }
+
+    listOutputPaid(filter, order, limit) {
+        const {sql, parameters} = outputPaidQuery(filter);
+        return this._allRows(`${sql.replace('{columns}', '*')} ORDER BY ${ledgerOrderSQL(order)} LIMIT ${Number(limit)}`, parameters);
+    }
+
+    countOutputPaid(filter) {
+        const {sql, parameters} = outputPaidQuery(filter);
+        return this._allRows(sql.replace('{columns}', 'COUNT(*) AS total'), parameters).then(rows => rows[0].total);
+    }
+
+    listAttributeWindow(filter) {
+        const {sql, parameters} = attributeWindowQuery(filter);
+        return this._allRows(sql, parameters);
+    }
+
+    getAttributeCursorMax() {
+        return this._allRows('SELECT MAX(rowid) AS cursor_max FROM transaction_output_attribute', []).then(rows => rows[0].cursor_max || 0);
+    }
+
+    listNodeTransactionCount(range) {
+        const {sql, parameters} = nodeTransactionCountQuery(range);
+        return this._allRows(sql, parameters);
+    }
+
+    countTransactionInRange(range) {
+        const {total, parameters} = nodeTransactionCountQuery(range);
+        return this._allRows(total, parameters).then(rows => rows[0].transaction_count);
+    }
+
+    getWalletSummary(keyIdentifier) {
+        return this._allRows(WALLET_SUMMARY, [keyIdentifier]).then(rows => rows[0]);
+    }
+
+    // the rowid and transaction of a key's inputs or outputs after a cursor
+    listWalletRowSince(table, keyIdentifier, cursor) {
+        if (!['transaction_input', 'transaction_output'].includes(table)) {
+            return Promise.reject(new Error(`no table ${table}`));
+        }
+        return this._allRows(`SELECT rowid AS cursor, transaction_id FROM ${table} WHERE address_key_identifier = ? AND rowid > ? AND status != 3 ORDER BY rowid`, [keyIdentifier, cursor]);
+    }
+
+    // whom these transactions paid, other than the key (the fee left out)
+    listCounterpartyPaid(transactionIDList, keyIdentifier) {
+        return this._allRows(`SELECT o.transaction_id, o.address_key_identifier, t.transaction_date FROM transaction_output o JOIN \`transaction\` t ON t.transaction_id = o.transaction_id
+            WHERE o.transaction_id IN (${marks(transactionIDList)}) AND o.address_key_identifier != ? AND o.output_position >= 0 AND t.status != 3
+            GROUP BY o.transaction_id, o.address_key_identifier`, [...transactionIDList, keyIdentifier]);
+    }
+
+    listCounterpartyRecipient(transactionIDList) {
+        return this._allRows(`SELECT transaction_id, address_key_identifier FROM transaction_output WHERE transaction_id IN (${marks(transactionIDList)}) AND output_position >= 0`, transactionIDList);
+    }
+
+    // who paid into these transactions, other than the key
+    listCounterpartyPaidBy(transactionIDList, keyIdentifier) {
+        return this._allRows(`SELECT i.transaction_id, i.address_key_identifier, t.transaction_date FROM transaction_input i JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.transaction_id IN (${marks(transactionIDList)}) AND i.address_key_identifier IS NOT NULL AND i.address_key_identifier != ? AND t.status != 3
+            GROUP BY i.transaction_id, i.address_key_identifier`, [...transactionIDList, keyIdentifier]);
+    }
+
+    listPaymentReceived(filter, limit) {
+        const {sql, parameters} = paymentReceivedQuery(filter);
+        return this._allRows(`${sql.replace('{columns}', '*')} ORDER BY create_date DESC, transaction_id DESC, output_position DESC LIMIT ${Number(limit)}`, parameters);
+    }
+
+    getPaymentReceivedTotal(filter) {
+        const {sql, parameters} = paymentReceivedQuery(filter);
+        return this._allRows(sql.replace('{columns}', 'COUNT(*) AS transaction_output_count, COALESCE(SUM(amount), 0) AS amount_total, MIN(transaction_date) AS transaction_date_first'), parameters).then(rows => rows[0]);
+    }
+
+    listSentRaw(query, filter, order, limit) {
+        const {sql, parameters} = sentRawQuery(query, filter);
+        return this._allRows(`${sql.replace('{columns}', '*')} ORDER BY ${ledgerOrderSQL(order)} LIMIT ${Number(limit)}`, parameters);
+    }
+
+    /**
+     * list_transaction with the filters it had (where, as listTransactions
+     * takes them) and its optional ones: nodeID (made or proxied by that
+     * node), countOnly (the count of the rows), detail (each row's parent
+     * ids, output count and output amount, the fee left out)
+     */
+    listTransactionFiltered(where, {nodeID, countOnly, detail}, orderBy, limit, shardID) {
+        let {
+                sql,
+                parameters
+            } = Database.buildQuery(countOnly ? 'SELECT COUNT(*) AS transaction_count FROM `transaction`' : 'SELECT * FROM `transaction`', where, undefined, undefined, shardID);
+        if (nodeID) {
+            sql += `${parameters.length ? ' AND' : ' WHERE'} (node_id_origin = ? OR node_id_proxy = ?)`;
+            parameters.push(nodeID, nodeID);
+        }
+        if (countOnly) {
+            return this._allRows(sql, parameters);
+        }
+        sql += ` ORDER BY ${orderBy} LIMIT ?`;
+        parameters.push(limit);
+        return this._allRows(sql, parameters).then(rows => {
+            if (!detail || !rows.length) {
+                return rows;
+            }
+            const ids = rows.map(row => row.transaction_id);
+            return Promise.all([
+                this._allRows(`SELECT transaction_id_child, transaction_id_parent FROM transaction_parent WHERE transaction_id_child IN (${marks(ids)}) ORDER BY transaction_id_parent`, ids),
+                this._allRows(`SELECT transaction_id, COUNT(*) AS output_count, COALESCE(SUM(amount), 0) AS output_amount FROM transaction_output WHERE transaction_id IN (${marks(ids)}) AND output_position >= 0 GROUP BY transaction_id`, ids)
+            ]).then(([parents, outputs]) => {
+                const parentOf = new Map(ids.map(id => [id, []]));
+                parents.forEach(p => parentOf.get(p.transaction_id_child).push(p.transaction_id_parent));
+                const outputOf = new Map(outputs.map(o => [o.transaction_id, o]));
+                rows.forEach(row => {
+                    row.transaction_parent_id_list = parentOf.get(row.transaction_id);
+                    row.output_count               = outputOf.get(row.transaction_id)?.output_count || 0;
+                    row.output_amount              = outputOf.get(row.transaction_id)?.output_amount || 0;
+                });
+                return rows;
+            });
         });
     }
 

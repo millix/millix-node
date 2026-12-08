@@ -5,6 +5,7 @@ import _ from 'lodash';
 import walletSync from '../../core/wallet/wallet-sync';
 import transactionDataUtils from '../../core/utils/transaction-data-utils';
 import {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
+import {isFlag, withSpendDetail} from '../../core/wallet/ledger-read';
 
 
 /**
@@ -19,25 +20,35 @@ class _IBHgAmydZbmTUAe8 extends Endpoint {
      * returns a single record with all information about a transaction as
      * indicated by transaction_id in the indicated shard
      * @param app
-     * @param req (p0: transaction_id<required>, p1: shard_id<required>)
+     * @param req (p0: transaction_id<required>, p1: shard_id (when not given:
+     *     the first shard holding it), p2: with_amount=0 (1 adds to each
+     *     input amount: the amount of the output it spends, from any shard,
+     *     null when not held; and to each output spent_transaction_id: the
+     *     valid transaction spending it, not a double spend, null when none))
      * @param res
      * @returns {*}
      */
     handler(app, req, res) {
-        if (!req.query.p0 || !req.query.p1) {
+        if (!req.query.p0) {
             return res.status(400).send({
                 api_status : 'fail',
                 api_message: 'p0<transaction_id> and p1<shard_id> are required'
             });
         }
-        database.firstShardORShardZeroRepository('transaction', req.query.p1, transactionRepository => {
+        const read = transactionRepository => {
             return new Promise((resolve, reject) => {
                 transactionRepository.getTransactionExtended({
                     '`transaction`.transaction_id': req.query.p0,
-                    '`transaction`.shard_id'      : req.query.p1
+                    '`transaction`.shard_id'      : req.query.p1 || undefined
                 }).then(data => data.length > 0 ? resolve(data) : reject()).catch(reject);
             });
-        }).then(data => {
+        };
+        // without a shard id: the first shard that holds it
+        (req.query.p1 ? database.firstShardORShardZeroRepository('transaction', req.query.p1, read)
+                      : database.firstShards(shardID => {
+                          const transactionRepository = database.getRepository('transaction', shardID);
+                          return transactionRepository ? read(transactionRepository) : Promise.reject();
+                      })).then(data => {
             if (!data || data.length === 0) {
                 return data;
             }
@@ -103,7 +114,7 @@ class _IBHgAmydZbmTUAe8 extends Endpoint {
                 return this._getErrorStatus(req.query.p0).then(errorStatus => {
                     res.send({
                         api_status : errorStatus,
-                        api_message: `the transaction with id ${req.query.p0} was not found at shard ${req.query.p1}`
+                        api_message: req.query.p1 ? `the transaction with id ${req.query.p0} was not found at shard ${req.query.p1}` : `the transaction with id ${req.query.p0} was not found`
                     });
                 });
             }
@@ -199,7 +210,8 @@ class _IBHgAmydZbmTUAe8 extends Endpoint {
 
             });
 
-            res.send(transactionDataUtils.sortTransactionComponents(transaction));
+            const sorted = transactionDataUtils.sortTransactionComponents(transaction);
+            return (isFlag(req.query.p2) ? withSpendDetail(database, sorted) : Promise.resolve(sorted)).then(answer => res.send(answer));
         }).catch(e => res.send({
             api_status : 'fail',
             api_message: `unexpected generic api error: (${e})`
