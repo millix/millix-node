@@ -1303,43 +1303,71 @@ export class WalletTransactionConsensus {
             return;
         }
 
+        const resetWholeSource = config.CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET;
+        const validationCutoff = Math.floor(Date.now() / 1000) - 10 * 60;
+        const isOldAndValid = record => record.status !== 3 && record.is_stable === 1 &&
+            Number.isInteger(record.stable_date) && record.stable_date < validationCutoff;
+        const isValidOutput = output => output.status !== 3 && output.is_double_spend === 0;
+        const isOtherLiveSpender = spender => spender.transaction_id !== transaction.transaction_id &&
+            spender.status !== 3 &&
+            !this._transactionValidationRejected?.has(spender.transaction_id) &&
+            (spender.is_stable === 0 || spender.is_double_spend === 0);
+
         for (const input of transaction.transaction_input_list) {
-            if (input.output_transaction_id === invalidSourceTransactionID) {
+            const {output_transaction_id: sourceID, output_position: outputPosition} = input;
+            if (sourceID === invalidSourceTransactionID) {
                 continue;
             }
 
-            const resetWholeSource = config.CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET;
-            const blockedSources = await database.applyShards(async shardID => {
+            const sourceChecks = await database.applyShards(async shardID => {
                 try {
                     const repository = database.getRepository('transaction', shardID);
-                    const invalidSource = await repository.findInvalidInputSource([input], resetWholeSource);
-                    return [Boolean(invalidSource)];
+                    const [source, outputs] = await Promise.all([
+                        repository.getTransaction(sourceID),
+                        repository.getTransactionOutputs(sourceID)
+                    ]);
+                    if (!source && outputs.length === 0) {
+                        return [];
+                    }
+
+                    const inputOutput = outputs.find(output => output.output_position === outputPosition);
+                    return [{
+                        hasInputOutput: Boolean(inputOutput),
+                        releaseBlocked: source?.status === 3 || Boolean(inputOutput && (!source || !isValidOutput(inputOutput))),
+                        canResetSource: resetWholeSource && Boolean(source) && isOldAndValid(source) &&
+                            outputs.every(output => isValidOutput(output) && isOldAndValid(output))
+                    }];
                 }
                 catch {
                     // Leave the source untouched when its status cannot be checked.
+                    return [{releaseBlocked: true}];
+                }
+            });
+            if (sourceChecks.some(check => check.releaseBlocked) || !sourceChecks.some(check => check.hasInputOutput)) {
+                continue;
+            }
+
+            const releaseBlockedBySpenders = await database.applyShards(async shardID => {
+                try {
+                    const repository = database.getRepository('transaction', shardID);
+                    const spenders = await repository.listTransactionSpendingOutput(sourceID, outputPosition);
+                    return [spenders.some(isOtherLiveSpender)];
+                }
+                catch {
+                    // A failed lookup cannot establish that this was the only live spender.
                     return [true];
                 }
             });
-            if (blockedSources.some(Boolean)) {
+            if (releaseBlockedBySpenders.some(Boolean)) {
                 continue;
             }
 
-            const spenders = await database.applyShards(shardID =>
-                database.getRepository('transaction', shardID).listTransactionSpendingOutput(input.output_transaction_id, input.output_position));
-            const hasOtherSpender = spenders.some(spender =>
-                spender.transaction_id !== transaction.transaction_id &&
-                spender.status !== 3 &&
-                !this._transactionValidationRejected?.has(spender.transaction_id) &&
-                (spender.is_stable === 0 || spender.is_double_spend === 0));
-            if (hasOtherSpender) {
-                continue;
-            }
-
+            const shouldResetWholeSource = sourceChecks.every(check => check.canResetSource);
             await database.applyShardZeroAndShardRepository('transaction', input.output_shard_id, repository =>
-                (resetWholeSource ?
-                 repository.resetTransaction(input.output_transaction_id) :
-                 repository.updateTransactionOutput(input.output_transaction_id, input.output_position, null))
-                    .then(() => repository.clearTransactionObjectCache(input.output_transaction_id)));
+                (shouldResetWholeSource ?
+                 repository.resetTransaction(sourceID) :
+                 repository.updateTransactionOutput(sourceID, outputPosition, null))
+                    .then(() => repository.clearTransactionObjectCache(sourceID)));
         }
         return transaction;
     }

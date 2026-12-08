@@ -336,6 +336,10 @@ for (const writeFails of [false, true]) {
             storedStatus.set(transactionID, 3);
         };
         const clearedCache = t.mock.method(repository, 'clearTransactionObjectCache');
+        const validSource = {status: 1, is_stable: 1, stable_date: Math.floor(Date.now() / 1000) - 601};
+        repository.getTransaction = async id => id === healthyInput.output_transaction_id ? validSource : undefined;
+        repository.getTransactionOutputs = async id => id === healthyInput.output_transaction_id ?
+            [{...validSource, output_position: healthyInput.output_position, is_double_spend: 0}] : [];
         repository.listTransactionSpendingOutput = async() => [];
         repository.listTransactionInput = async() => [];
         repository.resetTransaction = async() => {};
