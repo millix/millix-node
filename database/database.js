@@ -8,7 +8,7 @@ import wallet from '../core/wallet/wallet';
 import console from '../core/console';
 import path from 'path';
 import async from 'async';
-import {Address, API, CloudBroker, CloudNotice, CloudOffer, CloudPass, Config, Escrow, Job, Keychain, Node, Normalization, Schema, Shard as ShardRepository, Wallet} from './repositories/repositories';
+import * as sqliteRepositories from './repositories/repositories';
 import Shard from './shard';
 import _ from 'lodash';
 import eventBus from '../core/event-bus';
@@ -366,6 +366,22 @@ export class Database {
         return Database.initializeMysqlDatabase(this.databaseJobEngine, 'job-engine');
     }
 
+    /**
+     * the class of a repository (its name in repositories.js): on mysql the
+     * one in database/repositories/mysql/, whose methods are written for
+     * MySQL
+     */
+    static repositoryClass(name) {
+        if (config.DATABASE_ENGINE !== 'mysql') {
+            return sqliteRepositories[name];
+        }
+        // loaded when first asked for: each extends its SQLite repository,
+        // which imports this file
+        const mysqlRepositories = require('./repositories/mysql/repositories');
+        console.log(`[database] repository ${name}: ${mysqlRepositories.REPOSITORY_FILES[name]}`);
+        return mysqlRepositories[name];
+    }
+
     _initializeMillixSqlite3() {
         this.databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
         this.databaseMillix     = new Pool(this.databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_MILLIX, config.DATABASE_CONNECTION.SCRIPT_INIT_MILLIX);
@@ -391,7 +407,7 @@ export class Database {
     }
 
     _registerDefaultShards() {
-        const shardRepository = new ShardRepository(this.databaseMillix);
+        const shardRepository = new (Database.repositoryClass('Shard'))(this.databaseMillix);
         return new Promise(resolve => {
             shardRepository.addShard(genesisConfig.genesis_shard_id, 'genesis', 'protocol', genesisConfig.genesis_shard_id + '.sqlite', path.join(this.databaseRootFolder, 'shard/'), true, 'mzPPDwP9BJvHXyvdoBSJJsCQViRTtPbcqA', 1579648257, '66n8CxBweCDRZWdvrg9caX7ckCh3Bgz5eDsJQtKYDbgVSAnRZMHCp41dnD4P1gvc6fjocFRhxDDWwtNh8JtpDpbE')
                            .then(resolve).catch(resolve);
@@ -399,7 +415,7 @@ export class Database {
     }
 
     _initializeShards() {
-        const shardRepository      = new ShardRepository(this.databaseMillix);
+        const shardRepository      = new (Database.repositoryClass('Shard'))(this.databaseMillix);
         this.repositories['shard'] = shardRepository;
         return shardRepository.listShard()
                               .then((shardList) => {
@@ -418,19 +434,19 @@ export class Database {
     }
 
     _initializeTables() {
-        this.repositories['normalization'] = new Normalization(this.databaseMillix);
-        this.repositories['node']          = new Node(this.databaseMillix);
-        this.repositories['keychain']      = new Keychain(this.databaseMillix);
-        this.repositories['config']        = new Config(this.databaseMillix);
-        this.repositories['wallet']        = new Wallet(this.databaseMillix);
-        this.repositories['address']       = new Address(this.databaseMillix);
-        this.repositories['job']           = new Job(this.databaseJobEngine);
-        this.repositories['api']           = new API(this.databaseMillix);
-        this.repositories['cloud_offer']   = new CloudOffer(this.databaseMillix);
-        this.repositories['escrow']        = new Escrow(this.databaseMillix);
-        this.repositories['cloud_broker']  = new CloudBroker(this.databaseMillix);
-        this.repositories['cloud_pass']    = new CloudPass(this.databaseMillix);
-        this.repositories['cloud_notice']  = new CloudNotice(this.databaseMillix);
+        this.repositories['normalization'] = new (Database.repositoryClass('Normalization'))(this.databaseMillix);
+        this.repositories['node']          = new (Database.repositoryClass('Node'))(this.databaseMillix);
+        this.repositories['keychain']      = new (Database.repositoryClass('Keychain'))(this.databaseMillix);
+        this.repositories['config']        = new (Database.repositoryClass('Config'))(this.databaseMillix);
+        this.repositories['wallet']        = new (Database.repositoryClass('Wallet'))(this.databaseMillix);
+        this.repositories['address']       = new (Database.repositoryClass('Address'))(this.databaseMillix);
+        this.repositories['job']           = new (Database.repositoryClass('Job'))(this.databaseJobEngine);
+        this.repositories['api']           = new (Database.repositoryClass('API'))(this.databaseMillix);
+        this.repositories['cloud_offer']   = new (Database.repositoryClass('CloudOffer'))(this.databaseMillix);
+        this.repositories['escrow']        = new (Database.repositoryClass('Escrow'))(this.databaseMillix);
+        this.repositories['cloud_broker']  = new (Database.repositoryClass('CloudBroker'))(this.databaseMillix);
+        this.repositories['cloud_pass']    = new (Database.repositoryClass('CloudPass'))(this.databaseMillix);
+        this.repositories['cloud_notice']  = new (Database.repositoryClass('CloudNotice'))(this.databaseMillix);
 
         // initialize shard 0 (root)
         const dbShard            = new Shard();
@@ -667,7 +683,7 @@ export class Database {
     }
 
     _migrateTables() {
-        const schema                = new Schema(this.databaseMillix);
+        const schema                = new (Database.repositoryClass('Schema'))(this.databaseMillix);
         this.repositories['schema'] = schema;
         console.log('[database] check schema version');
         let newVersion;

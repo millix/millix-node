@@ -1,7 +1,7 @@
 import fs from 'fs';
 import config from '../core/config/config';
 import console from '../core/console';
-import {Schema, Transaction} from './repositories/repositories';
+
 import path from 'path';
 import {Database} from './database';
 import eventBus from '../core/event-bus';
@@ -35,7 +35,7 @@ export default class Shard {
     }
 
     _initializeTables() {
-        this.repositories['transaction'] = new Transaction(this.database);
+        this.repositories['transaction'] = new (Database.repositoryClass('Transaction'))(this.database);
         if (config.DATABASE_ENGINE !== 'sqlite') {
             // the shard repositories name shard zero by its database where
             // SQLite attaches it as shard_zero
@@ -56,7 +56,7 @@ export default class Shard {
     }
 
     _migrateTables() {
-        const schema                = new Schema(this.database);
+        const schema                = new (Database.repositoryClass('Schema'))(this.database);
         this.repositories['schema'] = schema;
         console.log('[shard] check schema version');
         let newVersion;

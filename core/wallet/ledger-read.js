@@ -6,6 +6,14 @@
 // transaction.js); this file builds the queries and merges the shards.
 
 import {isKeyIdentifier, parsePage, requestParameters} from './wallet-page';
+import config from '../config/config';
+import * as mysqlStatements from './mysql/ledger-read';
+
+// on mysql a statement core/wallet/mysql/ledger-read.js exports takes the place of
+// the SQLite one of the same name here, chosen when it is asked for
+function forEngine(name, sqlite) {
+    return config.DATABASE_ENGINE === 'mysql' && mysqlStatements[name] !== undefined ? mysqlStatements[name] : sqlite;
+}
 
 export {isKeyIdentifier, parsePage, requestParameters};
 
@@ -113,7 +121,11 @@ export const PAID_ORDER = {
  * left out.
  * @param filter {key, address, dateBegin, createDateBegin, contains, includeFee, attributeTypeID}
  */
-export function outputPaidQuery({key, address, dateBegin, createDateBegin, contains, includeFee = true, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID}) {
+export function outputPaidQuery(...args) {
+    return forEngine('outputPaidQuery', outputPaidQuerySqlite)(...args);
+}
+
+function outputPaidQuerySqlite({key, address, dateBegin, createDateBegin, contains, includeFee = true, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID}) {
     const parameters = [key, attributeTypeID];
     const where      = ['o.address_key_identifier = ?1', 't.status != 3'];
     if (address) {
@@ -155,7 +167,11 @@ export function outputPaidQuery({key, address, dateBegin, createDateBegin, conta
  * rowid), optionally only those whose value contains a text, each with its
  * transaction's date and its first input's address and key identifier
  */
-export function attributeWindowQuery({cursorBegin, cursorEnd, contains, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID, desc, limit}) {
+export function attributeWindowQuery(...args) {
+    return forEngine('attributeWindowQuery', attributeWindowQuerySqlite)(...args);
+}
+
+function attributeWindowQuerySqlite({cursorBegin, cursorEnd, contains, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID, desc, limit}) {
     const parameters = [cursorBegin, cursorEnd, attributeTypeID];
     const where      = ['a.rowid > ?1', 'a.rowid <= ?2', 'a.attribute_type_id = ?3'];
     if (contains) {
@@ -241,7 +257,11 @@ export function transactionLink(database, transactionID) {
  * each node made (node_id_origin) and proxied (node_id_proxy), its last
  * transaction's date and the address its proxy fee (output -1) was paid to
  */
-export function nodeTransactionCountQuery({dateBegin, dateEnd}) {
+export function nodeTransactionCountQuery(...args) {
+    return forEngine('nodeTransactionCountQuery', nodeTransactionCountQuerySqlite)(...args);
+}
+
+function nodeTransactionCountQuerySqlite({dateBegin, dateEnd}) {
     const parameters = [dateBegin];
     let range        = 't.transaction_date >= ?1';
     if (dateEnd !== undefined && dateEnd !== null) {
@@ -291,7 +311,7 @@ export function mergeNodeTransactionCount(rows) {
  * the wallet's own move. the output and input counts are the outputs paid to
  * the wallet (fee outputs left out) and the transactions spending from it.
  */
-export const WALLET_SUMMARY = `WITH wallet AS (
+const WALLET_SUMMARY_SQLITE = `WITH wallet AS (
     SELECT transaction_id FROM transaction_output WHERE address_key_identifier = ?1 AND status != 3
     UNION SELECT transaction_id FROM transaction_input WHERE address_key_identifier = ?1 AND status != 3
 ), wallet_row AS (
@@ -317,6 +337,8 @@ SELECT COUNT(*) AS transaction_count,
     COALESCE(SUM(to_wallet_paid), 0) AS amount_output,
     COALESCE(SUM(spends), 0) AS transaction_input_count
 FROM wallet_row`;
+// a statement, not a function: chosen once, when the node loads with its engine
+export const WALLET_SUMMARY = forEngine('WALLET_SUMMARY', WALLET_SUMMARY_SQLITE);
 
 export function mergeWalletSummary(rows) {
     const total = {
@@ -455,7 +477,11 @@ export function mergeCounterparty(rows) {
  * wallet's own moves left out: a transaction whose every input is the key's),
  * each with its first other sender and how many other keys paid in it
  */
-export function paymentReceivedQuery({key, createDateEnd}) {
+export function paymentReceivedQuery(...args) {
+    return forEngine('paymentReceivedQuery', paymentReceivedQuerySqlite)(...args);
+}
+
+function paymentReceivedQuerySqlite({key, createDateEnd}) {
     const parameters = [key];
     const where      = ['o.address_key_identifier = ?1', 'o.output_position >= 0', 'o.status != 3', 't.status != 3',
         'NOT (EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = o.transaction_id) AND NOT EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = o.transaction_id AND i.address_key_identifier <> ?1))'];
@@ -503,7 +529,11 @@ export const SENT_ORDER = {
  * than the fee). the transaction filters of the endpoint (p0-p9) apply;
  * invalid transactions are left out unless a status is asked for.
  */
-export function sentRawQuery(query, {key, counterparty, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID, idsOnly}) {
+export function sentRawQuery(...args) {
+    return forEngine('sentRawQuery', sentRawQuerySqlite)(...args);
+}
+
+function sentRawQuerySqlite(query, {key, counterparty, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID, idsOnly}) {
     const parameters = [key, attributeTypeID];
     const where      = [];
     if (counterparty) {

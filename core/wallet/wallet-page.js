@@ -6,6 +6,15 @@
 // (FDLyQ5uo5t7jltiQ) take the newest rows each table holds, by rowid, up to a
 // limit: a wallet with more than that can never be paged to its oldest rows,
 // sorted by amount or counted. these answer with a count and the page.
+import config from '../config/config';
+import * as mysqlStatements from './mysql/wallet-page';
+
+// on mysql a statement core/wallet/mysql/wallet-page.js exports takes the place of
+// the SQLite one of the same name here, chosen when it is asked for
+function forEngine(name, sqlite) {
+    return config.DATABASE_ENGINE === 'mysql' && mysqlStatements[name] !== undefined ? mysqlStatements[name] : sqlite;
+}
+
 
 const ORDER_COLUMNS = {
     transaction: {
@@ -148,7 +157,7 @@ export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
         where.push(any.length ? `(${any.join(' OR ')})` : '0');
     }
     return {
-        sql: `${WALLET_TRANSACTION} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
+        sql: `${forEngine('WALLET_TRANSACTION', WALLET_TRANSACTION)} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
         parameters
     };
 }
@@ -159,7 +168,11 @@ export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
  * @param isStable 1 stable only, 0 pending only, null both
  * @param search   from parseSearch (the transaction id or the amount)
  */
-export function unspentOutputQuery(key, {isStable = null, search = {}} = {}) {
+export function unspentOutputQuery(...args) {
+    return forEngine('unspentOutputQuery', unspentOutputQuerySqlite)(...args);
+}
+
+function unspentOutputQuerySqlite(key, {isStable = null, search = {}} = {}) {
     const parameters = [key];
     const where      = ['o.address_key_identifier = ?1', 'o.is_spent = 0', 'o.status != 3', 't.status != 3'];
     if (isStable === 0 || isStable === 1) {
