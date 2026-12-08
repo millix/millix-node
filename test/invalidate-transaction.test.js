@@ -281,3 +281,165 @@ for (const resetWholeSource of [true, false]) {
         assert.deepEqual(cacheClears, ['eligible', ...released]);
     });
 }
+
+const DOUBLE_SPEND_INPUTS = [
+    {input_position: 0, output_transaction_id: 'first-funding', output_position: 0, output_shard_id: 'first-shard'},
+    {input_position: 1, output_transaction_id: 'second-funding', output_position: 0, output_shard_id: 'second-shard'}
+];
+
+async function openDoubleSpendShard(t, {stored = true, writeFails = false, missingOutputs = false} = {}) {
+    const connection = new sqlite3.Database(':memory:');
+    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
+    await new Promise((resolve, reject) => connection.exec(`
+        CREATE TABLE "transaction" (transaction_id TEXT PRIMARY KEY, is_stable INTEGER, stable_date INTEGER);
+        CREATE TABLE transaction_input (transaction_id TEXT, input_position INTEGER, output_transaction_id TEXT,
+                                        output_position INTEGER, output_shard_id TEXT, is_double_spend INTEGER, double_spend_date INTEGER);
+        CREATE TABLE transaction_output (transaction_id TEXT, is_stable INTEGER, stable_date INTEGER,
+                                         is_double_spend INTEGER, double_spend_date INTEGER, is_spent INTEGER, spent_date INTEGER);
+        ${stored ? `
+            INSERT INTO "transaction" VALUES ('spender', 0, NULL);
+            INSERT INTO transaction_input VALUES ('spender', 0, 'first-funding', 0, 'first-shard', 1, ${RESET_TIME - 601}),
+                                                 ('spender', 1, 'second-funding', 0, 'second-shard', 0, NULL);
+            ${missingOutputs ? '' : "INSERT INTO transaction_output VALUES ('spender', 0, NULL, 0, NULL, 0, NULL);"}
+        ` : ''}
+        ${writeFails ? `
+            CREATE TRIGGER reject_output_update BEFORE UPDATE ON transaction_output
+            BEGIN SELECT RAISE(ABORT, 'shard write failed'); END;
+        ` : ''}
+    `, error => error ? reject(error) : resolve()));
+    return new Transaction(connection);
+}
+
+function prepareDoubleSpendRound(t, repositories) {
+    const consensus = new WalletTransactionConsensus();
+    consensus.clearState();
+    const previousShards = database.shards;
+    database.shards = repositories;
+    t.after(() => database.shards = previousShards);
+    t.mock.method(database, 'getRepository', (name, shardID) => repositories[shardID]);
+    t.mock.method(Date, 'now', () => RESET_TIME * 1000);
+    t.mock.method(console, 'log', () => {});
+    const logError = t.mock.method(console, 'error', () => {});
+    const effects = [];
+    const savedBeforeCleanup = [];
+    t.mock.method(consensus, 'resetInputsSpentByTransaction', async() => {
+        for (const repository of Object.values(repositories)) {
+            savedBeforeCleanup.push((await repository.getTransactionOutputs('spender'))[0]?.is_double_spend);
+        }
+        effects.push('release_inputs');
+    });
+    t.mock.method(consensus, 'resetValidTransactionSpendingFromDoubleSpendTransaction', async() => effects.push('reset_dependents'));
+    t.mock.method(wallet, '_checkIfWalletUpdate', () => effects.push('wallet_update'));
+    t.mock.method(wallet, 'notifyTransactionChanged', () => effects.push('notify'));
+    const transaction = {transaction_id: 'spender', transaction_input_list: DOUBLE_SPEND_INPUTS, transaction_output_list: []};
+    const round = {
+        transaction,
+        active                            : true,
+        consensus_round_count             : 0,
+        consensus_round_double_spend_count: config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX - 1,
+        consensus_round_response          : [{}],
+        requestPeerValidation             : () => {},
+        resolve                           : t.mock.fn()
+    };
+    consensus._consensusRoundState.spender = round;
+    return {consensus, round, effects, savedBeforeCleanup, logError};
+}
+
+async function decideDoubleSpend(consensus, reportedInputs) {
+    const lastPeer = config.CONSENSUS_ROUND_NODE_COUNT - 1;
+    for (let index = 0; index < lastPeer; index++) {
+        await consensus.processTransactionValidationResponse({
+            transaction_id                : 'spender',
+            valid                         : false,
+            cause                         : 'transaction_double_spend',
+            transaction_input_double_spend: reportedInputs[index % reportedInputs.length]
+        }, {nodeID: `peer-${index}`});
+    }
+    await consensus.processTransactionValidationResponse({transaction_id: 'spender', valid: true}, {nodeID: `peer-${lastPeer}`});
+}
+
+for (const {name, reportedInputs, inputFlags} of [
+    {name: 'matching', reportedInputs: [DOUBLE_SPEND_INPUTS[1]], inputFlags: [0, 1]},
+    {name: 'missing', reportedInputs: [undefined, {...DOUBLE_SPEND_INPUTS[1], output_shard_id: 'wrong-shard'}], inputFlags: [0, 0]},
+    {name: 'conflicting', reportedInputs: DOUBLE_SPEND_INPUTS, inputFlags: [0, 0]}
+]) {
+    test(`persists double spend before cleanup with ${name} input attribution and a valid reply last`, {timeout: 5000}, async t => {
+        const repositories = {
+            shard_zero: await openDoubleSpendShard(t),
+            other     : await openDoubleSpendShard(t),
+            empty     : await openDoubleSpendShard(t, {stored: false})
+        };
+        const emptyShardWrite = t.mock.method(repositories.empty, 'updateTransactionAsDoubleSpend');
+        const {consensus, round, effects, savedBeforeCleanup, logError} = prepareDoubleSpendRound(t, repositories);
+
+        await decideDoubleSpend(consensus, reportedInputs);
+
+        assert.deepEqual(effects, ['release_inputs', 'reset_dependents', 'wallet_update', 'notify']);
+        assert.deepEqual(savedBeforeCleanup, [1, 1, undefined]);
+        assert.equal(emptyShardWrite.mock.callCount(), 0);
+        for (const repository of [repositories.shard_zero, repositories.other]) {
+            const source = await repository.getTransaction('spender');
+            assert.equal(source.is_stable, 1);
+            assert.equal(source.stable_date, RESET_TIME);
+            const inputs = await repository.getTransactionInputs('spender');
+            inputs.sort((a, b) => a.input_position - b.input_position);
+            assert.deepEqual(inputs.map(input => input.is_double_spend), inputFlags);
+            assert.deepEqual(inputs.map(input => input.double_spend_date), inputFlags.map(flag => flag ? RESET_TIME : null));
+        }
+        const storedTransaction = await repositories.shard_zero.getTransaction('spender');
+        storedTransaction.transaction_input_list = await repositories.shard_zero.getTransactionInputs('spender');
+        storedTransaction.transaction_output_list = await repositories.shard_zero.getTransactionOutputs('spender');
+        await assert.rejects(consensus._validateTransaction(storedTransaction), error => {
+            assert.equal(error.cause, 'transaction_double_spend');
+            assert.deepEqual(error.transaction_input_double_spend, inputFlags[1] ? {
+                output_transaction_id: 'second-funding', output_position: 0, output_shard_id: 'second-shard'
+            } : undefined);
+            return true;
+        });
+        assert.equal(round.resolve.mock.callCount(), 1);
+        assert.equal(logError.mock.callCount(), 0);
+    });
+}
+
+for (const {name, stored, writeFails, lookupFails, missingOutputs, errorMessage} of [
+    {name: 'a shard write fails', stored: true, writeFails: true, errorMessage: /shard write failed/},
+    {name: 'a shard lookup fails', stored: true, lookupFails: true, errorMessage: /shard lookup failed/},
+    {name: 'a stored copy lacks outputs', stored: true, missingOutputs: true, errorMessage: /no outputs updated/},
+    {name: 'no stored copy is updated', stored: false}
+]) {
+    test(`settles without cleanup when ${name}`, {timeout: 5000}, async t => {
+        const shardZero = await openDoubleSpendShard(t, {stored});
+        const other = await openDoubleSpendShard(t, {stored, writeFails, missingOutputs});
+        if (lookupFails) {
+            t.mock.method(other, 'getTransaction', async() => {
+                throw new Error('shard lookup failed');
+            });
+        }
+        const {consensus, round, effects, logError} = prepareDoubleSpendRound(t, {shard_zero: shardZero, other});
+
+        await decideDoubleSpend(consensus, [DOUBLE_SPEND_INPUTS[1]]);
+
+        assert.deepEqual(effects, []);
+        assert.equal(round.active, false);
+        assert.equal(round.resolve.mock.callCount(), 1);
+        assert.ok(consensus.getRejectedTransactionList().has('spender'));
+        assert.equal(consensus.getRetryTransactionList().spender, RESET_TIME * 1000 + 5 * 60 * 1000);
+        const loggedError = logError.mock.calls[0].arguments[2];
+        assert.match(loggedError.message, stored ? /shards: other/ : /no stored copy/);
+        if (errorMessage) {
+            assert.match(loggedError.cause.message, errorMessage);
+        }
+        if (stored) {
+            assert.equal((await shardZero.getTransactionOutputs('spender'))[0].is_double_spend, 1);
+        }
+        if (writeFails) {
+            assert.equal((await other.getTransaction('spender')).is_stable, 0);
+            assert.equal((await other.getTransactionOutputs('spender'))[0].is_double_spend, 0);
+            const inputs = await other.getTransactionInputs('spender');
+            assert.equal(inputs.find(input => input.input_position === 0).is_double_spend, 1);
+        }
+        if (missingOutputs) {
+            assert.equal((await other.getTransaction('spender')).is_stable, 0);
+        }
+    });
+}

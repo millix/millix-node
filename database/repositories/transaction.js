@@ -11,6 +11,7 @@ import console from '../../core/console';
 import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
+import runTransaction from '../pool/run-transaction.cjs';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
     attributeWindowQuery,
@@ -2254,45 +2255,43 @@ export default class Transaction {
         });
     }
 
-    updateTransactionAsDoubleSpend(transactionID, doubleSpendInput) {
-        if (!transactionID || !doubleSpendInput || !doubleSpendInput.output_transaction_id || !doubleSpendInput.output_shard_id || doubleSpendInput.output_position === undefined) {
-            return Promise.resolve();
+    async updateTransactionAsDoubleSpend(transactionID, doubleSpendInput) {
+        if (!transactionID) {
+            return false;
         }
 
-        return new Promise((resolve, reject) => {
-            this.database.exec(`
-                UPDATE transaction_output
-                SET is_spent          = 1,
-                    spent_date        = CAST(strftime('%s', 'now') AS INTEGER),
-                    is_double_spend   = 1,
-                    double_spend_date = CAST(strftime('%s', 'now') AS INTEGER),
-                    is_stable         = 1,
-                    stable_date       = CAST(strftime('%s', 'now') AS INTEGER)
-                WHERE transaction_id = "${transactionID}";
-
-                UPDATE transaction_input
-                SET is_double_spend   = 0,
-                    double_spend_date = NULL
-                WHERE transaction_id = "${transactionID}";
-
-                UPDATE transaction_input
-                SET is_double_spend   = 1,
-                    double_spend_date = CAST(strftime('%s', 'now') AS INTEGER)
-                WHERE transaction_id = "${transactionID}"
-                  AND output_transaction_id = "${doubleSpendInput.output_transaction_id}"
-                  AND output_position = ${doubleSpendInput.output_position};
-
-                UPDATE 'transaction'
-                SET is_stable = 1, stable_date = CAST (strftime('%s', 'now') AS INTEGER)
-                WHERE transaction_id = "${transactionID}";
-            `, err => {
-                if (err) {
-                    console.log(err);
-                    return reject(err);
+        const now = Math.floor(Date.now() / 1000);
+        const storedTransaction = 'EXISTS (SELECT 1 FROM `transaction` WHERE transaction_id = $id)';
+        const storedOutputs = 'EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = $id)';
+        const matchesInput = 'output_transaction_id = $outputID AND output_shard_id = $shardID AND output_position = $position';
+        const statements = [
+            {
+                sql: `UPDATE \`transaction\` SET is_stable = 1, stable_date = $now WHERE transaction_id = $id AND ${storedOutputs}`,
+                parameters: {$id: transactionID, $now: now}
+            },
+            {
+                sql: `UPDATE transaction_input
+                      SET is_double_spend = CASE WHEN ${matchesInput} THEN 1 ELSE 0 END,
+                          double_spend_date = CASE WHEN ${matchesInput} THEN $now ELSE NULL END
+                      WHERE transaction_id = $id AND ${storedTransaction} AND ${storedOutputs}`,
+                parameters: {
+                    $id      : transactionID,
+                    $now     : now,
+                    $outputID: doubleSpendInput?.output_transaction_id ?? null,
+                    $shardID : doubleSpendInput?.output_shard_id ?? null,
+                    $position: doubleSpendInput?.output_position ?? null
                 }
-                return resolve();
-            });
-        });
+            },
+            {
+                sql: `UPDATE transaction_output SET is_spent = 1, spent_date = $now,
+                          is_double_spend = 1, double_spend_date = $now, is_stable = 1, stable_date = $now
+                      WHERE transaction_id = $id AND ${storedTransaction}`,
+                parameters: {$id: transactionID, $now: now}
+            }
+        ];
+        const [updated] = this.database.runTransaction ? await this.database.runTransaction(statements) :
+                          await runTransaction(this.database, statements);
+        return updated > 0;
     }
 
     resetTransaction(transactionID, cause) {

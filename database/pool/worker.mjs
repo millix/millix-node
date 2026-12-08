@@ -2,6 +2,7 @@ import {parentPort} from 'worker_threads';
 import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
+import runTransaction from './run-transaction.cjs';
 
 let database;
 
@@ -70,6 +71,10 @@ parentPort.on('message', ({
         database[type](sql, parameters, (err, data) => {
             parentPort.postMessage({err, data});
         });
+    } else if (type === 'transaction') {
+        runTransaction(database, data.parameters)
+            .then(changes => parentPort.postMessage({data: changes}))
+            .catch(err => parentPort.postMessage({err}));
     } else if (type === 'exec') {
         const {
             sql

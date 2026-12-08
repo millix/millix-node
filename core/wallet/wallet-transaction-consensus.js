@@ -213,10 +213,11 @@ export class WalletTransactionConsensus {
                 }
                 else if (transaction && transaction.is_stable && _.some(transaction.transaction_output_list, output => output.is_double_spend === 1) ||
                          doubleSpendSet.has(transactionID)) {
+                    const doubleSpendInput = _.find(transaction?.transaction_input_list, {is_double_spend: 1});
                     return reject({
                         cause                         : 'transaction_double_spend',
                         transaction_id_fail           : transactionID,
-                        transaction_input_double_spend: _.pick(_.find(transaction.transaction_input_list, {is_double_spend: 1}) || transaction.transaction_input_list[0], [
+                        transaction_input_double_spend: doubleSpendInput && _.pick(doubleSpendInput, [
                             'output_transaction_id',
                             'output_position',
                             'output_shard_id'
@@ -961,6 +962,7 @@ export class WalletTransactionConsensus {
 
         let responseCount                = 0;
         const notFoundResponseNodeIDList = [];
+        const reportedDoubleSpendInputs  = [];
         for (let [nodeID, {response}] of Object.entries(consensusResponseData)) {
             if (!response) {
                 continue;
@@ -973,6 +975,9 @@ export class WalletTransactionConsensus {
             }
             else if (response.cause === 'transaction_double_spend') {
                 counter.double_spend++;
+                if (response.transaction_input_double_spend) {
+                    reportedDoubleSpendInputs.push(response.transaction_input_double_spend);
+                }
             }
             else if (response.cause === 'transaction_not_found') {
                 if (response.transaction_id_fail === response.transaction_id) {
@@ -1038,23 +1043,9 @@ export class WalletTransactionConsensus {
                     this._transactionValidationRejected.add(transactionID);
                     this._transactionRetryValidation[transactionID] = Date.now() + 5 * 60 * 1000; // if required, allow retry in 5min
                     console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to double spend) during consensus round number', consensusData.consensus_round_count);
-                    return database.applyShards(shardID => {
-                        const transactionRepository = database.getRepository('transaction', shardID);
-                        return transactionRepository.updateTransactionAsDoubleSpend(transactionID, data.transaction_input_double_spend /*double spend input*/)
-                                                    .then(() => transactionRepository.clearTransactionObjectCache(transactionID));
-                    }).then(() => {
-                        if (transaction) {
-                            return transaction;
-                        }
-                        return database.firstShards(shardID => database.getRepository('transaction', shardID)
-                                                                       .getTransactionObject(transactionID));
-                    }).then(transaction => this.resetInputsSpentByTransaction(transaction).then(() => this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction)))
-                                   .then(transaction => {
-                                       wallet._checkIfWalletUpdate(new Set(_.map(transaction?.transaction_output_list || [], o => o.address_key_identifier)));
-                                       wallet.notifyTransactionChanged([transaction], 'transaction_validation:double_spend');
-                                   })
-                                   .then(() => consensusData.resolve && consensusData.resolve())
-                                   .catch(() => consensusData.resolve && consensusData.resolve());
+                    return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs)
+                               .catch(error => console.error('[wallet-transaction-consensus-status] failed to finalize double-spend transaction', transactionID, error))
+                               .finally(() => consensusData.resolve?.());
                 }
             }
             else if (isNotFound) {
@@ -1169,6 +1160,51 @@ export class WalletTransactionConsensus {
             }
         }
         this._nextConsensusRound(transactionID);
+    }
+
+    async _finalizeDoubleSpend(transactionID, transaction, reportedInputs) {
+        transaction ??= await database.firstShards(shardID => database.getRepository('transaction', shardID)
+                                                                    .getTransactionObject(transactionID));
+        if (!transaction) {
+            throw new Error(`could not load double-spend transaction ${transactionID}`);
+        }
+
+        const matchingInputs = transaction.transaction_input_list.filter(input => reportedInputs.some(reportedInput =>
+            reportedInput.output_transaction_id === input.output_transaction_id &&
+            reportedInput.output_shard_id === input.output_shard_id &&
+            reportedInput.output_position === input.output_position));
+        const doubleSpendInput = matchingInputs.length === 1 ? matchingInputs[0] : undefined;
+
+        // Report failures explicitly because applyShards discards rejected callbacks.
+        const writes = await database.applyShards(async shardID => {
+            try {
+                const repository = database.getRepository('transaction', shardID);
+                if (!await repository.getTransaction(transactionID)) {
+                    return [];
+                }
+                if (!await repository.updateTransactionAsDoubleSpend(transactionID, doubleSpendInput)) {
+                    throw new Error(`no outputs updated for transaction ${transactionID}`);
+                }
+                repository.clearTransactionObjectCache(transactionID);
+                return [{shardID}];
+            }
+            catch (error) {
+                return [{shardID, error}];
+            }
+        });
+        const failures = writes.filter(write => 'error' in write);
+        if (failures.length > 0) {
+            throw new Error(`could not persist double spend on shards: ${failures.map(write => write.shardID).join(', ')}`,
+                {cause: failures[0].error});
+        }
+        if (writes.length === 0) {
+            throw new Error(`no stored copy of double-spend transaction ${transactionID}`);
+        }
+
+        await this.resetInputsSpentByTransaction(transaction);
+        await this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction);
+        wallet._checkIfWalletUpdate(new Set(_.map(transaction.transaction_output_list, output => output.address_key_identifier)));
+        wallet.notifyTransactionChanged([transaction], 'transaction_validation:double_spend');
     }
 
     resetValidTransactionSpendingFromInvalidTransaction(transaction) {

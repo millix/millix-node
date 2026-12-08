@@ -139,6 +139,12 @@ export class Pool {
         }
     }
 
+    runTransaction(statements) {
+        return new Promise((resolve, reject) => {
+            this._execSQL('transaction', undefined, statements, (error, changes) => error ? reject(error) : resolve(changes));
+        });
+    }
+
     serialize(callback) {
         callback();
     }
