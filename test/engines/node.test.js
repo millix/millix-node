@@ -150,3 +150,10 @@ test('getNode answers one node', async() => {
     assert.strictEqual(await equal('node', 'selfTestWithNodes', 'getNode', {node_id: `engine_test_node_${NODE_AGES.length - 1}`, status: 1}), undefined);
 });
 
+test('listNodesExtended lists every node with its attributes', async() => {
+    assert.deepStrictEqual(await equal('node', 'listNodesExtended'), []);
+    const listed = await equal('node', 'selfTestWithNodes', 'listNodesExtended');
+    assert.strictEqual(listed.length, NODE_AGES.length);
+    assert.strictEqual(listed.filter(row => row.attribute_type === ATTRIBUTE.type).length, NODE_AGES.length - 1);
+});
+

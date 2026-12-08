@@ -117,6 +117,18 @@ export default class NodeMysql extends Node {
               } = Database.buildQuery('SELECT * FROM node', where);
         return this.database.query(sql, parameters).then(rows => rows[0], () => undefined);
     }
+
+    // every node, with each of its attributes and their type's name: the
+    // attributes by node_attribute's primary key (node_id first), the type
+    // by node_attribute_type's
+    listNodesExtended() {
+        return this.database.query('SELECT node.*, ' +
+                                   'node_attribute.attribute_type_id, node_attribute.value, node_attribute.status AS attribute_status, node_attribute.create_date AS attribute_create_date, ' +
+                                   'node_attribute_type.attribute_type FROM node ' +
+                                   'LEFT JOIN node_attribute ON node.node_id = node_attribute.node_id ' +
+                                   'LEFT JOIN node_attribute_type ON node_attribute_type.attribute_type_id = node_attribute.attribute_type_id')
+                   .catch(() => []);
+    }
 }
 
 // an order a caller wrote for SQLite, for MySQL: RANDOM() is RAND()
