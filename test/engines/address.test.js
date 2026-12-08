@@ -243,6 +243,19 @@ test('listAddress lists the addresses of a key identifier', async() => {
     assert.ok(addresses.some(address => address.address === row.address));
 });
 
+test('listAddressAttribute lists the bound keys of addresses as the api asks', async() => {
+    const row  = await fixtureAddress();
+    const rows = await equal('address', 'selfTestThen', [
+        ['selfTestSaveKey', [first.base, second.key, {value: first.key, status: 3}]],
+        ['listAddressAttribute', [{
+            address_base_in          : [row.address_base, first.base],
+            address_attribute_type_id: '9MgxVxyXsM2EozHVUZgw',
+            'status!'                : 3
+        }]]
+    ]);
+    assert.deepStrictEqual(rows.map(attribute => attribute.address_base), [row.address_base]);
+});
+
 test('saveVerifiedAddressPublicKey saves a new key', async() => {
     const rows = await equal('address', 'selfTestSaveKeyRow', first.base, first.key);
     assert.deepStrictEqual(rows.map(row => [row.value, row.status]), [[first.key, 1]]);

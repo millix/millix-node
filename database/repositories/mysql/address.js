@@ -129,4 +129,12 @@ export default class AddressMysql extends Address {
                        return _.values(addresses);
                    });
     }
+
+    listAddressAttribute(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM address_attribute', where, orderBy, limit);
+        return this.database.query(sql, parameters);
+    }
 }
