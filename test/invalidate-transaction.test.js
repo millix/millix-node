@@ -1,25 +1,23 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import sqlite3 from 'sqlite3';
 import config from '../core/config/config';
 import console from '../core/console';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import wallet from '../core/wallet/wallet';
 import database from '../database/database';
 import Transaction from '../database/repositories/transaction';
+import {execEngine, openTestDatabase} from './database';
 
 const TRANSACTION_ID = 'dry5ncfKaBVDH6JjbtunS1hFM2MfHm6XdBBoM7b3NUdrrdmKF';
 
 test('finds invalid funding transactions and exact invalid outputs in SQLite', async t => {
-    const connection = new sqlite3.Database(':memory:');
-    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
-    await new Promise((resolve, reject) => connection.exec(`
+    const connection = await openTestDatabase(t, {sqlite: `
         CREATE TABLE "transaction" (transaction_id TEXT PRIMARY KEY, status INTEGER);
         CREATE TABLE transaction_output (transaction_id TEXT, output_position INTEGER, status INTEGER,
                                          PRIMARY KEY (transaction_id, output_position));
         INSERT INTO "transaction" VALUES ('funding-invalid', 3), ('output-invalid', 1);
         INSERT INTO transaction_output VALUES ('output-invalid', 0, 1), ('output-invalid', 1, 3);
-    `, error => error ? reject(error) : resolve()));
+    `});
     const repository = new Transaction(connection);
     const missing = {output_transaction_id: 'missing', output_position: 0};
     const healthy = {output_transaction_id: 'output-invalid', output_position: 0};
@@ -198,10 +196,8 @@ test('releases only the referenced output when a sibling is invalid', {timeout: 
 });
 
 test('clears only the referenced spent flag and date in SQLite', async t => {
-    const connection = new sqlite3.Database(':memory:');
-    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
     const stableDate = RESET_TIME - 599;
-    await new Promise((resolve, reject) => connection.exec(`
+    const connection = await openTestDatabase(t, {sqlite: `
         CREATE TABLE "transaction" (transaction_id TEXT PRIMARY KEY, transaction_date INTEGER, status INTEGER,
                                     is_stable INTEGER, stable_date INTEGER);
         CREATE TABLE transaction_output (transaction_id TEXT, output_position INTEGER, status INTEGER, is_stable INTEGER,
@@ -210,7 +206,7 @@ test('clears only the referenced spent flag and date in SQLite', async t => {
         INSERT INTO "transaction" VALUES ('parent', ${RESET_TIME - 1000}, 1, 1, ${stableDate});
         INSERT INTO transaction_output VALUES ('parent', 0, 1, 1, ${stableDate}, 0, ${RESET_TIME}, 1),
                                               ('parent', 1, 1, 1, ${stableDate}, 0, ${RESET_TIME}, 1);
-    `, error => error ? reject(error) : resolve()));
+    `});
     const stored = new Transaction(connection);
     const {consensus, resetTransactions, repository, transaction} = setupInputReset(t);
     repository.getTransaction = stored.getTransaction.bind(stored);
@@ -288,9 +284,7 @@ const DOUBLE_SPEND_INPUTS = [
 ];
 
 async function openDoubleSpendShard(t, {stored = true, writeFails = false, missingOutputs = false} = {}) {
-    const connection = new sqlite3.Database(':memory:');
-    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
-    await new Promise((resolve, reject) => connection.exec(`
+    const connection = await openTestDatabase(t, {sqlite: `
         CREATE TABLE "transaction" (transaction_id TEXT PRIMARY KEY, is_stable INTEGER, stable_date INTEGER);
         CREATE TABLE transaction_input (transaction_id TEXT, input_position INTEGER, output_transaction_id TEXT,
                                         output_position INTEGER, output_shard_id TEXT, is_double_spend INTEGER, double_spend_date INTEGER);
@@ -302,11 +296,14 @@ async function openDoubleSpendShard(t, {stored = true, writeFails = false, missi
                                                  ('spender', 1, 'second-funding', 0, 'second-shard', 0, NULL);
             ${missingOutputs ? '' : "INSERT INTO transaction_output VALUES ('spender', 0, NULL, 0, NULL, 0, NULL);"}
         ` : ''}
-        ${writeFails ? `
+    `});
+    if (writeFails) {
+        await execEngine(connection, `
             CREATE TRIGGER reject_output_update BEFORE UPDATE ON transaction_output
-            BEGIN SELECT RAISE(ABORT, 'shard write failed'); END;
-        ` : ''}
-    `, error => error ? reject(error) : resolve()));
+            BEGIN SELECT RAISE(ABORT, 'shard write failed'); END;`, `
+            CREATE TRIGGER reject_output_update BEFORE UPDATE ON transaction_output
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'shard write failed'`);
+    }
     return new Transaction(connection);
 }
 

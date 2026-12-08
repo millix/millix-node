@@ -1,11 +1,9 @@
 import {after, before, describe, test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import _ from 'lodash';
 import base58 from 'bs58';
 import secp256k1 from 'secp256k1';
-import sqlite3 from 'sqlite3';
 import transactionDetails from '../api/IBHgAmydZbmTUAe8/index';
 import cache from '../core/cache';
 import config from '../core/config/config';
@@ -17,6 +15,7 @@ import Keychain from '../database/repositories/keychain';
 import Normalization from '../database/repositories/normalization';
 import Schema from '../database/repositories/schema';
 import Transaction from '../database/repositories/transaction';
+import {engineSQL, execEngine, isMysql, openTestDatabase} from './database';
 import network from '../net/network';
 import peer from '../net/peer';
 import ntp from '../core/ntp';
@@ -176,12 +175,8 @@ function assertWellSigned(transaction) {
     }
 }
 
-async function openTransactionDatabase(t, schemaFile) {
-    const schema = await readFile(path.join(__dirname, '..', 'scripts', schemaFile), 'utf8');
-    const connection = new sqlite3.Database(':memory:');
-    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
-    await new Promise((resolve, reject) => connection.exec(schema, error => error ? reject(error) : resolve()));
-    return connection;
+function openTransactionDatabase(t, schemaFile) {
+    return openTestDatabase(t, schemaFile === 'initialize-millix-sqlite3.sql' ? 'main' : 'shard');
 }
 
 function runSQL(connection, sql, parameters = []) {
@@ -447,8 +442,9 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
         await runSQL(connection, 'INSERT INTO address_attribute (address_base, address_attribute_type_id, value) VALUES (?, ?, ?)',
             [owner.address_base, typeID, other.key_public]);
         await runSQL(connection, 'CREATE TABLE key_updates (value TEXT)');
-        await runSQL(connection, `CREATE TRIGGER count_key_updates AFTER UPDATE OF value ON address_attribute
-                                  BEGIN INSERT INTO key_updates VALUES (new.value); END`);
+        await execEngine(connection, `CREATE TRIGGER count_key_updates AFTER UPDATE OF value ON address_attribute
+                                      BEGIN INSERT INTO key_updates VALUES (new.value); END`,
+            'CREATE TRIGGER count_key_updates AFTER UPDATE ON address_attribute FOR EACH ROW INSERT INTO key_updates VALUES (NEW.value)');
 
         const originalRun = connection.run.bind(connection);
         const race = t.mock.method(connection, 'run', (sql, parameters, callback) => {
@@ -478,7 +474,7 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
 
         const transaction = buildTransaction();
         const [signer] = transaction.transaction_signature_list;
-        for (const [connection, migrationDirectory] of [[mainDB, 'migration'], [shardDB, 'migration/shard']]) {
+        for (const [connection, migrationDirectory] of [[mainDB, engineSQL('migration', 'migration/mysql')], [shardDB, engineSQL('migration/shard', 'migration/mysql/shard')]]) {
             const schema = new Schema(connection);
             assert.equal(await schema.getVersion(), '29');
             await runSQL(connection, 'ALTER TABLE transaction_signature DROP COLUMN signer_data');
@@ -604,12 +600,27 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
         let resumeInsert;
         const insertStarted = new Promise(resolve => signalInsert = resolve);
         const pauseInsert = new Promise(resolve => resumeInsert = resolve);
-        const insert = main.addTransactionSignature.bind(main);
-        t.mock.method(main, 'addTransactionSignature', async (...args) => {
-            signalInsert();
-            await pauseInsert;
-            return insert(...args);
-        });
+        // on SQLite the write is held after the transaction's header is in and
+        // before its signatures are. on MySQL a transaction is stored by one
+        // call in one database transaction (scripts/mysql/procedure.sql):
+        // nothing of it is there to read until all of it is, so the write
+        // is held before that call.
+        if (isMysql) {
+            const call = main.database.call.bind(main.database);
+            t.mock.method(main.database, 'call', async (...args) => {
+                signalInsert();
+                await pauseInsert;
+                return call(...args);
+            });
+        }
+        else {
+            const insert = main.addTransactionSignature.bind(main);
+            t.mock.method(main, 'addTransactionSignature', async (...args) => {
+                signalInsert();
+                await pauseInsert;
+                return insert(...args);
+            });
+        }
         const deletions = t.mock.method(main, 'deleteTransaction');
         const write = main.addTransactionFromObject(transactionForDatabase(transaction), true);
         const recoveries = [];
@@ -619,8 +630,15 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
             assert.equal(await main.getTransactionObject(transactionID, options), null);
             await assert.rejects(wallet.getConsensus()._startConsensusRound(transactionID));
             assert.equal(await main.getTransactionObjectFromDB(transactionID, options), null);
-            assert.equal(recoveries.length, 2);
-            assert.equal(recoveries[0], recoveries[1]);
+            if (isMysql) {
+                // no half of the transaction was there to mistake for one that lost its signatures
+                assert.equal(recoveries.length, 0);
+                assert.equal(await new Promise((resolve, reject) => main.database.get('SELECT COUNT(*) AS row_count FROM `transaction` WHERE transaction_id = ?', [transactionID], (error, row) => error ? reject(error) : resolve(row.row_count))), 0);
+            }
+            else {
+                assert.equal(recoveries.length, 2);
+                assert.equal(recoveries[0], recoveries[1]);
+            }
             assert.equal(deletions.mock.callCount(), 0);
         }
         finally {
@@ -736,8 +754,9 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
                 eventBus.on(announcement, onAnnouncement);
                 t.after(() => eventBus.removeListener(announcement, onAnnouncement));
 
-                await runSQL(mainDB, `CREATE TRIGGER fail_signature_insert BEFORE INSERT ON transaction_signature
-                                      BEGIN SELECT RAISE(FAIL, 'signature write failed'); END`);
+                await execEngine(mainDB, `CREATE TRIGGER fail_signature_insert BEFORE INSERT ON transaction_signature
+                                          BEGIN SELECT RAISE(FAIL, 'signature write failed'); END`,
+                    'CREATE TRIGGER fail_signature_insert BEFORE INSERT ON transaction_signature FOR EACH ROW SIGNAL SQLSTATE \'45000\' SET MESSAGE_TEXT = \'signature write failed\'');
                 const dbTransaction = _.cloneDeep(invalid);
                 dbTransaction.transaction_date = new Date(invalid.transaction_date * 1000).toISOString();
                 await assert.rejects(transactions.addTransactionFromObject(dbTransaction, false), /signature write failed/);

@@ -5,7 +5,7 @@ import _ from 'lodash';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import sqlite3 from 'sqlite3';
+import {openTestDatabase} from './database';
 import base58 from 'bs58';
 import config from '../core/config/config';
 import database from '../database/database';
@@ -227,10 +227,17 @@ export function openCloudDatabase(versionList = [26, 27, 28]) {
         return migration.substring(migration.indexOf('BEGIN TRANSACTION;') + 'BEGIN TRANSACTION;'.length, migration.indexOf('UPDATE schema_information'))
                         .replace(/INSERT OR REPLACE INTO address_version[^;]*;/g, '');
     }).join('\n');
-    const database = new sqlite3.Database(':memory:');
-    const pool     = {};
-    ['run', 'get', 'all'].forEach(type => pool[type] = (sql, parameters, callback) => database[type](sql, parameters, (err, data) => callback.call(undefined, err, type === 'run' ? undefined : data)));
-    return new Promise((resolve, reject) => database.exec(tableSQL, err => err ? reject(err) : resolve(pool)));
+    // on the enterprise version's engine the same tables come from its own
+    // schema, which holds every migration's
+    return openTestDatabase(null, {
+        sqlite     : tableSQL,
+        mysqlSchema: 'main',
+        mysql      : versionList.includes(25) ? 'DELETE FROM address_version;' : ''
+    }).then(database => {
+        const pool = {};
+        ['run', 'get', 'all'].forEach(type => pool[type] = (sql, parameters, callback) => database[type](sql, parameters, (err, data) => callback.call(undefined, err, type === 'run' ? undefined : data)));
+        return pool;
+    });
 }
 
 export function newNonce() {

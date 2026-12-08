@@ -1,24 +1,19 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import path from 'node:path';
-import sqlite3 from 'sqlite3';
 import config, {SHARD_ZERO_NAME} from '../core/config/config';
 import console from '../core/console';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import wallet from '../core/wallet/wallet';
 import database from '../database/database';
 import Transaction from '../database/repositories/transaction';
+import {openTestDatabase} from './database';
 
-const schema = readFileSync(path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 'utf8');
 const walletKey = 'wallet-key';
 const externalKey = 'external-key';
 
 async function openShard(t, shardID) {
-    const connection = new sqlite3.Database(':memory:');
+    const connection = await openTestDatabase(t, 'shard');
     connection.shardID = shardID;
-    t.after(() => new Promise((resolve, reject) => connection.close(error => error ? reject(error) : resolve())));
-    await new Promise((resolve, reject) => connection.exec(schema, error => error ? reject(error) : resolve()));
     return new Transaction(connection);
 }
 

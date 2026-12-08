@@ -1,10 +1,9 @@
 import {test} from 'node:test';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import sqlite3 from 'sqlite3';
 import config, {SHARD_ZERO_NAME} from '../core/config/config';
 import eventBus from '../core/event-bus';
 import task from '../core/task';
@@ -14,6 +13,7 @@ import WalletSyncQueue, {WalletSyncCancellation} from '../core/wallet/wallet-syn
 import database from '../database/database';
 import SqliteStore from '../database/queue-sqlite';
 import Transaction from '../database/repositories/transaction';
+import {engineSQL, openTestDatabase} from './database';
 
 const walletKey = 'wallet-key';
 const externalKey = 'external-key';
@@ -29,21 +29,21 @@ function deferred() {
 }
 
 async function openShard(t, shardID, size) {
-    const db = new sqlite3.Database(':memory:');
-    t.after(() => callbackResult(callback => db.close(callback)));
-    const schema = await readFile(path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 'utf8');
-    await callbackResult(callback => db.exec(schema, callback));
-    await callbackResult(callback => db.run(`
-        WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < ?)
-        INSERT INTO \`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, status)
-        SELECT printf('tx%05d',i), ?, i, 'origin', 'payload', CASE WHEN i % 23 = 0 THEN 3 ELSE 1 END FROM numbers`,
+    const db = await openTestDatabase(t, 'shard');
+    // the same rows on either engine: MySQL writes the list of numbers after
+    // the INSERT's columns and has no printf
+    const numbers = 'WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < ?)';
+    const name    = engineSQL('printf(\'tx%05d\',i)', 'CONCAT(\'tx\', LPAD(i, 5, \'0\'))');
+    const insert  = (into, select) => engineSQL(`${numbers} ${into} ${select}`, `${into} ${numbers} ${select}`);
+    await callbackResult(callback => db.run(insert(
+        'INSERT INTO \`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, status)',
+        `SELECT ${name}, ?, i, 'origin', 'payload', CASE WHEN i % 23 = 0 THEN 3 ELSE 1 END FROM numbers`),
     [size, shardID], callback));
-    await callbackResult(callback => db.run(`
-        WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < ?)
-        INSERT INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier,
-                                        amount, is_stable, is_spent, is_double_spend, create_date)
-        SELECT printf('tx%05d',i), ?, 0, 'address', CASE i % 4 WHEN 0 THEN ? WHEN 1 THEN ? ELSE 'other' END,
-               1, i % 11 != 0, i % 13 = 0, i % 17 = 0, CASE WHEN i <= 10500 THEN 100 ELSE 101 END FROM numbers`,
+    await callbackResult(callback => db.run(insert(
+        `INSERT INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier,
+                                        amount, is_stable, is_spent, is_double_spend, create_date)`,
+        `SELECT ${name}, ?, 0, 'address', CASE i % 4 WHEN 0 THEN ? WHEN 1 THEN ? ELSE 'other' END,
+               1, i % 11 != 0, i % 13 = 0, i % 17 = 0, CASE WHEN i <= 10500 THEN 100 ELSE 101 END FROM numbers`),
     [size, shardID, externalKey, walletKey], callback));
     return new Transaction(db);
 }

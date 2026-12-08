@@ -1,11 +1,9 @@
 import {after, before, describe, test} from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'fs';
-import path from 'path';
-import sqlite3 from 'sqlite3';
 import _ from 'lodash';
 import database from '../database/database';
 import Transaction from '../database/repositories/transaction';
+import {openTestDatabase} from './database';
 import outputPaid from '../api/vVim6LsH1WkJdjO0';
 import attributeWindow from '../api/tOy0IYGOvwHQqZdb';
 import transactionLink from '../api/5fwxqSDWGs0U1skC';
@@ -40,12 +38,11 @@ const id      = name => `${name}`.padEnd(30, '0');
 const address = key => `${key}0a0${key}`;
 const [A1, A2, A3, A4, A5, B1, B2, B3, B4] = ['tA1', 'tA2', 'tA3', 'tA4', 'tA5', 'tB1', 'tB2', 'tB3', 'tB4'].map(id);
 
-function openShard() {
-    const sql  = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'initialize-millix-shard-sqlite3.sql'), 'utf8').replace(/PRAGMA[^;]*;/g, '');
-    const db   = new sqlite3.Database(':memory:');
+async function openShard() {
+    const db   = await openTestDatabase(null, 'shard');
     const pool = {};
     ['run', 'get', 'all'].forEach(type => pool[type] = (query, parameters, callback) => db[type](query, parameters, (err, data) => callback(err, type === 'run' ? undefined : data)));
-    return new Promise((resolve, reject) => db.exec(sql, err => err ? reject(err) : resolve({db, repository: new Transaction(pool)})));
+    return {db, repository: new Transaction(pool)};
 }
 
 const run = (db, sql, parameters) => new Promise((resolve, reject) => db.run(sql, parameters, err => err ? reject(err) : resolve()));
@@ -122,7 +119,7 @@ before(async() => {
 
 after(() => {
     Object.assign(database, database.__saved);
-    shards.forEach(s => s.db.close());
+    return Promise.all(shards.map(s => s.db.closeTestDatabase()));
 });
 
 // an endpoint's answer to a GET with these parameters

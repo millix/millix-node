@@ -1,11 +1,9 @@
 import {after, before, describe, test} from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'fs';
-import path from 'path';
 import _ from 'lodash';
-import sqlite3 from 'sqlite3';
 import database from '../database/database';
 import Transaction from '../database/repositories/transaction';
+import {openTestDatabase} from './database';
 import transactionPage from '../api/2gEAAdD8D2WlHp0t';
 import unspentPage from '../api/cHANHPnbGAiCEXvA';
 import {pageAcrossShards, parseOrder, parseSearch} from '../core/wallet/wallet-page';
@@ -17,12 +15,11 @@ const KEY   = '1WalletKeyAAAAAAAAAAAAAAAAAAAAAAA';
 const OTHER = '1OtherKeyBBBBBBBBBBBBBBBBBBBBBBBB';
 const PROXY = '1ProxyKeyCCCCCCCCCCCCCCCCCCCCCCCC';
 
-function openShard() {
-    const sql = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'initialize-millix-shard-sqlite3.sql'), 'utf8').replace(/PRAGMA[^;]*;/g, '');
-    const db  = new sqlite3.Database(':memory:');
+async function openShard() {
+    const db   = await openTestDatabase(null, 'shard');
     const pool = {};
     ['run', 'get', 'all'].forEach(type => pool[type] = (query, parameters, callback) => db[type](query, parameters, (err, data) => callback(err, type === 'run' ? undefined : data)));
-    return new Promise((resolve, reject) => db.exec(sql, err => err ? reject(err) : resolve({db, repository: new Transaction(pool)})));
+    return {db, repository: new Transaction(pool)};
 }
 
 const run = (db, sql, parameters) => new Promise((resolve, reject) => db.run(sql, parameters, err => err ? reject(err) : resolve()));
@@ -83,7 +80,7 @@ before(async() => {
 
 after(() => {
     Object.assign(database, database.__saved);
-    shards.forEach(s => s.db.close());
+    return Promise.all(shards.map(s => s.db.closeTestDatabase()));
 });
 
 // an endpoint's answer to a GET with these parameters
