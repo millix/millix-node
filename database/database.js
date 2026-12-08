@@ -612,6 +612,10 @@ export class Database {
     }
 
     static runWallCheckpoint(db) {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // InnoDB keeps its own pages: there is no write-ahead file to fold back
+            return Promise.resolve();
+        }
         return new Promise(resolve => {
             mutex.lock(['transaction'], (unlock) => {
                 console.log('[database] locking for wal checkpoint');
@@ -640,6 +644,10 @@ export class Database {
     }
 
     static runVacuum(db) {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // InnoDB keeps its own pages: nothing to vacuum
+            return Promise.resolve();
+        }
         return new Promise(resolve => {
             mutex.lock(['transaction'], (unlock) => {
                 console.log('[database] locking for vacuum');

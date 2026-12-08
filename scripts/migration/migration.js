@@ -1,5 +1,6 @@
 import fs from 'fs';
 import console from '../../core/console';
+import config from '../../core/config/config';
 
 export default class Migration {
     constructor() {
@@ -21,7 +22,9 @@ export default class Migration {
                         return reject(err);
                     }
 
-                    if (!checkDatabase) {
+                    // the upkeep after a migration (VACUUM, PRAGMA wal_checkpoint and
+                    // optimize) is SQLite's: InnoDB keeps its own pages
+                    if (!checkDatabase || config.DATABASE_ENGINE !== 'sqlite') {
                         return resolve();
                     }
 
