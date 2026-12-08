@@ -81,3 +81,17 @@ test('updateConfigByID updates a config\'s value', async() => {
     assert.deepStrictEqual(rows.config.filter(row => row.config_id === 'engine_test_cfg_id1').map(row => row.value), ['three']);
 });
 
+test('upsertConfig adds a config, and sets one there already by its id or its name', async() => {
+    const value = tables => tables.config.filter(row => row.config_name.startsWith('engine_test')).map(row => [row.config_id, row.config_name, row.value]);
+    assert.deepStrictEqual(value(await sameAfter('config', 'selfTestWithConfig', ['upsertConfig', 'engine_test_cfg_id2', 'engine_test_new', '7', 'number'], ['config'])).length, 3);
+    assert.deepStrictEqual(value(await sameAfter('config', 'selfTestWithConfig', ['upsertConfig', 'engine_test_cfg_id0', 'engine_test_one', '8', 'number'], ['config'])).find(row => row[0] === 'engine_test_cfg_id0'), ['engine_test_cfg_id0', 'engine_test_one', '8']);
+    assert.deepStrictEqual(value(await sameAfter('config', 'selfTestWithConfig', ['upsertConfig', 'engine_test_cfg_id9', 'engine_test_two', '9', 'string'], ['config'])).map(row => row[0]).sort(), ['engine_test_cfg_id0', 'engine_test_cfg_id9']);
+    assert.deepStrictEqual(value(await sameAfter('config', 'selfTestWithConfig', ['upsertConfig', 'engine_test_cfg_id1', 'engine_test_renamed', '10', 'string'], ['config'])).map(row => row[1]).sort(), ['engine_test_one', 'engine_test_renamed']);
+});
+
+test('list lists the configs by the columns given', async() => {
+    assert.deepStrictEqual((await equal('config', 'selfTestWithConfig', 'list', {config_name_like: 'engine_test%'}, 'config_name desc', 10)).map(row => row.config_name), ['ENGINE_TEST_TWO', 'ENGINE_TEST_ONE']);
+    assert.strictEqual((await equal('config', 'selfTestWithConfig', 'list', {type: 'string'})).length, 1);
+    await equal('config', 'list');
+});
+

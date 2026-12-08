@@ -65,4 +65,31 @@ export default class ConfigMysql extends Config {
               } = Database.buildUpdate('UPDATE config', {value}, {config_id: configID});
         return this.database.query(sql, parameters).then(() => undefined, err => Promise.reject(err.message));
     }
+
+    // a config set whole: a row there already under its id or its name takes
+    // the id, name, value and type given and starts again (status and
+    // create_date anew), as the SQLite repository's replace leaves it
+    upsertConfig(configID, configName, value, type) {
+        const id = database.getRepository('normalization').get(configName);
+        if (id && id !== configID) {
+            return Promise.reject(`config_id missmatch. got ${configID} expected ${id}`);
+        }
+
+        return this.database.query('INSERT INTO config (config_id, config_name, value, type) VALUES (?, ?, ?, ?) AS new ' +
+                                   'ON DUPLICATE KEY UPDATE config_id = new.config_id, config_name = new.config_name, value = new.value, type = new.type, status = DEFAULT(status), create_date = UNIX_TIMESTAMP()', [
+            configID,
+            configName,
+            value,
+            type
+        ]).then(() => undefined, err => Promise.reject(err.message));
+    }
+
+    // the config rows by the columns given, each name in capitals
+    list(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM config', where, orderBy, limit);
+        return this.database.query(sql, parameters).then(rows => rows.map(named), () => undefined);
+    }
 }
