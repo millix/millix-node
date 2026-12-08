@@ -43,4 +43,12 @@ export default class ShardMysql extends Shard {
               } = Database.buildQuery('SELECT * FROM shard', where);
         return this.database.query(sql, parameters).then(rows => rows[0]);
     }
+
+    // whether a shard is required, by shard_id's primary key
+    updateShardRequired(shardID, isRequired) {
+        return this.database.query('UPDATE shard SET is_required = ? WHERE shard_id = ?', [
+            isRequired,
+            shardID
+        ]).then(() => undefined);
+    }
 }

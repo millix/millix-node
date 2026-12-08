@@ -55,3 +55,10 @@ test('getShard answers one shard', async() => {
     assert.strictEqual((await equal('shard', 'selfTestOnePath', 'getShard', {shard_id: made.ledger.shardID})).shard_id, made.ledger.shardID);
     assert.strictEqual(await equal('shard', 'selfTestOnePath', 'getShard', {shard_id: 'no-such-shard'}), undefined);
 });
+
+test('updateShardRequired sets whether a shard is required', async() => {
+    const rows = await sameAfter('shard', 'selfTestOnePath', ['updateShardRequired', made.ledger.shardID, 0], ['shard']);
+    assert.strictEqual(rows.shard.find(row => row.shard_id === made.ledger.shardID).is_required, 0);
+    await sameAfter('shard', 'selfTestOnePath', ['updateShardRequired', 'no-such-shard', 0], ['shard']);
+});
+
