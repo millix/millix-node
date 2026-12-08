@@ -2,3 +2,7 @@ node_modules
 package-lock.json
 data/keys.json
 /core/config/environment.js
+
+# the enterprise compose file reads its passwords from here
+docker/secrets/
+dist-enterprise/

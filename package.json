@@ -7,6 +7,7 @@
     "start": "babel-node index.js",
     "debug": "babel-node debug index.js",
     "dist": "BABEL_ENV=production webpack --config webpack.prod.config.js",
+    "dist:enterprise": "MILLIX_BUILD_DATABASE_ENGINE=mysql BABEL_ENV=production webpack --config webpack.prod.config.js",
     "test": "node --require ./test/setup.js --test --test-force-exit test/*.test.js"
   },
   "author": "developer@millix.org",

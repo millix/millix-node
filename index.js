@@ -2,7 +2,7 @@ import console from './core/console';
 import logger from './core/logger';
 import db from './database/database';
 import eventBus from './core/event-bus';
-import config from './core/config/config';
+import config, {setDatabaseEngine} from './core/config/config';
 import configLoader from './core/config/config-loader';
 import genesisConfig from './core/genesis/genesis-config';
 import request from 'request';
@@ -102,6 +102,35 @@ if (argv.testHost) {
 
 if (argv.testPort) {
     config.NODE_TEST_PORT = argv.testPort;
+}
+
+// the database engine (README, "Enterprise version"): 'sqlite', the normal
+// version, or 'mysql', the enterprise version, and how to reach its server.
+// the password is never given here: MILLIX_DATABASE_PASSWORD or
+// --database-password-file (a file only the node's user can read).
+if (argv.databasePassword !== undefined) {
+    console.error('[main] the database password is not taken on the command line: use --database-password-file or MILLIX_DATABASE_PASSWORD');
+    process.exit(1);
+}
+[
+    ['databaseHost', 'HOST', String],
+    ['databasePort', 'PORT', parseInt],
+    ['databaseSocket', 'SOCKET_PATH', String],
+    ['databaseUser', 'USER', String],
+    ['databaseName', 'DATABASE', String],
+    ['databasePasswordFile', 'PASSWORD_FILE', String],
+    ['databaseSsl', 'SSL', value => String(value) === 'true'],
+    ['databaseSslCa', 'SSL_CA', String],
+    ['databaseConnectionLimit', 'CONNECTION_LIMIT', parseInt],
+    ['databaseReadHost', 'READ_HOST', String],
+    ['databaseReadPort', 'READ_PORT', parseInt]
+].forEach(([name, key, read]) => {
+    if (argv[name] !== undefined) {
+        config.DATABASE_CONNECTION[key] = read(argv[name]);
+    }
+});
+if (argv.databaseEngine || config.DATABASE_ENGINE === 'mysql') {
+    setDatabaseEngine(config, argv.databaseEngine || config.DATABASE_ENGINE);
 }
 
 let pidFile      = argv.pidFile;
