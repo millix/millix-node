@@ -12,6 +12,7 @@ import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import runTransaction from '../pool/run-transaction.cjs';
+import ledgerLock from '../mysql/ledger-lock';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
     attributeWindowQuery,
@@ -647,7 +648,7 @@ export default class Transaction {
     }
 
     getAttributeCursorMax() {
-        return this._allRows('SELECT MAX(rowid) AS cursor_max FROM transaction_output_attribute', []).then(rows => rows[0].cursor_max || 0);
+        return this._cursorRead(() => this._allRows('SELECT MAX(rowid) AS cursor_max FROM transaction_output_attribute', [])).then(rows => rows[0].cursor_max || 0);
     }
 
     listNodeTransactionCount(range) {
@@ -669,7 +670,7 @@ export default class Transaction {
         if (!['transaction_input', 'transaction_output'].includes(table)) {
             return Promise.reject(new Error(`no table ${table}`));
         }
-        return this._allRows(`SELECT rowid AS cursor, transaction_id FROM ${table} WHERE address_key_identifier = ? AND rowid > ? AND status != 3 ORDER BY rowid`, [keyIdentifier, cursor]);
+        return this._cursorRead(() => this._allRows(`SELECT rowid AS cursor, transaction_id FROM ${table} WHERE address_key_identifier = ? AND rowid > ? AND status != 3 ORDER BY rowid`, [keyIdentifier, cursor]));
     }
 
     // whom these transactions paid, other than the key (the fee left out)
@@ -799,7 +800,204 @@ export default class Transaction {
         });
     }
 
+    // ---- the enterprise version (MySQL) -----------------------------------
+
+    _isMysql() {
+        return this.database.dialect === 'mysql';
+    }
+
+    // what the stores of this shard share and the other writers of whole
+    // transactions hold alone (database/mysql/ledger-lock.js)
+    _getLedgerLockKey() {
+        return 'ledger:' + this.database.databaseName;
+    }
+
+    // the mutex of whoever writes or removes a whole transaction of this
+    // shard statement by statement. on MySQL, where the stores no longer take
+    // it, it also waits for the stores on their way and holds new ones back.
+    _lockTransactionWrite(procedure) {
+        mutex.lock(this._getTransactionLockKeys(), unlock => {
+            if (!this._isMysql()) {
+                return procedure(unlock);
+            }
+            ledgerLock.acquire({exclusive: [this._getLedgerLockKey()]}).then(release => procedure(() => {
+                release();
+                unlock();
+            }));
+        });
+    }
+
+    // a read a cursor is remembered from. on MySQL it is made while no write
+    // is on its way (database/mysql/pool.js atRest).
+    _cursorRead(read) {
+        return typeof this.database.atRest === 'function' ? this.database.atRest(read) : read();
+    }
+
+    // the names of the ledger databases, the main database first
+    _getLedgerDatabaseNames() {
+        return database.applyShards(shardID => {
+            const repository = database.getRepository('transaction', shardID);
+            const name       = repository && repository.database && repository.database.databaseName;
+            return Promise.resolve(name ? [name] : []);
+        }).then(names => _.uniq(_.flattenDeep(names)).filter(name => typeof name === 'string'));
+    }
+
+    /**
+     * addTransactionFromObject on MySQL: the transaction is stored by one
+     * call of the procedure transaction_store (scripts/mysql/procedure.sql),
+     * in one database transaction. Stores of transactions that have nothing
+     * to do with each other run at the same time, each on a connection of
+     * its own; a transaction waits only for one it spends from or has as a
+     * parent that is being stored at that moment.
+     */
+    async _addTransactionFromObjectProcedure(transaction, isWalletTransaction) {
+        const cachedTransaction   = _.cloneDeep(transaction);
+        const unboundSigners      = new Set(transaction.transaction_signature_list.filter(signer => !walletUtils.isValidTransactionSignerKey(signer)));
+        const hasInvalidSignerKey = unboundSigners.size > 0;
+        const transactionDate     = Math.floor(new Date(transaction.transaction_date).getTime() / 1000);
+        let status;
+        if (!isWalletTransaction) {
+            const expireDate = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
+            status           = Math.round(expireDate / 1000) < transactionDate ? 1 : 2;
+        }
+        else {
+            status = 1;
+        }
+        const number        = value => value instanceof Date ? value.getTime() : value;
+        const rowCreateDate = Math.floor(Date.now() / 1000);
+        const addressList   = {};
+        const inputs        = transaction.transaction_input_list.map((input, idx) => {
+            const address                                         = input.address_base + input.address_version + input.address_key_identifier;
+            cachedTransaction.transaction_input_list[idx].address = address;
+            addressList[address]                                  = {
+                address,
+                address_base          : input.address_base,
+                address_version       : input.address_version,
+                address_key_identifier: input.address_key_identifier
+            };
+            return {
+                input_position         : input.input_position,
+                address,
+                address_key_identifier : input.address_key_identifier,
+                output_transaction_id  : input.output_transaction_id,
+                output_position        : input.output_position,
+                output_transaction_date: number(input.output_transaction_date),
+                output_shard_id        : input.output_shard_id
+            };
+        });
+        const outputs       = transaction.transaction_output_list.map((output, idx) => {
+            const address                                          = output.address_base + output.address_version + output.address_key_identifier;
+            cachedTransaction.transaction_output_list[idx].address = address;
+            addressList[address]                                   = {
+                address,
+                address_base          : output.address_base,
+                address_version       : output.address_version,
+                address_key_identifier: output.address_key_identifier
+            };
+            return {
+                output_position       : output.output_position,
+                address,
+                address_key_identifier: output.address_key_identifier,
+                amount                : output.amount
+            };
+        });
+        const signerKeys    = [];
+        const signatures    = transaction.transaction_signature_list.map((signature, index) => {
+            const {address_base: signerAddress, signature: signerSignature, ...signerFields} = signature;
+            const signerData         = JSON.stringify(signerFields);
+            const unbound            = unboundSigners.has(signature);
+            const signerStatus       = unbound ? UNBOUND_SIGNER_STATUS : 1;
+            const cachedSigner       = cachedTransaction.transaction_signature_list[index];
+            cachedSigner.status      = signerStatus;
+            cachedSigner.signer_data = signerData;
+            if (unbound) {
+                cachedSigner.address_attribute = {key_public: null};
+            }
+            else {
+                signerKeys.push([signerAddress, signature.address_attribute.key_public]);
+            }
+            return {
+                address_base: signerAddress,
+                signature   : signerSignature,
+                status      : signerStatus,
+                create_date : rowCreateDate,
+                signer_data : signerData
+            };
+        });
+        const addressDatabase = this.addressRepository.database && this.addressRepository.database.databaseName;
+        const addresses       = _.sortBy(_.values(addressList), 'address');
+        // rows other stores write too are named in one order by all of them
+        const markInputs      = _.sortBy(inputs, ['output_transaction_id', 'output_position']);
+        const stored          = {
+            transaction_id  : transaction.transaction_id,
+            shard_id        : transaction.shard_id,
+            version         : transaction.version,
+            payload_hash    : transaction.payload_hash,
+            transaction_date: transactionDate,
+            node_id_origin  : transaction.node_id_origin,
+            node_id_proxy   : transaction.node_id_proxy === null ? undefined : transaction.node_id_proxy,
+            status,
+            create_date     : Math.floor(ntp.now().getTime() / 1000),
+            row_create_date : rowCreateDate,
+            spent_date      : Math.floor(ntp.now().getTime() / 1000),
+            mark            : hasInvalidSignerKey ? 0 : 1,
+            parent          : _.uniq(transaction.transaction_parent_list).sort(),
+            input           : markInputs,
+            output          : outputs,
+            attribute       : _.keys(transaction.transaction_output_attribute || {}).map(attributeType => ({
+                attribute_type_id: this.normalizationRepository.get(attributeType),
+                value            : JSON.stringify(transaction.transaction_output_attribute[attributeType])
+            })),
+            signature       : signatures,
+            address_database: addressDatabase || undefined,
+            address         : addressDatabase ? addresses : []
+        };
+        const related         = _.uniq(transaction.transaction_parent_list.concat(transaction.transaction_input_list.map(input => input.output_transaction_id)))
+                                 .filter(transactionID => transactionID && transactionID !== transaction.transaction_id)
+                                 .map(transactionID => 'transaction:' + transactionID);
+        const release         = await ledgerLock.acquire({
+            exclusive: ['transaction:' + transaction.transaction_id],
+            shared   : [this._getLedgerLockKey()].concat(related)
+        });
+        try {
+            const ledger = await this._getLedgerDatabaseNames();
+            await Promise.all([
+                this.database.call('transaction_store', [JSON.stringify(stored), JSON.stringify(ledger)]),
+                // the signer's key is checked here (address.js saveVerifiedAddressPublicKey), not on the server
+                ...signerKeys.map(([signerAddress, publicKey]) => this.addressRepository.upsertAddressAttribute(signerAddress, 'key_public', publicKey)
+                                                                      .catch(err => console.log('[transaction-warn] save signer key error', err)))
+            ]);
+            if (!addressDatabase) {
+                // an address table that is not on the server
+                for (const address of addresses) {
+                    await this.addressRepository.addAddress(address.address, address.address_base, address.address_version, address.address_key_identifier);
+                }
+            }
+        }
+        catch (error) {
+            console.log('[transaction-warn] add transaction error', transaction.transaction_id, error);
+            release();
+            throw error;
+        }
+        console.log('[transaction] transaction added ' + transaction.transaction_id);
+        eventBus.emit('transaction_new:' + transaction.transaction_id, transaction);
+        cachedTransaction.is_stable        = 0;
+        cachedTransaction.transaction_date = new Date(cachedTransaction.transaction_date);
+        cachedTransaction.transaction_output_list.forEach(output => {
+            output.is_stable       = 0;
+            output.status          = status;
+            output.is_double_spend = 0;
+        });
+        cachedTransaction.status = status;
+        this.updateTransactionObjectCache(cachedTransaction);
+        release();
+        return transaction;
+    }
+
     addTransactionFromObject(transaction, isWalletTransaction) {
+        if (this._isMysql()) {
+            return this._addTransactionFromObjectProcedure(transaction, isWalletTransaction);
+        }
         return new Promise((resolve, reject) => {
             mutex.lock(this._getTransactionLockKeys(), (unlock) => {
                 const cachedTransaction = _.cloneDeep(transaction);
@@ -1003,7 +1201,7 @@ export default class Transaction {
 
     addTransactionFromShardObject(transaction, isWalletTransaction) {
         return new Promise((resolve, reject) => {
-            mutex.lock(this._getTransactionLockKeys(), (unlock) => {
+            this._lockTransactionWrite((unlock) => {
                 const cachedTransaction = transaction;
                 transaction             = _.cloneDeep(cachedTransaction);
                 const hasInvalidSignerKey = walletUtils.hasUnboundTransactionSigner(transaction);
@@ -1308,7 +1506,7 @@ export default class Transaction {
 
     _deleteTransactionWithoutSignatures(transactionID) {
         return new Promise((resolve, reject) => {
-            mutex.lock(this._getTransactionLockKeys(), unlock => {
+            this._lockTransactionWrite(unlock => {
                 const incomplete = new Promise((resolveQuery, rejectQuery) => {
                     this.database.get(`SELECT t.transaction_id FROM \`transaction\` t WHERE t.transaction_id = ?
                                        AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id)`,
@@ -2416,6 +2614,10 @@ export default class Transaction {
     }
 
     updateTransactionAsStable(transactionID) {
+        if (this._isMysql()) {
+            // the same in one call and one database transaction (scripts/mysql/procedure.sql)
+            return this.database.call('transaction_stable_update', [transactionID]).then(() => undefined);
+        }
         return new Promise((resolve, reject) => {
             this.database.exec(`
                 UPDATE 'transaction' AS t
@@ -2496,6 +2698,16 @@ export default class Transaction {
     setPathAsStableFrom(transactionID) {
         return new Promise((resolve, reject) => {
             mutex.lock(['transaction-stable-path'], unlock => {
+                if (this._isMysql()) {
+                    // the same in one call and one database transaction (scripts/mysql/procedure.sql)
+                    return this.database.call('transaction_stable_path', [transactionID]).then(() => {
+                        unlock();
+                        resolve();
+                    }, err => {
+                        unlock();
+                        reject(err);
+                    });
+                }
                 this.database.exec(`
                     DROP TABLE IF EXISTS transaction_input_chain;
                     CREATE
@@ -3186,7 +3398,11 @@ export default class Transaction {
         });
     }
 
-    async getSpendQueueEnd(source, walletKey) {
+    getSpendQueueEnd(source, walletKey) {
+        return this._cursorRead(() => this._getSpendQueueEnd(source, walletKey));
+    }
+
+    async _getSpendQueueEnd(source, walletKey) {
         if (source === 'wallet') {
             if (!walletKey) return undefined;
             const [last] = await this._readSpendQueueRows(`

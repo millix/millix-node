@@ -49,7 +49,10 @@ class _Bootstrap {
         config['NODE_CERTIFICATE_KEY_PATH']            = DATA_BASE_DIR + '/node_certificate_key.pem';
         config['NODE_CERTIFICATE_PATH']                = DATA_BASE_DIR + '/node_certificate.pem';
 
-        if (config.DATABASE_ENGINE === 'sqlite') {
+        if (config.DATABASE_ENGINE === 'sqlite' || config.DATABASE_ENGINE === 'mysql') {
+            // the enterprise version keeps its keys and work queues in the
+            // same folder; its ledger is in the network's own mysql database
+            // (database/engine.js mainDatabaseName)
             config['DATABASE_CONNECTION'].FOLDER = DATA_BASE_DIR + '/';
         }
 

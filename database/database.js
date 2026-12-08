@@ -12,7 +12,7 @@ import {Address, API, CloudBroker, CloudNotice, CloudOffer, CloudPass, Config, E
 import Shard from './shard';
 import _ from 'lodash';
 import eventBus from '../core/event-bus';
-import {Pool} from './pool/pool';
+import {createJobEnginePool, createMillixPool} from './engine';
 import walletSync from '../core/wallet/wallet-sync';
 
 
@@ -219,14 +219,17 @@ export class Database {
          }).bind(database);*/
     }
 
+    // the main database of the engine in use (database/engine.js): the
+    // sqlite file of the normal version or the mysql database of the
+    // enterprise version
     _initializeMillixSqlite3() {
         this.databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
-        this.databaseMillix     = new Pool(this.databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_MILLIX, config.DATABASE_CONNECTION.SCRIPT_INIT_MILLIX);
+        this.databaseMillix     = createMillixPool(this.databaseRootFolder);
         return this.databaseMillix.initialize();
     }
 
     _initializeJobEngineSqlite3() {
-        this.databaseJobEngine = new Pool(this.databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_JOB_ENGINE, config.DATABASE_CONNECTION.SCRIPT_INIT_MILLIX_JOB_ENGINE, 1);
+        this.databaseJobEngine = createJobEnginePool(this.databaseRootFolder);
         return this.databaseJobEngine.initialize();
     }
 
@@ -590,6 +593,16 @@ export class Database {
                        .then(() => this._initializeShards())
                        .then(() => this._initializeTables())
                        .then(() => this.runWallCheckpointAll());
+        }
+        else if (config.DATABASE_ENGINE === 'mysql') {
+            // the same steps on the enterprise version's server; a wal
+            // checkpoint is sqlite's own
+            return this._initializeMillixSqlite3()
+                       .then(() => this._registerDefaultShards())
+                       .then(() => this._initializeJobEngineSqlite3())
+                       .then(() => this._migrateTables())
+                       .then(() => this._initializeShards())
+                       .then(() => this._initializeTables());
         }
         return Promise.resolve();
     }

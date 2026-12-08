@@ -16,7 +16,8 @@ export default class Migration {
                     return parameters.hasOwnProperty(key) ? parameters[key] : '';
                 });
 
-                db.exec(data, function(err) {
+                // a mysql migration is mysql's own sql and is sent as it is
+                (db.execNative || db.exec).call(db, data, function(err) {
                     if (err) {
                         return reject(err);
                     }

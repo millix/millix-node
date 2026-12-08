@@ -8,7 +8,7 @@ import eventBus from '../core/event-bus';
 import os from 'os';
 import async from 'async';
 import _ from 'lodash';
-import {Pool} from './pool/pool';
+import {createShardPool} from './engine';
 
 export default class Shard {
     constructor(databaseFile, shardID) {
@@ -22,6 +22,13 @@ export default class Shard {
             return this._initializeMillixShardSqlite3()
                        .then(() => this._migrateTables())
                        .then(() => this._attachShardZero())
+                       .then(() => this._initializeTables());
+        }
+        else if (config.DATABASE_ENGINE === 'mysql') {
+            // the shard's database is on the same server as shard zero:
+            // nothing to attach
+            return this._initializeMillixShardSqlite3()
+                       .then(() => this._migrateTables())
                        .then(() => this._initializeTables());
         }
         return Promise.resolve();
@@ -100,7 +107,7 @@ export default class Shard {
     }
 
     _initializeMillixShardSqlite3() {
-        this.database         = new Pool(path.dirname(this.databaseFile), path.basename(this.databaseFile), config.DATABASE_CONNECTION.SCRIPT_INIT_MILLIX_SHARD);
+        this.database         = createShardPool(this.databaseFile, this.shardID);
         this.database.shardID = this.shardID;
         return this.database.initialize();
     }

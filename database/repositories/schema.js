@@ -34,6 +34,11 @@ export default class Schema {
     migrate(version, migrationDir) {
 
         let migrationSQLFile = `${migrationDir}/schema-update-${version}.sql`;
+        if (this.database.dialect === 'mysql') {
+            // the enterprise version's migrations are sql scripts
+            // (scripts/migration/mysql)
+            return this.baseMigrate.runMigrateScript(this.database, migrationSQLFile);
+        }
         try {
             let module;
             if (migrationDir.endsWith('shard')) {
