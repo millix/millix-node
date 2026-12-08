@@ -51,3 +51,23 @@ test('a join reads by its alias: the scanned table is named by its own name', (t
     assert.match(run.stdout, /reads transaction_output whole/);
     assert.match(run.stdout, /transaction_output by: address_key_identifier/);
 });
+
+test('a whole-table aggregate read passes, counted by design', (t) => {
+    const run = runCheck('whole-count', [{sql: 'SELECT COUNT(DISTINCT address_key_identifier) AS key_count, SUM(amount) AS amount FROM transaction_output', values: []}]);
+    t.diagnostic(run.stdout.trim().replace(/\n/g, ' | '));
+    assert.strictEqual(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /PASS whole-count: transaction_output whole table: counted by design/);
+    assert.match(run.stdout, /1 statements, 0 failing/);
+});
+
+test('an aggregate with a condition or a GROUP BY on the table still fails', (t) => {
+    const run = runCheck('grouped-count', [
+        {sql: 'SELECT address_key_identifier, COUNT(*) AS output_count FROM transaction_output GROUP BY address_key_identifier', values: []},
+        {sql: 'SELECT COUNT(*) AS output_count FROM transaction_output WHERE amount > ?', values: [1000]},
+        {sql: 'SELECT transaction_id, amount FROM transaction_output', values: []}
+    ]);
+    t.diagnostic(run.stdout.trim().replace(/\n/g, ' | '));
+    assert.strictEqual(run.status, 1, run.stderr);
+    assert.doesNotMatch(run.stdout, /counted by design/);
+    assert.match(run.stdout, /3 statements, 3 failing/);
+});

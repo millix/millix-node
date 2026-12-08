@@ -9,8 +9,11 @@
 // node (200,000 transactions, 2,000 wallets). A table read whole (access
 // type ALL or index) fails when rows.json gives it more than 1,000 rows;
 // the small tables (config, api, schema_information, the *_type tables) pass
-// as they are. Each failing statement is printed with its table and the
-// columns of its WHERE and JOIN.
+// as they are, and so does a whole-table aggregate read (COUNT, SUM, MIN, MAX
+// or AVG with no WHERE, ON or GROUP BY condition on that table, such as
+// address getAddressesCount), printed as "whole table: counted by design".
+// Each failing statement is printed with its table and the columns of its
+// WHERE and JOIN.
 //
 // Statements inside a stored procedure are not in the log (only its CALL is):
 // a procedure's statements are checked by sending them on their own.
@@ -27,6 +30,8 @@ const EXPLAIN_DATABASE = 'millix_explain';
 const BIG_TABLE_ROWS   = 1000;
 const SMALL_TABLES     = table => ['config', 'api', 'schema_information'].includes(table) || /_type$/.test(table);
 const READ_STATEMENT   = /^\s*(\(\s*)*(SELECT|UPDATE|DELETE|WITH)\b/i;
+const AGGREGATE        = /\b(COUNT|SUM|MIN|MAX|AVG)\s*\(/i;
+const GROUP_BY         = /\bGROUP\s+BY\b/i;
 
 function readArguments(argv) {
     const result = {
@@ -179,6 +184,7 @@ async function check({repository, log, rows: rowsFile}) {
     }
     const connection = await mysql.createConnection(connectionOptions());
     const failures   = [];
+    const passes     = [];
     try {
         for (const statement of statements) {
             let plan;
@@ -201,17 +207,27 @@ async function check({repository, log, rows: rowsFile}) {
                 if (SMALL_TABLES(table) || !(counted > BIG_TABLE_ROWS)) {
                     continue;
                 }
+                const columns = whereColumns(plan, access, access.table_name, statement.sql, table);
+                // a whole-table aggregate: every row is read because every row is counted
+                if (columns.length === 0 && /^\s*(\(\s*)*SELECT\b/i.test(statement.sql) && AGGREGATE.test(statement.sql) && !GROUP_BY.test(statement.sql)) {
+                    passes.push({statement, table, reason: `${table} whole table: counted by design (${counted} rows)`});
+                    continue;
+                }
                 failures.push({
                     statement,
                     table,
                     reason : `reads ${table} whole (access type ${access.access_type}, ${counted} rows)`,
-                    columns: whereColumns(plan, access, access.table_name, statement.sql, table)
+                    columns
                 });
             }
         }
     }
     finally {
         await connection.end();
+    }
+    for (const pass of passes) {
+        console.log(`PASS ${repository}: ${pass.reason}`);
+        console.log(`     ${pass.statement.sql.replace(/\s+/g, ' ').substring(0, 400)}`);
     }
     for (const failure of failures) {
         console.log(`FAIL ${repository}: ${failure.reason}`);
