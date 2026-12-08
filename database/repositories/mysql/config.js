@@ -2,7 +2,7 @@
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
 import Config from '../config';
-import {Database} from '../../database';
+import database, {Database} from '../../database';
 
 // a row as the node reads it: its name in capitals
 function named(row) {
@@ -33,5 +33,36 @@ export default class ConfigMysql extends Config {
                   parameters
               } = Database.buildQuery('SELECT * FROM config', where);
         return this.database.query(sql, parameters).then(rows => named(rows[0]), () => undefined);
+    }
+
+    // a config added under the normalized id (else a new one); refused when
+    // its id or name is there already
+    addConfig(name, value, type) {
+        const id = database.getRepository('normalization').get(name) || Database.generateID(20);
+        return this.database.query('INSERT INTO config (config_id, config_name, value, type) VALUES (?, ?, ?, ?)', [
+            id,
+            name.toLowerCase(),
+            value,
+            type
+        ]).then(() => undefined, () => Promise.reject(undefined));
+    }
+
+    // a config's value (and type, when given), by config_name's unique key
+    updateConfig(name, value, type) {
+        name = name.toLowerCase();
+        return this.database.query('UPDATE config SET value = ?' + (type !== undefined ? ', type = ?' : '') + ' WHERE config_name = ?',
+            [value].concat(type !== undefined ? [
+                type,
+                name
+            ] : [name])).then(() => undefined, () => undefined);
+    }
+
+    // a config's value, by config_id's primary key
+    updateConfigByID(configID, value) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildUpdate('UPDATE config', {value}, {config_id: configID});
+        return this.database.query(sql, parameters).then(() => undefined, err => Promise.reject(err.message));
     }
 }
