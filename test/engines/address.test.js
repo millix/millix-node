@@ -8,6 +8,7 @@ const assert                = require('node:assert');
 const crypto                = require('crypto');
 const base58                = require('bs58');
 const secp256k1             = require('secp256k1');
+const sqlite3               = require('sqlite3');
 require('../../database/database');
 const walletUtils           = require('../../core/wallet/wallet-utils').default;
 const addressSqlite         = require('../../database/repositories/address');
@@ -19,7 +20,7 @@ const AddressMysql  = addressMysql.default;
 
 // the ledger's first day: rows the tests plant carry it, not the time of the run
 const PLANTED_DATE = 1735689600;
-const PLANTED      = ['selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow', 'selfTestAddAddressVersion'];
+const PLANTED      = ['selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow', 'selfTestAddAddressVersion', 'selfTestRowsAfter', 'selfTestRemoveAddressVersion'];
 // a version of the main network added by the tests
 const NEW_VERSION  = ['zz', true, '(?<address>.*)(?<version>zz)(?<identifier>.*)', true];
 
@@ -63,6 +64,38 @@ before(async() => {
             list: withoutDate(this.addressVersionList),
             set : this.supportedVersionSet
         };
+    };
+    // a version removed: the versions the repository keeps after it
+    AddressSqlite.prototype.selfTestRemoveAddressVersion = async function(version) {
+        await this.removeAddressVersion(version);
+        return {
+            list: this.addressVersionList.map(({create_date, ...row}) => row),
+            set : this.supportedVersionSet
+        };
+    };
+    // writing methods run in turn ([method, args] each), then the rows of the
+    // tables they write for the address, each without its create_date (a new
+    // row's is the time of the run on each engine)
+    const withoutDate = rows => rows.map(({create_date, ...row}) => row);
+    AddressSqlite.prototype.selfTestRowsAfter = async function(addressBase, calls, tables) {
+        for (const [method, args] of calls) {
+            await this[method](...args);
+        }
+        const result = {};
+        for (const table of tables) {
+            result[table] = withoutDate(await new Promise((resolve, reject) => this.database.all(`SELECT * FROM \`${table}\` WHERE address_base = ?`, [addressBase], (err, rows) => err ? reject(err) : resolve(rows))));
+        }
+        return result;
+    };
+    AddressMysql.prototype.selfTestRowsAfter = async function(addressBase, calls, tables) {
+        for (const [method, args] of calls) {
+            await this[method](...args);
+        }
+        const result = {};
+        for (const table of tables) {
+            result[table] = withoutDate(await this.database.query(`SELECT * FROM \`${table}\` WHERE address_base = ?`, [addressBase]));
+        }
+        return result;
     };
     // a key saved on an address whose row is planted first (planted: its value and status)
     AddressSqlite.prototype.selfTestSaveKey = async function(addressBase, publicKey, planted) {
@@ -120,6 +153,42 @@ test('addAddressVersion adds a default version the same way', async() => {
 test('addAddressVersion adds a version that is not the default the same way', async() => {
     const answer = await equal('address', 'selfTestAddAddressVersion', 'zy', false, '(?<address>.*)(?<version>zy)(?<identifier>.*)', false);
     assert.ok(answer.rows.some(row => row.version === 'zy' && row.is_default === 0));
+});
+
+test('removeAddressVersion removes a version the same way', async() => {
+    const rows = await sameAfter('address', 'removeAddressVersion', ['0b0'], ['address_version']);
+    assert.ok(!rows.address_version.some(row => row.version === '0b0'));
+    const kept = await equal('address', 'selfTestRemoveAddressVersion', '0a0');
+    assert.ok(!kept.list.some(row => row.version === '0a0'));
+});
+
+test('addAddress adds an address and its key the same way', async() => {
+    const address = `${first.base}0a0${first.base}`;
+    const rows    = await equal('address', 'selfTestRowsAfter', first.base, [['addAddress', [address, first.base, '0a0', first.base, {key_public: first.key}]]], ['address', 'address_attribute']);
+    assert.ok(rows.address.some(row => row.address === address));
+    assert.ok(rows.address_attribute.some(row => row.address_base === first.base && row.value === first.key));
+});
+
+test('addAddress keeps an address already there', async() => {
+    const made = await fixture();
+    const row  = await new Promise((resolve, reject) => {
+        const database = new sqlite3.Database(made.sqlite.main, sqlite3.OPEN_READONLY);
+        database.get('SELECT * FROM address ORDER BY address LIMIT 1', (err, found) => database.close(() => err || !found ? reject(err || new Error('no address in the fixture')) : resolve(found)));
+    });
+    await sameAfter('address', 'addAddress', [row.address, row.address_base, row.address_version, row.address_key_identifier], ['address', 'address_attribute']);
+});
+
+test('upsertAddressAttribute adds an attribute once', async() => {
+    const rows  = await equal('address', 'selfTestRowsAfter', first.base, [
+        ['upsertAddressAttribute', [first.base, 'node_host', 'first.example']],
+        ['upsertAddressAttribute', [first.base, 'node_host', 'second.example']]
+    ], ['address_attribute']);
+    assert.deepStrictEqual(rows.address_attribute.filter(row => row.address_base === first.base).map(row => row.value), ['first.example']);
+});
+
+test('upsertAddressAttribute saves a key as saveVerifiedAddressPublicKey does', async() => {
+    const rows = await equal('address', 'selfTestRowsAfter', first.base, [['upsertAddressAttribute', [first.base, 'key_public', first.key]]], ['address_attribute']);
+    assert.ok(rows.address_attribute.some(row => row.address_base === first.base && row.value === first.key && row.status === 1));
 });
 
 test('saveVerifiedAddressPublicKey saves a new key', async() => {

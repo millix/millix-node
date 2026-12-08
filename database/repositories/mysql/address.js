@@ -56,4 +56,33 @@ export default class AddressMysql extends Address {
                        }
                    });
     }
+
+    removeAddressVersion(version) {
+        return this.database.query('DELETE FROM address_version WHERE version = ?', [version])
+                   .then(() => {
+                       // the same list, emptied of the version
+                       const kept                     = this.addressVersionList.filter(addressVersion => addressVersion.version !== version);
+                       this.addressVersionList.length = 0;
+                       this.addressVersionList.push(...kept);
+                       this.supportedVersionSet.delete(version);
+                   })
+                   .catch(() => undefined);
+    }
+
+    async addAddress(address, addressBase, addressVersion, addressKeyIdentifier, addressAttribute) {
+        // an address already there is kept as it is
+        await this.database.query('INSERT INTO address (address, address_base, address_version, address_key_identifier) VALUES (?, ?, ?, ?)',
+            [address, addressBase, addressVersion, addressKeyIdentifier]).catch(() => undefined);
+        await Promise.all(Object.entries(addressAttribute || {}).map(([name, value]) => this.upsertAddressAttribute(addressBase, name, value)));
+    }
+
+    upsertAddressAttribute(addressBase, attributeName, attributeValue) {
+        const attributeTypeID = this.normalizationRepository.get(attributeName);
+        if (attributeName === 'key_public') {
+            return saveVerifiedAddressPublicKey(this.database, attributeTypeID, addressBase, attributeValue);
+        }
+        return this.database.query('INSERT IGNORE INTO address_attribute (address_base, address_attribute_type_id, value) VALUES (?, ?, ?)',
+            [addressBase, attributeTypeID, attributeValue])
+                   .then(() => undefined, () => Promise.reject());
+    }
 }
