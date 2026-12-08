@@ -1058,7 +1058,19 @@ export const WALLET_AGGREGATION_AUTO_INTERVAL                  = 600000 /*10 min
 export const WALLET_AGGREGATION_AUTO_OUTPUT_MIN                = 50;
 export const NETWORK_LONG_TIME_WAIT_MAX                        = 3000;
 export const NETWORK_SHORT_TIME_WAIT_MAX                       = 1500;
-export const DATABASE_ENGINE                                   = 'sqlite';
+// the database the node keeps its ledger in. 'sqlite' is the normal version:
+// files in the data folder. 'mysql' is the enterprise version: a MySQL server
+// (8.0.19 or newer). the build sets the default (npm run dist: sqlite, npm run
+// dist:enterprise: mysql); MILLIX_DATABASE_ENGINE, DATABASE_ENGINE in
+// core/config/environment.js or --database-engine change it at start.
+export const DATABASE_ENGINE_LIST                              = [
+    'sqlite',
+    'mysql'
+];
+export const DATABASE_ENGINE_DEFAULT                           = typeof __MILLIX_DATABASE_ENGINE__ !== 'undefined' ? __MILLIX_DATABASE_ENGINE__ : 'sqlite';
+export const DATABASE_ENGINE                                   = DATABASE_ENGINE_LIST.includes(process.env.MILLIX_DATABASE_ENGINE) ? process.env.MILLIX_DATABASE_ENGINE
+                                                                                                                                  : environment && DATABASE_ENGINE_LIST.includes(environment['DATABASE_ENGINE']) ? environment['DATABASE_ENGINE']
+                                                                                                                                                                                                              : DATABASE_ENGINE_DEFAULT;
 export const DATABASE_CONNECTION                               = {};
 export const STORAGE_CONNECTION                                = {};
 export const MILLIX_CIRCULATION                                = 9e15;
@@ -1096,22 +1108,69 @@ export const PEER_ROTATION_CONFIG                              = {
     'REACTIVE' : {'frequency': 0.3}
 };
 
-if (DATABASE_ENGINE === 'sqlite') {
-    DATABASE_CONNECTION.MAX_CONNECTIONS                         = 1;
-    DATABASE_CONNECTION.FOLDER                                  = DATA_BASE_DIR + '/';
-    DATABASE_CONNECTION.FILENAME_MILLIX                         = 'millix.sqlite';
-    DATABASE_CONNECTION.FILENAME_TRANSACTION_QUEUE              = 'millix_transaction_queue.sqlite';
-    DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_QUEUE        = 'millix_transaction_spend_queue.sqlite';
-    DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_WALLET_QUEUE = 'millix_transaction_spend_wallet_queue.sqlite';
-    DATABASE_CONNECTION.FILENAME_TRANSACTION_UNRESOLVED_QUEUE   = 'millix_transaction_unresolved_queue.sqlite';
-    DATABASE_CONNECTION.FILENAME_JOB_ENGINE                     = 'millix_job_engine.sqlite';
-    DATABASE_CONNECTION.SCRIPT_INIT_MILLIX                      = './scripts/initialize-millix-sqlite3.sql';
-    DATABASE_CONNECTION.SCRIPT_INIT_MILLIX_SHARD                = './scripts/initialize-millix-shard-sqlite3.sql';
-    DATABASE_CONNECTION.SCRIPT_INIT_MILLIX_JOB_ENGINE           = './scripts/initialize-millix-job-engine-sqlite3.sql';
-    DATABASE_CONNECTION.SCRIPT_MIGRATION_DIR                    = './scripts/migration';
-    DATABASE_CONNECTION.SCRIPT_MIGRATION_SHARD_DIR              = './scripts/migration/shard';
-    DATABASE_CONNECTION.SCHEMA_VERSION                          = '29';
+// what both versions keep in the data folder: the node's keys and the work
+// queues, which are SQLite files in either version
+DATABASE_CONNECTION.FOLDER                                  = DATA_BASE_DIR + '/';
+DATABASE_CONNECTION.FILENAME_MILLIX                         = 'millix.sqlite';
+DATABASE_CONNECTION.FILENAME_TRANSACTION_QUEUE              = 'millix_transaction_queue.sqlite';
+DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_QUEUE        = 'millix_transaction_spend_queue.sqlite';
+DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_WALLET_QUEUE = 'millix_transaction_spend_wallet_queue.sqlite';
+DATABASE_CONNECTION.FILENAME_TRANSACTION_UNRESOLVED_QUEUE   = 'millix_transaction_unresolved_queue.sqlite';
+DATABASE_CONNECTION.FILENAME_JOB_ENGINE                     = 'millix_job_engine.sqlite';
+DATABASE_CONNECTION.SCHEMA_VERSION                          = '29';
+
+/**
+ * sets what differs between the engines in a DATABASE_CONNECTION: the
+ * scripts that make and migrate the schema and, for mysql, how to reach the
+ * server. the password comes from MILLIX_DATABASE_PASSWORD or from the file
+ * MILLIX_DATABASE_PASSWORD_FILE names, never from the command line.
+ */
+export function setDatabaseEngine(target, engine) {
+    if (!DATABASE_ENGINE_LIST.includes(engine)) {
+        throw new Error(`unknown database engine ${engine}: ${DATABASE_ENGINE_LIST.join(' or ')}`);
+    }
+    target.DATABASE_ENGINE = engine;
+    const connection       = target.DATABASE_CONNECTION;
+    if (engine === 'sqlite') {
+        connection.MAX_CONNECTIONS               = 1;
+        connection.SCRIPT_INIT_MILLIX            = './scripts/initialize-millix-sqlite3.sql';
+        connection.SCRIPT_INIT_MILLIX_SHARD      = './scripts/initialize-millix-shard-sqlite3.sql';
+        connection.SCRIPT_INIT_MILLIX_JOB_ENGINE = './scripts/initialize-millix-job-engine-sqlite3.sql';
+        connection.SCRIPT_MIGRATION_DIR          = './scripts/migration';
+        connection.SCRIPT_MIGRATION_SHARD_DIR    = './scripts/migration/shard';
+    }
+    else {
+        const env                                = process.env;
+        connection.HOST                          = connection.HOST || env.MILLIX_DATABASE_HOST || '127.0.0.1';
+        connection.PORT                          = connection.PORT || parseInt(env.MILLIX_DATABASE_PORT) || 3306;
+        connection.SOCKET_PATH                   = connection.SOCKET_PATH || env.MILLIX_DATABASE_SOCKET || undefined;
+        // an encrypted connection: SSL_CA names the file of the authority that signed the server's certificate (the
+        // certificate is checked); SSL true encrypts without the check (database/mysql/pool.js connectionOptions)
+        connection.SSL                           = connection.SSL !== undefined ? connection.SSL : env.MILLIX_DATABASE_SSL === 'true' ? true : env.MILLIX_DATABASE_SSL === 'false' ? false : undefined;
+        connection.SSL_CA                        = connection.SSL_CA || env.MILLIX_DATABASE_SSL_CA || undefined;
+        connection.USER                          = connection.USER || env.MILLIX_DATABASE_USER || 'millix';
+        connection.PASSWORD_FILE                 = connection.PASSWORD_FILE || env.MILLIX_DATABASE_PASSWORD_FILE || undefined;
+        if (connection.PASSWORD === undefined) {
+            Object.defineProperty(connection, 'PASSWORD', {
+                // not enumerable: the password is in no listing or log of the configuration
+                enumerable: false,
+                writable  : true,
+                value     : env.MILLIX_DATABASE_PASSWORD || ''
+            });
+        }
+        // the main network and the test network each have a database of their own, as each has a data folder of its own
+        connection.DATABASE                      = connection.DATABASE || env.MILLIX_DATABASE_NAME || undefined;
+        connection.DATABASE_MAIN_NETWORK         = 'millix';
+        connection.DATABASE_TEST_NETWORK         = 'millix_testnet';
+        connection.CONNECTION_LIMIT              = connection.CONNECTION_LIMIT || parseInt(env.MILLIX_DATABASE_CONNECTION_LIMIT) || undefined;
+        // a replica for the reads that may lag (none: every read goes to the server written to)
+        connection.READ_HOST                     = connection.READ_HOST || env.MILLIX_DATABASE_READ_HOST || undefined;
+        connection.READ_PORT                     = connection.READ_PORT || parseInt(env.MILLIX_DATABASE_READ_PORT) || undefined;
+    }
+    return target;
 }
+
+setDatabaseEngine({DATABASE_CONNECTION}, DATABASE_ENGINE);
 
 STORAGE_CONNECTION.FOLDER                 = DATA_BASE_DIR + '/storage/';
 STORAGE_CONNECTION.PENDING_TO_SEND        = DATA_BASE_DIR + '/storage/sending.log';
