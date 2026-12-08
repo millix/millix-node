@@ -1,6 +1,6 @@
 const environment = {};
 
 environment['MODE_TEST_NETWORK']          = false;
-environment['CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET'] = false;
+environment['CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET'] = true;
 
 export default environment;
