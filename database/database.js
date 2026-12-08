@@ -16,6 +16,7 @@ import {Pool} from './pool/pool';
 import walletSync from '../core/wallet/wallet-sync';
 import {createJobEnginePool, createMillixPool} from './engine';
 import {Pool as MysqlPool} from './mysql/pool';
+import Migration from '../scripts/migration/migration';
 
 // the MySQL version's scripts: the schema of each database, then the
 // procedures and indexes each repository's lane writes for its statements
@@ -746,8 +747,9 @@ export class Database {
                        .then(() => this.runWallCheckpointAll());
         }
         // mysql: the main, job engine and every shard database are made from
-        // scripts/mysql/ (the MySQL migrations: ticket node-012)
+        // scripts/mysql/ and migrated from scripts/migration/mysql/
         return this._initializeMillixMysql()
+                   .then(() => new Migration().migrateMysql(this.databaseMillix, 'main'))
                    .then(() => this._registerDefaultShards())
                    .then(() => this._initializeJobEngineMysql())
                    .then(() => this._initializeShards())

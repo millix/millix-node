@@ -10,6 +10,7 @@ import async from 'async';
 import _ from 'lodash';
 import {Pool} from './pool/pool';
 import {createShardPool, mainDatabaseName} from './engine';
+import Migration from '../scripts/migration/migration';
 
 export default class Shard {
     constructor(databaseFile, shardID) {
@@ -29,6 +30,7 @@ export default class Shard {
         this.database         = createShardPool(this.databaseFile, this.shardID);
         this.database.shardID = this.shardID;
         return Database.initializeMysqlDatabase(this.database, 'shard')
+                       .then(() => new Migration().migrateMysql(this.database, 'shard'))
                        .then(() => this._initializeTables());
     }
 
