@@ -19,7 +19,9 @@ const {Ledger}              = require('../../benchmark/ledger-benchmark');
 const {LEDGER}              = require('./fixture');
 const {equal, fixture}      = require('./equal');
 
-const STORED  = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output'];
+// the tables the store writes in the shard's database, and the one in shard zero's
+const STORED  = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
+const STORED_SHARD_ZERO = ['address'];
 const PLANTED = ['testStoreStreamTransaction'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS = 30;
@@ -28,7 +30,9 @@ let made;
 
 /**
  * the fixture stream's next transaction, after the ledger's last: its parents
- * and the outputs it spends are the fixture's own
+ * and the outputs it spends are the fixture's own. Its fee output carries the
+ * transaction_fee attribute a wallet's transaction carries
+ * (wallet-utils.signTransaction).
  */
 function streamTransaction(addressVersion) {
     const ledger = new Ledger(LEDGER.seed, LEDGER.wallets, made.ledger.shardID, addressVersion);
@@ -36,23 +40,30 @@ function streamTransaction(addressVersion) {
     for (let i = 0; i < LEDGER.transactions; i++) {
         ledger.next(ledger.date + i * 30);
     }
-    return ledger.asObject(ledger.next(ledger.date + LEDGER.transactions * 30));
+    const transaction                        = ledger.asObject(ledger.next(ledger.date + LEDGER.transactions * 30));
+    transaction.transaction_output_attribute = {
+        transaction_fee: [
+            {
+                node_id_proxy  : transaction.node_id_proxy,
+                fee_type       : 'transaction_fee_default',
+                output_position: -1
+            }
+        ]
+    };
+    return transaction;
 }
-
-// what transaction_store does not write yet: the stored transaction's own
-// outputs (ticket node-022)
-const NOT_YET = (table, row, transactionID) => table === 'transaction_output' && row.transaction_id === transactionID;
 
 /**
  * the rows of the tables, a date the store took from the clock shown as "now"
  * (the fixture's own dates are in 2025)
  */
-function storedRows(rowsOf, transactionID) {
-    const now = Math.floor(Date.now() / 1000);
-    return Promise.all(STORED.map(table => rowsOf(`SELECT * FROM \`${table}\``))).then(tables => {
+function storedRows(rowsOf, shardZero) {
+    const now  = Math.floor(Date.now() / 1000);
+    const from = [...STORED.map(table => `\`${table}\``), ...STORED_SHARD_ZERO.map(table => `${shardZero}.\`${table}\``)];
+    return Promise.all(from.map(table => rowsOf(`SELECT * FROM ${table}`))).then(tables => {
         const result = {};
-        STORED.forEach((table, i) => {
-            result[table] = tables[i].filter(row => !NOT_YET(table, row, transactionID)).map(row => {
+        [...STORED, ...STORED_SHARD_ZERO].forEach((table, i) => {
+            result[table] = tables[i].map(row => {
                 row = {...row};
                 for (const column of Object.keys(row)) {
                     if (column.endsWith('_date') && row[column] !== null && Math.abs(Number(row[column]) - now) <= NOW_SECONDS) {
@@ -70,11 +81,17 @@ function storedRows(rowsOf, transactionID) {
  * the JSON transaction_store takes for a transaction the node receives from
  * the network, with the values addTransactionFromObject decides on SQLite
  */
-function storeJson(transaction) {
+function storeJson(transaction, normalization) {
     const transactionDate = Math.floor(new Date(transaction.transaction_date).getTime() / 1000);
     const expireDate      = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
     const status          = Math.round(expireDate / 1000) < transactionDate ? 1 : 2;
     const unbound         = transaction.transaction_signature_list.some(signature => !walletUtils.isValidTransactionSignerKey(signature));
+    const address         = item => ({
+        address               : item.address_base + item.address_version + item.address_key_identifier,
+        address_base          : item.address_base,
+        address_version       : item.address_version,
+        address_key_identifier: item.address_key_identifier
+    });
     return {
         transaction_id            : transaction.transaction_id,
         shard_id                  : transaction.shard_id,
@@ -91,8 +108,7 @@ function storeJson(transaction) {
         transaction_parent_list   : transaction.transaction_parent_list,
         transaction_input_list    : transaction.transaction_input_list.map(input => ({
             input_position         : input.input_position,
-            address                : input.address_base + input.address_version + input.address_key_identifier,
-            address_key_identifier : input.address_key_identifier,
+            ...address(input),
             output_transaction_id  : input.output_transaction_id,
             output_position        : input.output_position,
             output_transaction_date: input.output_transaction_date,
@@ -102,6 +118,21 @@ function storeJson(transaction) {
             create_date            : Math.floor(Date.now() / 1000)
         })),
         output_spent_date         : unbound ? null : Math.floor(ntp.now().getTime() / 1000),
+        // spent_date: the earliest an input already stored spends it with (none for a new transaction)
+        transaction_output_list          : transaction.transaction_output_list.map(output => ({
+            output_position  : output.output_position,
+            ...address(output),
+            amount           : output.amount,
+            spent_date       : null,
+            stable_date      : null,
+            double_spend_date: null,
+            status,
+            create_date      : Math.floor(Date.now() / 1000)
+        })),
+        transaction_output_attribute_list: Object.entries(transaction.transaction_output_attribute || {}).map(([type, value]) => ({
+            attribute_type_id: normalization.get(type),
+            value            : JSON.stringify(value)
+        })),
         transaction_signature_list: transaction.transaction_signature_list.map(signature => {
             const {address_base, signature: signed, ...signerFields} = signature;
             return {
@@ -115,14 +146,27 @@ function storeJson(transaction) {
     };
 }
 
+/**
+ * the node holds no address of the transaction's receiver (and no key of it)
+ */
+async function forgetReceiver(transaction, shardZero, run) {
+    const receiver = transaction.transaction_output_list.find(output => output.output_position === 0).address_base;
+    await run(`DELETE FROM ${shardZero}.address_attribute WHERE address_base = ?`, [receiver]);
+    await run(`DELETE FROM ${shardZero}.address WHERE address_base = ?`, [receiver]);
+}
+
 before(async() => {
     made = await fixture();
     // SQLite: the node's own addTransactionFromObject, its shards being only
     // the one this repository writes, as transaction_store runs in one
     // database. The parents' parent date it writes is not transaction_store's
     // (updateTransactionParentDate): it finds no parent while it runs.
-    TransactionSqlite.prototype.testStoreStreamTransaction = async function() {
+    TransactionSqlite.prototype.testStoreStreamTransaction = async function(newReceiver) {
         const transaction = streamTransaction(this.addressRepository.getDefaultAddressVersion().version);
+        const run         = (sql, parameters) => new Promise((resolve, reject) => this.database.run(sql, parameters, err => err ? reject(err) : resolve()));
+        if (newReceiver) {
+            await forgetReceiver(transaction, 'shard_zero', run);
+        }
         const shards      = {applyShards: database.applyShards, firstShards: database.firstShards, getRepository: database.getRepository};
         const own         = this;
         database.getRepository = function(name, shardID) {
@@ -136,13 +180,17 @@ before(async() => {
         finally {
             Object.assign(database, shards);
         }
-        return storedRows(sql => new Promise((resolve, reject) => this.database.all(sql, [], (err, rows) => err ? reject(err) : resolve(rows))), transaction.transaction_id);
+        // the shard's SQLite database has shard zero's attached as shard_zero
+        return storedRows(sql => new Promise((resolve, reject) => this.database.all(sql, [], (err, rows) => err ? reject(err) : resolve(rows))), 'shard_zero');
     };
     // MySQL: one CALL transaction_store with its JSON
-    TransactionMysql.prototype.testStoreStreamTransaction = async function() {
+    TransactionMysql.prototype.testStoreStreamTransaction = async function(newReceiver) {
         const transaction = streamTransaction(this.addressRepository.getDefaultAddressVersion().version);
-        await this.database.call('transaction_store', [JSON.stringify(storeJson(transaction))]);
-        return storedRows(sql => this.database.query(sql), transaction.transaction_id);
+        if (newReceiver) {
+            await forgetReceiver(transaction, this.shardZero, (sql, parameters) => this.database.query(sql, parameters));
+        }
+        await this.database.call('transaction_store', [JSON.stringify(storeJson(transaction, this.normalizationRepository))]);
+        return storedRows(sql => this.database.query(sql), this.shardZero);
     };
 });
 
@@ -178,4 +226,17 @@ test('transaction_store writes the inputs and marks the outputs they spend as sp
     assert.ok(inputs.length > 0);
     assert.ok(spent.length > 0);
     assert.ok(spent.every(row => row.is_spent === 1 && row.spent_date === 'now'));
+});
+
+test('transaction_store writes the outputs, their attributes and any new address, as addTransactionFromObject does', async(t) => {
+    const rows        = await equal('transaction', 'testStoreStreamTransaction', true);
+    const transaction = streamTransaction();
+    const outputs     = rows.transaction_output.filter(row => row.transaction_id === transaction.transaction_id);
+    const attributes  = rows.transaction_output_attribute.filter(row => row.transaction_id === transaction.transaction_id);
+    const added       = rows.address.filter(row => row.create_date === 'now');
+    t.diagnostic(`stored ${transaction.transaction_id}: ${outputs.length} outputs, ${attributes.length} output attributes, ${added.length} new addresses of ${rows.address.length}; equal on both engines`);
+    assert.strictEqual(outputs.length, transaction.transaction_output_list.length);
+    assert.strictEqual(attributes.length, 1);
+    assert.ok(added.length > 0);
+    assert.ok(added.every(row => row.address_base === transaction.transaction_output_list.find(output => output.output_position === 0).address_base));
 });
