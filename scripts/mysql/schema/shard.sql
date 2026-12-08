@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS `transaction_signature`
 
 CREATE TABLE IF NOT EXISTS `transaction_input`
 (
-    row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     transaction_id VARCHAR(50) NOT NULL,
     shard_id VARCHAR(50) NOT NULL,
     input_position INT NOT NULL,
@@ -59,12 +58,11 @@ CREATE TABLE IF NOT EXISTS `transaction_input`
     address_key_identifier VARCHAR(34) NULL,
     `status` INT NOT NULL DEFAULT 1,
     create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
-    UNIQUE KEY uq_transaction_input (transaction_id, input_position)
+    PRIMARY KEY (transaction_id, input_position)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS `transaction_output`
 (
-    row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     transaction_id VARCHAR(50) NOT NULL,
     shard_id VARCHAR(50) NOT NULL,
     output_position INT NOT NULL,
@@ -79,19 +77,18 @@ CREATE TABLE IF NOT EXISTS `transaction_output`
     is_double_spend TINYINT NOT NULL DEFAULT 0 CHECK (is_double_spend = 0 OR is_double_spend = 1),
     `status` INT NOT NULL DEFAULT 1,
     create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
-    UNIQUE KEY uq_transaction_output (transaction_id, output_position)
+    PRIMARY KEY (transaction_id, output_position)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS `transaction_output_attribute`
 (
-    row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     transaction_id VARCHAR(50) NOT NULL,
     attribute_type_id VARCHAR(20) NOT NULL,
     shard_id VARCHAR(50) NOT NULL,
     `value` MEDIUMTEXT NOT NULL,
     `status` INT NOT NULL DEFAULT 1,
     create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
-    UNIQUE KEY uq_transaction_output_attribute (transaction_id, attribute_type_id)
+    PRIMARY KEY (transaction_id, attribute_type_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS `schema_information`

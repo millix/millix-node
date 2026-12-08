@@ -82,14 +82,3 @@ CREATE TABLE IF NOT EXISTS `job_object`
     create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
     UNIQUE (object_id, job_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
-
-CREATE TABLE IF NOT EXISTS `schema_information`
-(
-    `key` VARCHAR(255) NOT NULL UNIQUE,
-    `value` MEDIUMTEXT NOT NULL,
-    `status` INT NOT NULL DEFAULT 1,
-    create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP())
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
-
--- last: a database without this row is made again from the top (every statement above can be run twice)
-INSERT IGNORE INTO schema_information (`key`, `value`) VALUES ('version', '29');
