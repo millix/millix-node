@@ -212,6 +212,8 @@ describe('the MySQL dialect', () => {
             'UPDATE `transaction` SET stable_date = CAST(UNIX_TIMESTAMP() AS SIGNED) WHERE transaction_id = \'a\'');
         assert.equal(translate('INSERT OR IGNORE INTO note (name, amount) VALUES (?, ?)', ['a', 1]),
             'INSERT INTO note (name, amount) VALUES (\'a\', 1) ON DUPLICATE KEY UPDATE `note`.`name` = `note`.`name`');
+        assert.equal(translate('SELECT * FROM `transaction` where is_parent = 0 ORDER BY RANDOM() LIMIT 2'),
+            'SELECT * FROM `transaction` where is_parent = 0 ORDER BY RAND() LIMIT 2');
         assert.equal(translate('PRAGMA wal_checkpoint(TRUNCATE)'), '');
     });
 

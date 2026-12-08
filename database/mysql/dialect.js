@@ -25,6 +25,7 @@
 //   MAX(a, b) / MIN(a, b) with two or more arguments     -> GREATEST / LEAST
 //   json_each(?)                                         -> JSON_TABLE(...)
 //   length(x)                                            -> CHAR_LENGTH(x)
+//   random()                                             -> RAND()
 //   ==                                                   -> =
 //   CAST (x AS ...), COUNT (*)                           -> CAST(x AS ...), COUNT(*)
 //   a backslash inside a string literal                  -> a doubled backslash (SQLite has no escapes)
@@ -674,6 +675,11 @@ function rewrite(tokens, options, sql, isDDL) {
 
         if (token.u === 'LENGTH' && isX(nx, '(')) {
             out.push(word('CHAR_LENGTH'));
+            continue;
+        }
+
+        if (token.u === 'RANDOM' && isX(nx, '(')) {
+            out.push(word('RAND'));
             continue;
         }
 
