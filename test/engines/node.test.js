@@ -157,3 +157,14 @@ test('listNodesExtended lists every node with its attributes', async() => {
     assert.strictEqual(listed.filter(row => row.attribute_type === ATTRIBUTE.type).length, NODE_AGES.length - 1);
 });
 
+test('addNode adds a node, updates one already there, and refuses one without an id', async() => {
+    const node  = {node_prefix: 'wss://', node_address: '10.0.1.1', node_port: 10000, node_port_api: 5500, node_id: 'engine_test_node_new'};
+    const added = await sameAfter('node', 'addNode', [node], ['node']);
+    assert.strictEqual(added.node.find(row => row.node_id === node.node_id).status, 1);
+    // node 1 of the planted nodes, given a new address, port API and status
+    const updated = await sameAfter('node', 'selfTestWithNodes', ['addNode', {node_id: 'engine_test_node_1', node_address: '10.0.2.2', node_port_api: 6600, status: 2}], ['node']);
+    const row     = updated.node.find(row => row.node_id === 'engine_test_node_1');
+    assert.deepStrictEqual([row.node_address, row.node_port_api, row.status], ['10.0.2.2', 5500, 2]);
+    await assert.rejects(sameAfter('node', 'addNode', [{...node, node_id: undefined}], ['node']), /failed/);
+});
+

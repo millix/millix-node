@@ -4,6 +4,7 @@
 import Node from '../node';
 import {Database} from '../../database';
 import cache from '../../../core/cache';
+import ntp from '../../../core/ntp';
 
 export default class NodeMysql extends Node {
 
@@ -128,6 +129,21 @@ export default class NodeMysql extends Node {
                                    'LEFT JOIN node_attribute ON node.node_id = node_attribute.node_id ' +
                                    'LEFT JOIN node_attribute_type ON node_attribute_type.attribute_type_id = node_attribute.attribute_type_id')
                    .catch(() => []);
+    }
+
+    // adds a node, or (it is there already) updates it: one call of
+    // node_add_node (scripts/mysql/procedures/node.sql)
+    addNode(node) {
+        const given = value => value === undefined ? null : value;
+        return this.database.call('node_add_node', [
+            given(node.node_id),
+            given(node.node_prefix),
+            given(node.node_address),
+            given(node.node_port),
+            given(node.node_port_api),
+            given(node.status),
+            Math.floor(ntp.now().getTime() / 1000)
+        ]).then(() => undefined);
     }
 }
 
