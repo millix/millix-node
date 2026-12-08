@@ -20,7 +20,7 @@ const AddressMysql  = addressMysql.default;
 
 // the ledger's first day: rows the tests plant carry it, not the time of the run
 const PLANTED_DATE = 1735689600;
-const PLANTED      = ['selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow', 'selfTestAddAddressVersion', 'selfTestRowsAfter', 'selfTestRemoveAddressVersion'];
+const PLANTED      = ['selfTestThen', 'selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow', 'selfTestAddAddressVersion', 'selfTestRowsAfter', 'selfTestRemoveAddressVersion'];
 // a version of the main network added by the tests
 const NEW_VERSION  = ['zz', true, '(?<address>.*)(?<version>zz)(?<identifier>.*)', true];
 
@@ -32,6 +32,16 @@ function keyOf(seed) {
         base: walletUtils.getAddressFromPublicKey(publicKey),
         key : base58.encode(publicKey)
     };
+}
+
+// an address of the fixture with its key
+async function fixtureAddress() {
+    const made = await fixture();
+    return new Promise((resolve, reject) => {
+        const database = new sqlite3.Database(made.sqlite.main, sqlite3.OPEN_READONLY);
+        database.get(`SELECT address.* FROM address JOIN address_attribute AS at ON at.address_base = address.address_base
+                      ORDER BY address.address LIMIT 1`, (err, found) => database.close(() => err || !found ? reject(err || new Error('no address with a key in the fixture')) : resolve(found)));
+    });
 }
 
 const first  = keyOf(1);
@@ -64,6 +74,14 @@ before(async() => {
             list: withoutDate(this.addressVersionList),
             set : this.supportedVersionSet
         };
+    };
+    // methods called in turn ([method, args] each): the last one's answer
+    AddressSqlite.prototype.selfTestThen = async function(calls) {
+        let answer;
+        for (const [method, args] of calls) {
+            answer = await this[method](...args);
+        }
+        return answer;
     };
     // a version removed: the versions the repository keeps after it
     AddressSqlite.prototype.selfTestRemoveAddressVersion = async function(version) {
@@ -170,11 +188,7 @@ test('addAddress adds an address and its key the same way', async() => {
 });
 
 test('addAddress keeps an address already there', async() => {
-    const made = await fixture();
-    const row  = await new Promise((resolve, reject) => {
-        const database = new sqlite3.Database(made.sqlite.main, sqlite3.OPEN_READONLY);
-        database.get('SELECT * FROM address ORDER BY address LIMIT 1', (err, found) => database.close(() => err || !found ? reject(err || new Error('no address in the fixture')) : resolve(found)));
-    });
+    const row = await fixtureAddress();
     await sameAfter('address', 'addAddress', [row.address, row.address_base, row.address_version, row.address_key_identifier], ['address', 'address_attribute']);
 });
 
@@ -189,6 +203,44 @@ test('upsertAddressAttribute adds an attribute once', async() => {
 test('upsertAddressAttribute saves a key as saveVerifiedAddressPublicKey does', async() => {
     const rows = await equal('address', 'selfTestRowsAfter', first.base, [['upsertAddressAttribute', [first.base, 'key_public', first.key]]], ['address_attribute']);
     assert.ok(rows.address_attribute.some(row => row.address_base === first.base && row.value === first.key && row.status === 1));
+});
+
+test('getAddressBaseAttribute reads an address\'s key', async() => {
+    const row = await fixtureAddress();
+    const key = await equal('address', 'getAddressBaseAttribute', row.address_base, 'key_public');
+    assert.ok(key);
+    assert.strictEqual(await equal('address', 'getAddressBaseAttribute', first.base, 'key_public'), null);
+});
+
+test('getAddressBaseAttribute hides an unbound key, not another attribute', async() => {
+    const unbound = await equal('address', 'selfTestThen', [
+        ['selfTestSaveKey', [first.base, second.key, {value: first.key, status: 3}]],
+        ['getAddressBaseAttribute', [first.base, 'key_public']]
+    ]);
+    assert.strictEqual(unbound, null);
+    const host = await equal('address', 'selfTestThen', [
+        ['upsertAddressAttribute', [first.base, 'node_host', 'first.example']],
+        ['getAddressBaseAttribute', [first.base, 'node_host']]
+    ]);
+    assert.strictEqual(host, 'first.example');
+});
+
+test('getAddressesCount counts the same addresses', async() => {
+    const count = await equal('address', 'getAddressesCount');
+    assert.ok(count.address_count > 0);
+});
+
+test('listAddress lists an address with its attributes by its base', async() => {
+    const row       = await fixtureAddress();
+    const addresses = await equal('address', 'listAddress', {'address.address_base': row.address_base});
+    assert.strictEqual(addresses.length, 1);
+    assert.ok(addresses[0].address_attribute.key_public);
+});
+
+test('listAddress lists the addresses of a key identifier', async() => {
+    const row       = await fixtureAddress();
+    const addresses = await equal('address', 'listAddress', {address_key_identifier: row.address_key_identifier}, 'address.address', 10);
+    assert.ok(addresses.some(address => address.address === row.address));
 });
 
 test('saveVerifiedAddressPublicKey saves a new key', async() => {

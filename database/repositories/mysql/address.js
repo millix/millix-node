@@ -1,7 +1,9 @@
 // The address repository on MySQL. Each method written here, by hand for MySQL,
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
+import _ from 'lodash';
 import config from '../../../core/config/config';
+import {Database} from '../../database';
 import walletUtils from '../../../core/wallet/wallet-utils';
 import Address from '../address';
 
@@ -84,5 +86,47 @@ export default class AddressMysql extends Address {
         return this.database.query('INSERT IGNORE INTO address_attribute (address_base, address_attribute_type_id, value) VALUES (?, ?, ?)',
             [addressBase, attributeTypeID, attributeValue])
                    .then(() => undefined, () => Promise.reject());
+    }
+
+    getAddressBaseAttribute(addressBase, attributeName) {
+        const attributeTypeID = this.normalizationRepository.get(attributeName);
+        if (!attributeTypeID) {
+            return Promise.reject('[address] attribute not found');
+        }
+        return this.database.query('SELECT value, status FROM address_attribute WHERE address_base = ? AND address_attribute_type_id = ?',
+            [addressBase, attributeTypeID])
+                   .then(([row]) => row && (attributeName !== 'key_public' || row.status !== 3) ? row.value : null);
+    }
+
+    getAddressesCount() {
+        return this.database.query('SELECT COUNT(DISTINCT address) AS address_count, COUNT(DISTINCT address_key_identifier) AS address_key_identifier_count FROM address')
+                   .then(([row]) => row);
+    }
+
+    listAddress(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery(`SELECT address.*, atp.attribute_type, at.value AS attribute_value, at.status AS attribute_status FROM address
+                                       LEFT JOIN address_attribute AS at ON at.address_base = address.address_base
+                                       LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id`, where, orderBy, limit);
+        return this.database.query(sql, parameters)
+                   .then(rows => {
+                       const addresses = {};
+                       for (const row of rows) {
+                           let address = addresses[row.address];
+                           if (!address) {
+                               address                = _.pick(row, 'address', 'address_base', 'address_version', 'address_key_identifier', 'status', 'create_date');
+                               addresses[row.address] = address;
+                           }
+                           if (row.attribute_type && (row.attribute_type !== 'key_public' || row.attribute_status !== 3)) {
+                               if (!address.address_attribute) {
+                                   address.address_attribute = {};
+                               }
+                               address.address_attribute[row.attribute_type] = row.attribute_value;
+                           }
+                       }
+                       return _.values(addresses);
+                   });
     }
 }
