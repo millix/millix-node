@@ -9,7 +9,7 @@ import os from 'os';
 import async from 'async';
 import _ from 'lodash';
 import {Pool} from './pool/pool';
-import {createShardPool} from './engine';
+import {createShardPool, mainDatabaseName} from './engine';
 
 export default class Shard {
     constructor(databaseFile, shardID) {
@@ -34,7 +34,19 @@ export default class Shard {
 
     _initializeTables() {
         this.repositories['transaction'] = new Transaction(this.database);
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // the shard repositories name shard zero by its database where
+            // SQLite attaches it as shard_zero
+            this.repositories['transaction'].shardZero = this.shardZero;
+        }
         return Promise.resolve();
+    }
+
+    /**
+     * mysql: shard zero's database name, quoted for SQL
+     */
+    get shardZero() {
+        return `\`${mainDatabaseName()}\``;
     }
 
     getRepository(repositoryName) {
@@ -92,6 +104,10 @@ export default class Shard {
     }
 
     _attachShardZero() {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // mysql: shard zero is another database on the same server, reached by its name (shardZero)
+            return Promise.resolve();
+        }
         return new Promise((resolve, reject) => {
             const databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
             const shardZeroDBPath    = path.join(databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_MILLIX);

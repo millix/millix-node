@@ -137,6 +137,22 @@ test('addShard makes a second shard database', async(t) => {
     t.diagnostic('databases after addShard: ' + names.map(name => `${name} (${Object.keys(tables[name]).join(' ')})`).join('; '));
 });
 
+test('a shard reads a row stored in shard zero through shardZero, the shard-zero database\'s name', async() => {
+    const repository = started[0].getShard(SECOND_SHARD).getRepository('transaction');
+    assert.strictEqual(repository.shardZero, `\`${DATABASE}\``);
+    assert.strictEqual(started[0].getShard('shard_zero').getRepository('transaction').shardZero, `\`${DATABASE}\``);
+    const id = 'startTestShardZeroRow';
+    await admin.query(`INSERT INTO \`${DATABASE}\`.\`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash) VALUES (?, ?, ?, ?, ?)`, [id, 'shard_zero', 1, 'node', 'hash']);
+    try {
+        const rows = await repository.database.query(`SELECT transaction_id, shard_id FROM ${repository.shardZero}.\`transaction\` WHERE transaction_id = ?`, [id]);
+        assert.deepStrictEqual(rows.map(row => ({...row})), [{transaction_id: id, shard_id: 'shard_zero'}]);
+        assert.deepStrictEqual(await repository.database.query('SELECT transaction_id FROM `transaction` WHERE transaction_id = ?', [id]), []);
+    }
+    finally {
+        await admin.query(`DELETE FROM \`${DATABASE}\`.\`transaction\` WHERE transaction_id = ?`, [id]);
+    }
+});
+
 test('a second start on the same databases changes nothing and logs no error', async() => {
     const before = await databases();
     await start();
