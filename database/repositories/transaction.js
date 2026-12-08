@@ -6,6 +6,7 @@ import config from '../../core/config/config';
 import genesisConfig from '../../core/genesis/genesis-config';
 import async from 'async';
 import database, {Database} from '../database';
+import {walletOutputIndex} from '../mysql/index-hint';
 import moment from 'moment';
 import console from '../../core/console';
 import cache from '../../core/cache';
@@ -166,7 +167,7 @@ export default class Transaction {
 
     getWalletBalance(keyIdentifier, stable) {
         return new Promise((resolve) => {
-            this.database.get('SELECT COALESCE(SUM(AMOUNT), 0) as amount FROM transaction_output ' +
+            this.database.get('SELECT COALESCE(SUM(AMOUNT), 0) as amount FROM transaction_output' + walletOutputIndex() + ' ' +
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND transaction_output.is_stable = ' + (stable ? 1 : 0) +
                               ' AND is_spent = 0 AND is_double_spend = 0 AND `transaction`.status != 3 AND transaction_output.status != 3 AND transaction_output.address not like "%' + config.ADDRESS_VERSION_NFT + '%" AND transaction_output.address not like "%' + config.ADDRESS_VERSION_BRIDGE + '%"', [keyIdentifier],
@@ -2812,7 +2813,7 @@ export default class Transaction {
     getFreeOutput(addressKeyIdentifier) {
         return new Promise((resolve) => {
             const now = Math.floor(ntp.now().getTime() / 1000);
-            this.database.all('SELECT transaction_output.*, `transaction`.transaction_date FROM transaction_output ' +
+            this.database.all('SELECT transaction_output.*, `transaction`.transaction_date FROM transaction_output' + walletOutputIndex() + ' ' +
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND is_spent = 0 AND transaction_output.is_stable = 1 AND is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +
@@ -2829,7 +2830,7 @@ export default class Transaction {
     countWalletFreeOutput(addressKeyIdentifier) {
         return new Promise((resolve) => {
             const now = Math.floor(ntp.now().getTime() / 1000);
-            this.database.get('SELECT count(1) as count FROM transaction_output ' +
+            this.database.get('SELECT count(1) as count FROM transaction_output' + walletOutputIndex() + ' ' +
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND is_spent = 0 AND transaction_output.is_stable = 1 AND is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +

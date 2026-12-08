@@ -117,7 +117,7 @@ A node does not move its ledger from one engine to the other: a node started on 
 
 - A transaction is stored by one stored procedure in one database transaction (`scripts/mysql/procedure.sql`); the normal version sends some thirty statements for it. Transactions that have nothing to do with each other are stored at the same time, each on a connection of its own.
 - The shards are databases on one server, so one statement can read across them.
-- The indexes are MySQL's own (`scripts/initialize-millix-mysql.sql`, `scripts/initialize-millix-shard-mysql.sql`).
+- The indexes are MySQL's own (`scripts/initialize-millix-mysql.sql`, `scripts/initialize-millix-shard-mysql.sql`). A wallet's balance, its spendable outputs and its transaction list read covering indexes (every column they need is in the index, so no row is read), and on MySQL those statements name their index (`database/mysql/index-hint.js`): MySQL's planner, left to itself, takes a narrower index for a busy wallet and reads every row behind it.
 - Changes to its schema are in `scripts/migration/mysql`, in MySQL's own SQL, beside the normal version's in `scripts/migration`.
 
 ### Tests and benchmark

@@ -96,13 +96,15 @@ CREATE TABLE IF NOT EXISTS `transaction_output`
     `status` INT NOT NULL DEFAULT 1,
     create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
     UNIQUE KEY uq_transaction_output (transaction_id, output_position),
-    KEY idx_transaction_output_aki_is_stable_is_spent_status (address_key_identifier, is_stable, is_spent, `status`),
+    -- covering for the balance, spendable outputs and transaction list of a wallet (database/mysql/index-hint.js)
+    KEY idx_transaction_output_aki_is_stable_is_spent_status (address_key_identifier, is_stable, is_spent, is_double_spend, `status`, transaction_id, amount, address),
     KEY idx_transaction_output_aki_spent_double_spend_status (address_key_identifier, is_spent, is_double_spend, `status`),
     KEY idx_transaction_output_address_key_identifier_create_date (address_key_identifier, create_date),
     KEY idx_transaction_output_address_is_spent (address, is_spent),
     KEY idx_transaction_output_address_create_date (address, create_date),
     KEY idx_transaction_output_address_stable_spent_double_spend (address, is_stable, is_spent, is_double_spend),
-    KEY idx_transaction_output_transaction_id_address_key_identifier (transaction_id, address_key_identifier),
+    -- covering for what a transaction moved, by wallet and position (the transaction list of a wallet)
+    KEY idx_transaction_output_transaction_id_address_key_identifier (transaction_id, address_key_identifier, output_position, amount),
     KEY idx_transaction_output_transaction_id_is_stable_is_double_spend (transaction_id, is_stable, is_double_spend),
     KEY idx_transaction_output_transaction_id_is_spent (transaction_id, is_spent),
     KEY idx_transaction_output_create_date (create_date),

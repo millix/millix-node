@@ -1,3 +1,5 @@
+import {transactionOutputIndex, walletOutputIndex} from '../../database/mysql/index-hint';
+
 // a wallet's transactions and its unspent outputs a page at a time, over the
 // whole ledger: every shard, sorted and counted by the node, so a page at any
 // offset is the right page of the whole list in the order asked for.
@@ -98,17 +100,18 @@ export function parseSearch(search) {
 
 // the wallet's transactions, each with what it moved for the wallet: what was
 // paid to it if it spent nothing, otherwise what it paid others and the fee
-// (both negative); is_own: it spent the wallet's outputs and paid no one else
-const WALLET_TRANSACTION = `WITH wallet AS (
+// (both negative); is_own: it spent the wallet's outputs and paid no one else.
+// on MySQL the output sums name the covering index (database/mysql/index-hint.js)
+const walletTransactionSQL = (o = transactionOutputIndex(), w = walletOutputIndex()) => `WITH wallet AS (
     SELECT transaction_id FROM transaction_input WHERE address_key_identifier = ?1 AND status != 3
-    UNION SELECT transaction_id FROM transaction_output WHERE address_key_identifier = ?1 AND status != 3
+    UNION SELECT transaction_id FROM transaction_output${w} WHERE address_key_identifier = ?1 AND status != 3
 ), wallet_transaction AS (
     SELECT t.transaction_id, t.transaction_date, t.stable_date, t.parent_date,
         EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = t.transaction_id AND i.address_key_identifier = ?1) AS withdrawal,
-        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o WHERE o.transaction_id = t.transaction_id) AS amount,
-        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier = ?1) AS amount_received,
-        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier != ?1 AND o.output_position >= 0) AS amount_paid,
-        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier != ?1 AND o.output_position < 0) AS amount_fee,
+        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o${o} WHERE o.transaction_id = t.transaction_id) AS amount,
+        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o${o} WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier = ?1) AS amount_received,
+        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o${o} WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier != ?1 AND o.output_position >= 0) AS amount_paid,
+        (SELECT COALESCE(SUM(o.amount), 0) FROM transaction_output o${o} WHERE o.transaction_id = t.transaction_id AND o.address_key_identifier != ?1 AND o.output_position < 0) AS amount_fee,
         EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = t.transaction_id AND i.is_double_spend = 1) AS is_double_spend
     FROM \`transaction\` t JOIN wallet ON wallet.transaction_id = t.transaction_id
 ), wallet_row AS (
@@ -148,7 +151,7 @@ export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
         where.push(any.length ? `(${any.join(' OR ')})` : '0');
     }
     return {
-        sql: `${WALLET_TRANSACTION} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
+        sql: `${walletTransactionSQL()} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
         parameters
     };
 }

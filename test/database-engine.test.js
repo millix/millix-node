@@ -214,6 +214,9 @@ describe('the MySQL dialect', () => {
             'INSERT INTO note (name, amount) VALUES (\'a\', 1) ON DUPLICATE KEY UPDATE `note`.`name` = `note`.`name`');
         assert.equal(translate('SELECT * FROM `transaction` where is_parent = 0 ORDER BY RANDOM() LIMIT 2'),
             'SELECT * FROM `transaction` where is_parent = 0 ORDER BY RAND() LIMIT 2');
+        // the index a hot wallet read names on MySQL (database/mysql/index-hint.js) is sent as it is
+        assert.equal(translate('SELECT SUM(amount) FROM transaction_output FORCE INDEX (idx_transaction_output_aki_is_stable_is_spent_status) WHERE address_key_identifier = ?', ['k']),
+            'SELECT SUM(amount) FROM transaction_output FORCE INDEX (idx_transaction_output_aki_is_stable_is_spent_status) WHERE address_key_identifier = \'k\'');
         assert.equal(translate('PRAGMA wal_checkpoint(TRUNCATE)'), '');
     });
 
