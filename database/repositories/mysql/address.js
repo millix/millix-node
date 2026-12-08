@@ -41,4 +41,8 @@ export default class AddressMysql extends Address {
                    })
                    .catch(() => undefined);
     }
+
+    listAddressVersion() {
+        return this.database.query('SELECT * FROM address_version');
+    }
 }

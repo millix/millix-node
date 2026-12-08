@@ -88,6 +88,11 @@ test('loadAddressVersion loads the same address versions', async() => {
     assert.ok(answer.list.length > 0);
 });
 
+test('listAddressVersion lists the same address versions', async() => {
+    const rows = await equal('address', 'listAddressVersion');
+    assert.ok(rows.length > 0);
+});
+
 test('saveVerifiedAddressPublicKey saves a new key', async() => {
     const rows = await equal('address', 'selfTestSaveKeyRow', first.base, first.key);
     assert.deepStrictEqual(rows.map(row => [row.value, row.status]), [[first.key, 1]]);
