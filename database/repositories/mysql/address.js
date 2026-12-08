@@ -45,4 +45,15 @@ export default class AddressMysql extends Address {
     listAddressVersion() {
         return this.database.query('SELECT * FROM address_version');
     }
+
+    addAddressVersion(version, isMainNetwork, regexPattern, isDefault) {
+        return this.database.call('address_add_address_version', [version, isMainNetwork, regexPattern, isDefault, isDefault !== false])
+                   .then(([rows]) => {
+                       const row = rows && rows[0];
+                       if (row && (config.MODE_TEST_NETWORK && !isMainNetwork || !config.MODE_TEST_NETWORK && isMainNetwork)) {
+                           this.addressVersionList.push(row);
+                           this.supportedVersionSet.add(row.version);
+                       }
+                   });
+    }
 }

@@ -19,7 +19,9 @@ const AddressMysql  = addressMysql.default;
 
 // the ledger's first day: rows the tests plant carry it, not the time of the run
 const PLANTED_DATE = 1735689600;
-const PLANTED      = ['selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow'];
+const PLANTED      = ['selfTestLoadAddressVersion', 'selfTestSaveKey', 'selfTestSaveKeyRow', 'selfTestAddAddressVersion'];
+// a version of the main network added by the tests
+const NEW_VERSION  = ['zz', true, '(?<address>.*)(?<version>zz)(?<identifier>.*)', true];
 
 // an address and its key, the same on every run
 function keyOf(seed) {
@@ -43,6 +45,22 @@ before(async() => {
         await this.loadAddressVersion();
         return {
             list: this.addressVersionList,
+            set : this.supportedVersionSet
+        };
+    };
+    // a version added: the versions after it (each new row's create_date is
+    // the time of the run on each engine: compared without it) and the
+    // versions the repository keeps. SQLite keeps the new one after it
+    // answers: a moment is given to it.
+    AddressSqlite.prototype.selfTestAddAddressVersion = async function(...args) {
+        this.addressVersionList  = [];
+        this.supportedVersionSet = new Set();
+        await this.addAddressVersion(...args);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const withoutDate = rows => rows.map(({create_date, ...row}) => row);
+        return {
+            rows: withoutDate(await this.listAddressVersion()),
+            list: withoutDate(this.addressVersionList),
             set : this.supportedVersionSet
         };
     };
@@ -91,6 +109,17 @@ test('loadAddressVersion loads the same address versions', async() => {
 test('listAddressVersion lists the same address versions', async() => {
     const rows = await equal('address', 'listAddressVersion');
     assert.ok(rows.length > 0);
+});
+
+test('addAddressVersion adds a default version the same way', async() => {
+    const answer = await equal('address', 'selfTestAddAddressVersion', ...NEW_VERSION);
+    assert.deepStrictEqual(answer.rows.filter(row => row.is_default === 1).map(row => row.version), ['zz']);
+    assert.deepStrictEqual(answer.list.map(row => row.version), ['zz']);
+});
+
+test('addAddressVersion adds a version that is not the default the same way', async() => {
+    const answer = await equal('address', 'selfTestAddAddressVersion', 'zy', false, '(?<address>.*)(?<version>zy)(?<identifier>.*)', false);
+    assert.ok(answer.rows.some(row => row.version === 'zy' && row.is_default === 0));
 });
 
 test('saveVerifiedAddressPublicKey saves a new key', async() => {
