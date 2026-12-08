@@ -14,7 +14,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 
 // the fixture holds no node attributes: these, planted by this test only,
 // put one there on each engine before the method under test runs
-const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute', 'selfTestGetAttributeByID', 'selfTestAttributeTwice', 'selfTestStatistics', 'selfTestWithNodes'];
+const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute', 'selfTestGetAttributeByID', 'selfTestAttributeTwice', 'selfTestStatistics', 'selfTestWithNodes', 'selfTestCheckup'];
 const ATTRIBUTE = {nodeID: 'engine_test_node', typeID: 'engine_test_type_id0', type: 'engine_test_attr', value: '{"a":1}'};
 const ADD_TYPE  = 'INSERT INTO node_attribute_type (attribute_type_id, attribute_type) VALUES (?, ?)';
 const ADD_VALUE = 'INSERT INTO node_attribute (node_id, attribute_type_id, value) VALUES (?, ?, ?)';
@@ -72,6 +72,13 @@ before(async() => {
     NodeSqlite.prototype.selfTestWithNodes = function(method, ...args) {
         return nodeStatements().reduce((done, [sql, parameters]) => done.then(() => sqliteRun(this.database, sql, parameters)), Promise.resolve())
                                .then(() => this[method](...args));
+    };
+    // an attribute of a type that is gone, then checkup
+    NodeSqlite.prototype.selfTestCheckup = function() {
+        return sqliteRun(this.database, ADD_VALUE, ['engine_test_node_1', 'engine_test_gone', '1']).then(() => this.checkup());
+    };
+    NodeMysql.prototype.selfTestCheckup  = function() {
+        return this.database.query(ADD_VALUE, ['engine_test_node_1', 'engine_test_gone', '1']).then(() => this.checkup());
     };
     NodeMysql.prototype.selfTestWithNodes  = function(method, ...args) {
         return nodeStatements().reduce((done, [sql, parameters]) => done.then(() => this.database.query(sql, parameters)), Promise.resolve())
@@ -166,5 +173,21 @@ test('addNode adds a node, updates one already there, and refuses one without an
     const row     = updated.node.find(row => row.node_id === 'engine_test_node_1');
     assert.deepStrictEqual([row.node_address, row.node_port_api, row.status], ['10.0.2.2', 5500, 2]);
     await assert.rejects(sameAfter('node', 'addNode', [{...node, node_id: undefined}], ['node']), /failed/);
+});
+
+test('updateNode updates a node', async() => {
+    const rows = await sameAfter('node', 'selfTestWithNodes', ['updateNode', {node_id: 'engine_test_node_2', node_address: '10.0.3.3', status: 2}], ['node']);
+    const row  = rows.node.find(row => row.node_id === 'engine_test_node_2');
+    assert.deepStrictEqual([row.node_address, row.status], ['10.0.3.3', 2]);
+});
+
+test('resetNodeState makes every node active', async() => {
+    const rows = await sameAfter('node', 'selfTestWithNodes', ['resetNodeState'], ['node']);
+    assert.ok(rows.node.length === NODE_AGES.length && rows.node.every(row => row.status === 1));
+});
+
+test('checkup deletes the attributes of a type that is gone', async() => {
+    const rows = await sameAfter('node', 'selfTestWithNodes', ['selfTestCheckup'], ['node_attribute', 'node_attribute_type']);
+    assert.deepStrictEqual(rows.node_attribute.map(row => row.attribute_type_id), Array(NODE_AGES.length - 1).fill(ATTRIBUTE.typeID));
 });
 

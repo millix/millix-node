@@ -5,6 +5,8 @@ import Node from '../node';
 import {Database} from '../../database';
 import cache from '../../../core/cache';
 import ntp from '../../../core/ntp';
+import console from '../../../core/console';
+import _ from 'lodash';
 
 export default class NodeMysql extends Node {
 
@@ -144,6 +146,36 @@ export default class NodeMysql extends Node {
             given(node.status),
             Math.floor(ntp.now().getTime() / 1000)
         ]).then(() => undefined);
+    }
+
+    // a node's row takes the values given and the update_date, by node's
+    // primary key; resolves whether or not it was written, as on SQLite
+    updateNode(node) {
+        const set          = _.pick(node, [
+            'status',
+            'node_prefix',
+            'node_address',
+            'node_port',
+            'node_api_port'
+        ]);
+        set['update_date'] = Math.floor(ntp.now().getTime() / 1000);
+        const {
+                  sql,
+                  parameters
+              }            = Database.buildUpdate('UPDATE node', set, {node_id: node.node_id});
+        return this.database.query(sql, parameters).then(() => undefined, () => undefined);
+    }
+
+    // every node active again: every row of node, by its nature
+    resetNodeState() {
+        return this.database.query('UPDATE node SET status = 1').then(() => undefined, () => undefined);
+    }
+
+    // node_attribute rows of a type that is gone are deleted: every row of
+    // node_attribute against node_attribute_type's primary key
+    checkup() {
+        return this.database.query('DELETE FROM node_attribute WHERE attribute_type_id NOT IN (SELECT attribute_type_id FROM node_attribute_type)')
+                   .then(() => undefined, err => console.log(err));
     }
 }
 
