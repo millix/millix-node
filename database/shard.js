@@ -9,6 +9,7 @@ import os from 'os';
 import async from 'async';
 import _ from 'lodash';
 import {Pool} from './pool/pool';
+import {createShardPool} from './engine';
 
 export default class Shard {
     constructor(databaseFile, shardID) {
@@ -24,7 +25,11 @@ export default class Shard {
                        .then(() => this._attachShardZero())
                        .then(() => this._initializeTables());
         }
-        return Promise.resolve();
+        // mysql: the shard is its own database, made from scripts/mysql/
+        this.database         = createShardPool(this.databaseFile, this.shardID);
+        this.database.shardID = this.shardID;
+        return Database.initializeMysqlDatabase(this.database, 'shard')
+                       .then(() => this._initializeTables());
     }
 
     _initializeTables() {

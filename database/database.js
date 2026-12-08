@@ -14,6 +14,24 @@ import _ from 'lodash';
 import eventBus from '../core/event-bus';
 import {Pool} from './pool/pool';
 import walletSync from '../core/wallet/wallet-sync';
+import {createJobEnginePool, createMillixPool} from './engine';
+import {Pool as MysqlPool} from './mysql/pool';
+
+// the MySQL version's scripts: the schema of each database, then the
+// procedures and indexes each repository's lane writes for its statements
+const MYSQL_SCRIPT_DIR        = './scripts/mysql';
+// what goes into each shard's database (and into the main database, which
+// holds shard zero's transaction tables)
+const MYSQL_SHARD_SCRIPTS     = [
+    'procedures/transaction.sql',
+    'indexes/transaction-write.sql',
+    'indexes/transaction-read.sql',
+    'indexes/wallet-reads.sql'
+];
+const MYSQL_JOB_ENGINE_SCRIPTS = [
+    'procedures/job.sql',
+    'indexes/job.sql'
+];
 
 
 export class Database {
@@ -217,6 +235,134 @@ export class Database {
          callback(err, data);
          });
          }).bind(database);*/
+    }
+
+    /**
+     * the scripts that make a MySQL database of this kind (main, shard or
+     * job-engine), in the order they run: its schema, then the procedures
+     * and indexes that belong there. every other procedures and indexes
+     * file belongs to the main database.
+     */
+    static mysqlScripts(kind) {
+        const placed = new Set([...MYSQL_SHARD_SCRIPTS, ...MYSQL_JOB_ENGINE_SCRIPTS]);
+        let scripts;
+        if (kind === 'shard') {
+            scripts = MYSQL_SHARD_SCRIPTS;
+        }
+        else if (kind === 'job-engine') {
+            scripts = MYSQL_JOB_ENGINE_SCRIPTS;
+        }
+        else {
+            const others = [];
+            for (const folder of ['procedures', 'indexes']) {
+                const dir = path.join(MYSQL_SCRIPT_DIR, folder);
+                if (fs.existsSync(dir)) {
+                    fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort()
+                      .map(file => `${folder}/${file}`)
+                      .filter(file => !placed.has(file))
+                      .forEach(file => others.push(file));
+                }
+            }
+            scripts = [
+                ...MYSQL_SHARD_SCRIPTS,
+                ...others
+            ];
+        }
+        return [
+            `schema/${kind}.sql`,
+            ...scripts
+        ].map(file => path.join(MYSQL_SCRIPT_DIR, file));
+    }
+
+    /**
+     * a script's statements, one at a time: a DELIMITER line, as in the
+     * mysql client, sets what ends a statement until the next one (for a
+     * procedure's body)
+     */
+    static mysqlStatements(text) {
+        const statementList = [];
+        let delimiter       = ';';
+        let current         = [];
+        for (const line of text.split('\n')) {
+            const delimiterLine = /^\s*DELIMITER\s+(\S+)\s*$/i.exec(line);
+            if (delimiterLine) {
+                delimiter = delimiterLine[1];
+                continue;
+            }
+            if (current.length === 0 && /^\s*(--|$)/.test(line)) {
+                continue;
+            }
+            current.push(line);
+            if (line.trimEnd().endsWith(delimiter)) {
+                const statement = current.join('\n').trimEnd();
+                statementList.push(statement.substring(0, statement.length - delimiter.length).trim());
+                current = [];
+            }
+        }
+        const rest = current.join('\n').trim();
+        if (rest) {
+            statementList.push(rest);
+        }
+        return statementList.filter(statement => statement.length > 0);
+    }
+
+    /**
+     * makes the MySQL database if the server has none of that name
+     */
+    static createMysqlDatabase(databaseName) {
+        if (!/^[A-Za-z0-9_]+$/.test(databaseName)) {
+            return Promise.reject(new Error(`[database] invalid mysql database name ${databaseName}`));
+        }
+        const admin = new MysqlPool(config.DATABASE_CONNECTION, undefined, undefined, {size: 1});
+        return admin.query(`CREATE DATABASE IF NOT EXISTS \`${databaseName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+                    .finally(() => admin.close());
+    }
+
+    /**
+     * runs each script into the pool's database. every script can run again
+     * on every start: tables are made if absent, rows inserted if absent, a
+     * procedure is dropped and made again, an index already there is kept.
+     * a script not there yet is skipped (the lanes add them).
+     */
+    static async loadMysqlScripts(pool, scriptList) {
+        for (const scriptFile of scriptList) {
+            if (!fs.existsSync(scriptFile)) {
+                continue;
+            }
+            for (const statement of Database.mysqlStatements(fs.readFileSync(scriptFile, 'utf8'))) {
+                const routine = /^CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?(PROCEDURE|FUNCTION)\s+(`?[\w]+`?)/i.exec(statement);
+                if (routine) {
+                    await pool.query(`DROP ${routine[1].toUpperCase()} IF EXISTS ${routine[2]}`);
+                }
+                try {
+                    await pool.query(statement);
+                }
+                catch (err) {
+                    if (err.code !== 'ER_DUP_KEYNAME') {
+                        throw new Error(`[database] ${scriptFile}: ${err.message}`);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * makes a MySQL database of this kind for the pool and loads its scripts
+     */
+    static initializeMysqlDatabase(pool, kind) {
+        return Database.createMysqlDatabase(pool.databaseName)
+                       .then(() => Database.loadMysqlScripts(pool, Database.mysqlScripts(kind)));
+    }
+
+    _initializeMillixMysql() {
+        this.databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
+        this.databaseMillix     = createMillixPool(this.databaseRootFolder);
+        return Database.initializeMysqlDatabase(this.databaseMillix, 'main');
+    }
+
+    _initializeJobEngineMysql() {
+        this.databaseJobEngine = createJobEnginePool(this.databaseRootFolder);
+        return Database.initializeMysqlDatabase(this.databaseJobEngine, 'job-engine');
     }
 
     _initializeMillixSqlite3() {
@@ -591,7 +737,13 @@ export class Database {
                        .then(() => this._initializeTables())
                        .then(() => this.runWallCheckpointAll());
         }
-        return Promise.resolve();
+        // mysql: the main, job engine and every shard database are made from
+        // scripts/mysql/ (the MySQL migrations: ticket node-012)
+        return this._initializeMillixMysql()
+                   .then(() => this._registerDefaultShards())
+                   .then(() => this._initializeJobEngineMysql())
+                   .then(() => this._initializeShards())
+                   .then(() => this._initializeTables());
     }
 
     async close() {
