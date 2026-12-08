@@ -78,4 +78,49 @@ export default class NodeMysql extends Node {
                                    'FROM node WHERE update_date > UNIX_TIMESTAMP() - 86400')
                    .then(rows => rows[0]);
     }
+
+    // node_attribute rows with their type's name, the value as JSON where it
+    // is JSON: by the type's unique key, then node_attribute's
+    // attribute_type_id; a node's by node_attribute's primary key
+    listNodeAttribute(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT nat.attribute_type, node_attribute.* FROM node_attribute INNER JOIN node_attribute_type AS nat ON node_attribute.attribute_type_id = nat.attribute_type_id', where, orderBy, limit);
+        return this.database.query(sql, parameters).then(rows => {
+            rows.forEach(row => {
+                try {
+                    row.value = JSON.parse(row.value);
+                }
+                catch (e) {
+                }
+            });
+            return rows;
+        });
+    }
+
+    // the nodes, by node's status (a random one: RAND() where the caller
+    // asks SQLite's RANDOM())
+    listNodes(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM node', where, mysqlOrderBy(orderBy), limit);
+        return this.database.query(sql, parameters).catch(() => undefined);
+    }
+
+    // one node, by node's primary key
+    getNode(where) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM node', where);
+        return this.database.query(sql, parameters).then(rows => rows[0], () => undefined);
+    }
 }
+
+// an order a caller wrote for SQLite, for MySQL: RANDOM() is RAND()
+function mysqlOrderBy(orderBy) {
+    return orderBy && orderBy.replace(/\bRANDOM\(\)/gi, 'RAND()');
+}
+

@@ -14,7 +14,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 
 // the fixture holds no node attributes: these, planted by this test only,
 // put one there on each engine before the method under test runs
-const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute', 'selfTestGetAttributeByID', 'selfTestAttributeTwice', 'selfTestStatistics'];
+const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute', 'selfTestGetAttributeByID', 'selfTestAttributeTwice', 'selfTestStatistics', 'selfTestWithNodes'];
 const ATTRIBUTE = {nodeID: 'engine_test_node', typeID: 'engine_test_type_id0', type: 'engine_test_attr', value: '{"a":1}'};
 const ADD_TYPE  = 'INSERT INTO node_attribute_type (attribute_type_id, attribute_type) VALUES (?, ?)';
 const ADD_VALUE = 'INSERT INTO node_attribute (node_id, attribute_type_id, value) VALUES (?, ?, ?)';
@@ -60,6 +60,22 @@ before(async() => {
     NodeMysql.prototype.selfTestStatistics  = function() {
         return NODE_AGES.reduce((done, age, i) => done.then(() => this.database.query(ADD_NODE, nodeRow(age, i))), Promise.resolve())
                         .then(() => this.getConnectionStatistics());
+    };
+    // the nodes above, the last one not active, each but the first with
+    // the test attribute; then method(...args)
+    const nodeStatements = () => [
+        ...NODE_AGES.map((age, i) => [ADD_NODE, nodeRow(age, i)]),
+        ['UPDATE node SET status = 0 WHERE node_id = ?', [`engine_test_node_${NODE_AGES.length - 1}`]],
+        [ADD_TYPE, [ATTRIBUTE.typeID, ATTRIBUTE.type]],
+        ...NODE_AGES.slice(1).map((age, i) => [ADD_VALUE, [`engine_test_node_${i + 1}`, ATTRIBUTE.typeID, `{"a":${i + 1}}`]])
+    ];
+    NodeSqlite.prototype.selfTestWithNodes = function(method, ...args) {
+        return nodeStatements().reduce((done, [sql, parameters]) => done.then(() => sqliteRun(this.database, sql, parameters)), Promise.resolve())
+                               .then(() => this[method](...args));
+    };
+    NodeMysql.prototype.selfTestWithNodes  = function(method, ...args) {
+        return nodeStatements().reduce((done, [sql, parameters]) => done.then(() => this.database.query(sql, parameters)), Promise.resolve())
+                               .then(() => this[method](...args));
     };
     // each engine's call reaches its database: the node's attribute type
     // cache would answer the second engine from the first one's call
@@ -115,3 +131,22 @@ test('getConnectionStatistics counts the nodes heard from in the last day, hour 
     const counts = await equal('node', 'selfTestStatistics');
     assert.deepStrictEqual([counts.peer_connection_count_day, counts.peer_connection_count_hour, counts.peer_connection_count_minute].map(Number), [3, 2, 1]);
 });
+
+test('listNodeAttribute lists the attributes of a type, of a node', async() => {
+    const listed = await equal('node', 'selfTestWithNodes', 'listNodeAttribute', {attribute_type: ATTRIBUTE.type}, 'value desc', 2);
+    assert.deepStrictEqual(listed.map(row => row.value), [{a: 3}, {a: 2}]);
+    assert.strictEqual((await equal('node', 'selfTestWithNodes', 'listNodeAttribute', {attribute_type: ATTRIBUTE.type, node_id: 'engine_test_node_1'})).length, 1);
+    await equal('node', 'selfTestWithNodes', 'listNodeAttribute', {node_id: 'engine_test_node_2', 'node_attribute.status': 1}, 'node_attribute.create_date desc', 1000);
+});
+
+test('listNodes lists the active nodes', async() => {
+    assert.strictEqual((await equal('node', 'selfTestWithNodes', 'listNodes', {status: 1}, 'update_date desc', 1000)).length, NODE_AGES.length - 1);
+    assert.strictEqual((await equal('node', 'selfTestWithNodes', 'listNodes', {status: 1, node_id: 'engine_test_node_2'}, 'RANDOM()', 1)).length, 1);
+    await equal('node', 'selfTestWithNodes', 'listNodes');
+});
+
+test('getNode answers one node', async() => {
+    assert.strictEqual((await equal('node', 'selfTestWithNodes', 'getNode', {node_id: 'engine_test_node_1', status: 1})).node_address, '10.0.0.1');
+    assert.strictEqual(await equal('node', 'selfTestWithNodes', 'getNode', {node_id: `engine_test_node_${NODE_AGES.length - 1}`, status: 1}), undefined);
+});
+
