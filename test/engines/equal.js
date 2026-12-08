@@ -14,6 +14,8 @@
 //
 // Answers are compared deeply: rows sorted, keys sorted, numbers (and
 // numbers MySQL gives as text, such as a SUM) compared as numbers.
+// babel and the test configuration, also when a test runs with plain node --test
+require('../setup');
 const assert            = require('node:assert');
 const crypto            = require('crypto');
 const fs                = require('fs');
@@ -27,6 +29,12 @@ const {fixture, dropDatabases} = require('./fixture');
 
 const config        = configModule.default;
 const SQLITE_THROWS = /SQLite statement sent to MySQL/;
+
+// MILLIX_SQL_LOG gathers only the statements the repository sends on MySQL
+// while its method runs, never the fixture's, the copies' or the start's:
+// scripts/mysql/explain-check.js reads what it gathered
+const SQL_LOG = process.env.MILLIX_SQL_LOG;
+delete process.env.MILLIX_SQL_LOG;
 
 // ---- the reads a start makes that their lanes have not yet written for
 // MySQL: while a copy starts (and only then) the MySQL side answers them as
@@ -203,6 +211,9 @@ async function call(target, method, args, engine) {
     if (typeof target[method] !== 'function') {
         throw new Error(`${target.constructor.name} has no method ${method}`);
     }
+    if (engine === 'mysql' && SQL_LOG) {
+        process.env.MILLIX_SQL_LOG = SQL_LOG;
+    }
     try {
         return await target[method](...args);
     }
@@ -210,6 +221,9 @@ async function call(target, method, args, engine) {
         const error = new Error(`${engine}: ${target.constructor.name}.${method} failed: ${err && (err.message || err)}`);
         error.cause = err;
         throw error;
+    }
+    finally {
+        delete process.env.MILLIX_SQL_LOG;
     }
 }
 

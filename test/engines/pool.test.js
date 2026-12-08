@@ -1,6 +1,8 @@
 // database/mysql/pool.js on the test MySQL (run on the Starlink mini through
 // ~/keel/rig/node-mysql.sh, which sets MILLIX_DATABASE_*): a statement, a
 // CALL, a transaction that rolls back, and the SQLite surface refused.
+// babel and the test configuration, also when run with plain node --test
+require('../setup');
 const {test, before, after} = require('node:test');
 const assert                = require('node:assert');
 const fs                    = require('fs');

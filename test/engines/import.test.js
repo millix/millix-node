@@ -3,6 +3,8 @@
 // every table's row count is equal on both sides after the copy, and a second
 // run into the same databases is refused. Run on the Starlink mini through
 // ~/keel/rig/node-mysql.sh, which sets MILLIX_DATABASE_*.
+// babel and the test configuration, also when run with plain node --test
+require('../setup');
 const {test, before, after} = require('node:test');
 const assert                = require('node:assert');
 const fs                    = require('fs');

@@ -6,6 +6,8 @@
 // (millix_fx_<time>_<random>) and are dropped when the test file is over; a
 // run that was killed leaves them to the next run, which drops those older
 // than half an hour.
+// babel and the test configuration, also when a test runs with plain node --test
+require('../setup');
 const {after}            = require('node:test');
 const crypto             = require('crypto');
 const fs                 = require('fs');

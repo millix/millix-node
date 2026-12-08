@@ -4,6 +4,8 @@
 // database, a second start skips it and schema_information says 30. Run on
 // the Starlink mini through ~/keel/rig/node-mysql.sh, which sets
 // MILLIX_DATABASE_*.
+// babel and the test configuration, also when run with plain node --test
+require('../setup');
 const {test, before, after} = require('node:test');
 const assert                = require('node:assert');
 const fs                    = require('fs');
