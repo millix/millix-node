@@ -82,6 +82,37 @@ test('picks the oldest wallet candidate across shards and keys ahead of an older
     assert.equal(fallback.mock.callCount(), 0);
 });
 
+test('with local wallet priority enabled, selects local, external, then general transactions', async t => {
+    const {main, other, consensus, now} = await setup(t);
+    const previousPriority = config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET;
+    t.after(() => {
+        config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = previousPriority;
+    });
+    config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = true;
+
+    await addTransaction(main, 'newer-local', now - 60, now, walletKey);
+    await addTransaction(other, 'older-local', now - 90, now, walletKey);
+    await addTransaction(main, 'newer-external', now - 120, now, externalKey);
+    await addTransaction(other, 'older-external', now - 180, now, externalKey);
+    await addTransaction(main, 'general', now - 240, now - 60);
+
+    const [local, isLocalWalletTransaction] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(local.transaction_id, 'older-local');
+    assert.equal(isLocalWalletTransaction, true);
+
+    consensus._consensusRoundState['older-local'] = {active: true};
+    consensus._consensusRoundState['newer-local'] = {active: true};
+    const [external, isExternalWalletTransaction] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(external.transaction_id, 'older-external');
+    assert.equal(isExternalWalletTransaction, true);
+
+    consensus._consensusRoundState['older-external'] = {active: true};
+    consensus._consensusRoundState['newer-external'] = {active: true};
+    const [general, isGeneralWalletTransaction] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(general.transaction_id, 'general');
+    assert.equal(isGeneralWalletTransaction, false);
+});
+
 test('picks the oldest eligible fallback across shards with more than 1000 excluded IDs', async t => {
     const {main, other, consensus, now} = await setup(t);
     const rejectedIDs = Array.from({length: 1100}, (_, index) => `rejected-${index}`);

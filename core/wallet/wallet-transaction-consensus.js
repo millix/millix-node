@@ -1445,8 +1445,10 @@ export class WalletTransactionConsensus {
     }
 
     async _selectPendingTransaction(reservations) {
-        const addressKeyIdentifiers = [wallet.defaultKeyIdentifier, ...config.EXTERNAL_WALLET_KEY_IDENTIFIER];
-        const readWalletTransactions = excluded => this._readPendingTransactionShards(async repository => {
+        const walletKeyIdentifier = wallet.defaultKeyIdentifier;
+        const externalKeyIdentifiers = [...config.EXTERNAL_WALLET_KEY_IDENTIFIER];
+        const prioritizeLocalWallet = config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET;
+        const readTransactionsForKeys = (addressKeyIdentifiers, excluded) => this._readPendingTransactionShards(async repository => {
             const candidates = [];
             for (const addressKeyIdentifier of addressKeyIdentifiers) {
                 const transactions = await repository.getWalletUnstableTransactions(addressKeyIdentifier, excluded);
@@ -1454,6 +1456,18 @@ export class WalletTransactionConsensus {
             }
             return candidates;
         });
+        const readWalletTransactions = async excluded => {
+            if (!prioritizeLocalWallet) {
+                return readTransactionsForKeys([walletKeyIdentifier, ...externalKeyIdentifiers], excluded);
+            }
+
+            const localTransactions = await readTransactionsForKeys([walletKeyIdentifier], excluded);
+            if (localTransactions.length > 0 || reservations !== this._validationReservations || externalKeyIdentifiers.length === 0) {
+                return localTransactions;
+            }
+
+            return readTransactionsForKeys(externalKeyIdentifiers, excluded);
+        };
         const oldestTransaction = transactions => _.sortBy(transactions, ['transaction_date', 'transaction_id'])[0];
 
         console.log('[wallet-transaction-consensus-status] get wallet unstable transactions');
