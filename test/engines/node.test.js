@@ -14,10 +14,13 @@ const {equal, sameAfter, fixture} = require('./equal');
 
 // the fixture holds no node attributes: these, planted by this test only,
 // put one there on each engine before the method under test runs
-const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute'];
+const PLANTED   = ['selfTestTypeTwice', 'selfTestGetAttribute', 'selfTestGetAttributeByID', 'selfTestAttributeTwice', 'selfTestStatistics'];
 const ATTRIBUTE = {nodeID: 'engine_test_node', typeID: 'engine_test_type_id0', type: 'engine_test_attr', value: '{"a":1}'};
 const ADD_TYPE  = 'INSERT INTO node_attribute_type (attribute_type_id, attribute_type) VALUES (?, ?)';
 const ADD_VALUE = 'INSERT INTO node_attribute (node_id, attribute_type_id, value) VALUES (?, ?, ?)';
+const ADD_NODE  = 'INSERT INTO node (node_id, node_prefix, node_address, node_port, node_port_api, update_date) VALUES (?, ?, ?, ?, ?, ?)';
+// nodes heard from 30 seconds, 30 minutes, 2 hours and 2 days ago
+const NODE_AGES = [30, 1800, 7200, 172800];
 const saved     = {};
 
 before(async() => {
@@ -36,6 +39,27 @@ before(async() => {
         return this.database.query(ADD_TYPE, [ATTRIBUTE.typeID, ATTRIBUTE.type])
                    .then(() => this.database.query(ADD_VALUE, [ATTRIBUTE.nodeID, ATTRIBUTE.typeID, ATTRIBUTE.value]))
                    .then(() => this.getNodeAttribute(nodeID, type));
+    };
+    NodeSqlite.prototype.selfTestGetAttributeByID = function(nodeID, typeID) {
+        return sqliteRun(this.database, ADD_VALUE, [ATTRIBUTE.nodeID, ATTRIBUTE.typeID, ATTRIBUTE.value])
+            .then(() => this.getNodeAttributeByAttributeID(nodeID, typeID));
+    };
+    NodeMysql.prototype.selfTestGetAttributeByID  = function(nodeID, typeID) {
+        return this.database.query(ADD_VALUE, [ATTRIBUTE.nodeID, ATTRIBUTE.typeID, ATTRIBUTE.value])
+                   .then(() => this.getNodeAttributeByAttributeID(nodeID, typeID));
+    };
+    NodeSqlite.prototype.selfTestAttributeTwice = function(nodeID, type, first, second) {
+        return this.addNodeAttribute(nodeID, type, first).then(() => this.addNodeAttribute(nodeID, type, second));
+    };
+    NodeMysql.prototype.selfTestAttributeTwice  = NodeSqlite.prototype.selfTestAttributeTwice;
+    const nodeRow = (age, i) => [`engine_test_node_${i}`, 'test', `10.0.0.${i}`, 10000, 5500, Math.floor(Date.now() / 1000) - age];
+    NodeSqlite.prototype.selfTestStatistics = function() {
+        return NODE_AGES.reduce((done, age, i) => done.then(() => sqliteRun(this.database, ADD_NODE, nodeRow(age, i))), Promise.resolve())
+                        .then(() => this.getConnectionStatistics());
+    };
+    NodeMysql.prototype.selfTestStatistics  = function() {
+        return NODE_AGES.reduce((done, age, i) => done.then(() => this.database.query(ADD_NODE, nodeRow(age, i))), Promise.resolve())
+                        .then(() => this.getConnectionStatistics());
     };
     // each engine's call reaches its database: the node's attribute type
     // cache would answer the second engine from the first one's call
@@ -71,4 +95,23 @@ test('getNodeAttribute answers a node\'s attribute', async() => {
     assert.strictEqual(await equal('node', 'selfTestGetAttribute', ATTRIBUTE.nodeID, ATTRIBUTE.type), ATTRIBUTE.value);
     assert.strictEqual(await equal('node', 'selfTestGetAttribute', 'no-such-node', ATTRIBUTE.type), undefined);
     assert.strictEqual(await equal('node', 'getNodeAttribute', ATTRIBUTE.nodeID, 'no-such-type'), undefined);
+});
+
+test('getNodeAttributeByAttributeID answers a node\'s attribute', async() => {
+    assert.strictEqual(await equal('node', 'selfTestGetAttributeByID', ATTRIBUTE.nodeID, ATTRIBUTE.typeID), ATTRIBUTE.value);
+    assert.strictEqual(await equal('node', 'selfTestGetAttributeByID', ATTRIBUTE.nodeID, 'no-such-type'), undefined);
+});
+
+test('addNodeAttribute adds a node\'s attribute, and replaces it', async() => {
+    const tables = ['node_attribute', 'node_attribute_type'];
+    const rows   = await sameAfter('node', 'addNodeAttribute', [ATTRIBUTE.nodeID, ATTRIBUTE.type, ATTRIBUTE.value], tables);
+    assert.strictEqual(rows.node_attribute.find(row => row.node_id === ATTRIBUTE.nodeID).value, ATTRIBUTE.value);
+    const replaced = await sameAfter('node', 'selfTestAttributeTwice', [ATTRIBUTE.nodeID, ATTRIBUTE.type, ATTRIBUTE.value, '{"a":2}'], tables);
+    assert.deepStrictEqual(replaced.node_attribute.filter(row => row.node_id === ATTRIBUTE.nodeID).map(row => row.value), ['{"a":2}']);
+});
+
+test('getConnectionStatistics counts the nodes heard from in the last day, hour and minute', async() => {
+    assert.deepStrictEqual({...await equal('node', 'getConnectionStatistics')}, {peer_connection_count_day: 0, peer_connection_count_hour: 0, peer_connection_count_minute: 0});
+    const counts = await equal('node', 'selfTestStatistics');
+    assert.deepStrictEqual([counts.peer_connection_count_day, counts.peer_connection_count_hour, counts.peer_connection_count_minute].map(Number), [3, 2, 1]);
 });

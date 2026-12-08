@@ -46,4 +46,36 @@ export default class NodeMysql extends Node {
             nodeID
         ]).then(rows => rows.length > 0 ? rows[0].value : undefined);
     }
+
+    // a node's value of an attribute named by its id: node_attribute's
+    // primary key (node_id, attribute_type_id)
+    getNodeAttributeByAttributeID(nodeID, attributeID) {
+        return this.database.query('SELECT value FROM node_attribute WHERE node_id = ? AND attribute_type_id = ?', [
+            nodeID,
+            attributeID
+        ]).then(rows => rows.length > 0 ? rows[0].value : undefined);
+    }
+
+    // sets a node's attribute: a row already there for the node and type
+    // takes the new value and starts again (status and create_date anew),
+    // as the SQLite repository's replace leaves it
+    addNodeAttribute(nodeID, attributeType, attributeValue) {
+        return this.addNodeAttributeType(attributeType)
+                   .then(attributeTypeID => this.database.query('INSERT INTO node_attribute (node_id, attribute_type_id, value) VALUES (?, ?, ?) AS new ON DUPLICATE KEY UPDATE value = new.value, status = DEFAULT(status), create_date = UNIX_TIMESTAMP()', [
+                       nodeID,
+                       attributeTypeID,
+                       attributeValue
+                   ]))
+                   .then(() => undefined);
+    }
+
+    // the nodes heard from in the last day, hour and minute: only the last
+    // day's rows, read by node's update_date
+    getConnectionStatistics() {
+        return this.database.query('SELECT COUNT(*) AS peer_connection_count_day, ' +
+                                   'COUNT(CASE WHEN update_date > UNIX_TIMESTAMP() - 3600 THEN 1 END) AS peer_connection_count_hour, ' +
+                                   'COUNT(CASE WHEN update_date > UNIX_TIMESTAMP() - 60 THEN 1 END) AS peer_connection_count_minute ' +
+                                   'FROM node WHERE update_date > UNIX_TIMESTAMP() - 86400')
+                   .then(rows => rows[0]);
+    }
 }
