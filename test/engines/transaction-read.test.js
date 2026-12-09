@@ -439,3 +439,17 @@ test('listTransactionOutput', async(t) => {
     assert.ok(byTransaction.length > 0 && unspent.length > 0 && toAddress.length > 0 && like.length > 0);
     assert.ok(unspent.every(row => !('row_cursor' in row)));
 });
+
+test('countTransactionOutputs', async(t) => {
+    const unspent = await equal(SHARD_ZERO, 'countTransactionOutputs', {address_key_identifier: made.ledger.busyWallet, is_spent: 0, is_double_spend: 0, 'status!': 3});
+    const all     = await equal(SHARD_ZERO, 'countTransactionOutputs', {address_key_identifier: made.ledger.busyWallet});
+    t.diagnostic(`busy wallet's outputs: ${unspent} unspent of ${all}`);
+    assert.ok(all > unspent && unspent > 0);
+});
+
+test('listWalletLeafTransactions', async(t) => {
+    const leaves = await equal(SHARD_ZERO, 'listWalletLeafTransactions', made.ledger.busyWallet);
+    t.diagnostic(`busy wallet's leaf outputs: ${leaves.length}`);
+    assert.ok(leaves.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listWalletLeafTransactions', 'no-such-wallet'), []);
+});

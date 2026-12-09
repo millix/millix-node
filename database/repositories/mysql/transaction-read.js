@@ -619,6 +619,29 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // how many outputs match a where (whereOf); the wallet's form (key,
+    // is_spent, is_double_spend, status) from index
+    // transaction_output_wallet_balance alone
+    countTransactionOutputs(where) {
+        const filter = whereOf(where);
+        return this.database.query(`SELECT COUNT(*) AS total FROM transaction_output${filter.sql}`, filter.parameters)
+                   .then(([row]) => amountOf(row.total));
+    }
+
+    // the transactions of the wallet's outputs no input spends: its outputs
+    // by index transaction_output_wallet_balance, each looked for among the
+    // inputs by transaction_input_spent_output (output_transaction_id,
+    // output_position); as a LEFT JOIN (MySQL reads a NOT EXISTS here as an
+    // anti-join over every input)
+    listWalletLeafTransactions(addressKeyIdentifier) {
+        return this.database.query(
+            'SELECT o.transaction_id FROM transaction_output o ' +
+            'LEFT JOIN transaction_input i ON i.output_transaction_id = o.transaction_id AND i.output_position = o.output_position ' +
+            'WHERE o.address_key_identifier = ? AND i.output_transaction_id IS NULL',
+            [addressKeyIdentifier]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
