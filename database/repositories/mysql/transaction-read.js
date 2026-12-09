@@ -840,6 +840,22 @@ export default Base => class TransactionReadMysql extends Base {
         return this.database.query('SELECT * FROM `transaction` WHERE is_parent = 0 ORDER BY RAND() LIMIT 2');
     }
 
+    // the newest transactions to the limit; by transaction_date
+    getTopNTransactions(limit) {
+        return this.database.query('SELECT * FROM `transaction` ORDER BY transaction_date DESC LIMIT ?', [Number(limit)]);
+    }
+
+    // how many transactions, counted
+    getTransactionCount() {
+        return this.database.query('SELECT COUNT(*) AS count FROM `transaction`').then(([row]) => amountOf(row.count));
+    }
+
+    // how many transactions no transaction names as parent, counted by
+    // transaction_free
+    getFreeTransactionsCount() {
+        return this.database.query('SELECT COUNT(*) AS count FROM `transaction` WHERE is_parent = 0').then(([row]) => amountOf(row.count));
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

@@ -588,3 +588,23 @@ test('getFreeTransactions', async(t) => {
     t.diagnostic(`free transactions: ${free.map(row => row.transaction_id).join(', ')}`);
     assert.deepStrictEqual(free.map(row => row.transaction_id).sort(), [...transactionIDList].sort());
 });
+
+test('getTopNTransactions', async(t) => {
+    const top = await equal(SHARD_ZERO, 'getTopNTransactions', 2);
+    t.diagnostic(`newest two: ${top.map(row => `${row.transaction_id} ${row.transaction_date}`).join(', ')}`);
+    assert.strictEqual(top.length, 2);
+});
+
+test('getTransactionCount', async(t) => {
+    const count = await equal(SHARD_ZERO, 'getTransactionCount');
+    t.diagnostic(`transactions in shard zero: ${count}`);
+    assert.ok(count > 0);
+});
+
+test('getFreeTransactionsCount', async(t) => {
+    const transactionIDList = (await spentIn()).slice(0, 3);
+    const plants = [['UPDATE `transaction` SET is_parent = 1', []], ['UPDATE `transaction` SET is_parent = 0 WHERE transaction_id IN (?, ?, ?)', transactionIDList]];
+    const count  = await equal(SHARD_ZERO, 'getFreeTransactionsCount');
+    t.diagnostic(`transactions no transaction names as parent: ${count}`);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getFreeTransactionsCount'), 3);
+});
