@@ -1088,6 +1088,29 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // the transactions spending a transaction's outputs, each as its
+    // transaction object (getTransactionObject) with the output it spends,
+    // read one after another as on SQLite; the inputs by
+    // transaction_input_spent_output, in its order
+    async getTransactionObjectBySpentOutputTransaction(transactionID) {
+        const inputs = await this.database.query(
+            'SELECT transaction_id, output_position, output_shard_id FROM transaction_input WHERE output_transaction_id = ? ORDER BY output_position, row_cursor',
+            [transactionID]
+        );
+        const transactions = [];
+        for (const input of inputs) {
+            transactions.push({
+                transaction      : await this.getTransactionObject(input.transaction_id),
+                transaction_input: {
+                    output_transaction_id: transactionID,
+                    output_shard_id      : input.output_shard_id,
+                    output_position      : input.output_position
+                }
+            });
+        }
+        return transactions;
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

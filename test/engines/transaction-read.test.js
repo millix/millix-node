@@ -804,3 +804,27 @@ test('getTransactionSignatures', async(t) => {
     assert.ok(signers.length > 0);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionSignatures', 'no-such-transaction'), []);
 });
+
+test('getTransactionObjectBySpentOutputTransaction', async(t) => {
+    // the transaction objects are kept in a cache both engines share by
+    // name: each engine reads them fresh
+    const uncached = async function(transactionID, spenders) {
+        spenders.forEach(id => this.clearTransactionObjectCache(id));
+        return this.getTransactionObjectBySpentOutputTransaction(transactionID);
+    };
+    TransactionSqlite.prototype.selfTestUncached = uncached;
+    TransactionMysql.prototype.selfTestUncached  = uncached;
+    try {
+        const [transactionID] = await spentIn();
+        const source   = (await sqliteGet(made.sqlite.main, 'SELECT output_transaction_id FROM transaction_input WHERE transaction_id = ? AND input_position = 0', [transactionID])).output_transaction_id;
+        const spenders = (await sqliteAll(made.sqlite.main, 'SELECT transaction_id FROM transaction_input WHERE output_transaction_id = ?', [source])).map(row => row.transaction_id);
+        const objects  = await equal(SHARD_ZERO, 'selfTestUncached', source, spenders);
+        t.diagnostic(`spenders of ${source}: ${objects.map(row => `${row.transaction.transaction_id} (${row.transaction.transaction_input_list.length} in, ${row.transaction.transaction_output_list.length} out, ${row.transaction.transaction_signature_list.length} signed)`).join(', ')}`);
+        assert.ok(objects.length > 0 && objects.every(row => row.transaction && row.transaction_input.output_transaction_id === source));
+        assert.deepStrictEqual(await equal(SHARD_ZERO, 'selfTestUncached', 'no-such-transaction', []), []);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestUncached;
+        delete TransactionMysql.prototype.selfTestUncached;
+    }
+});
