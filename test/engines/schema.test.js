@@ -273,3 +273,39 @@ test('a column planted in one schema file only is found', async() => {
     await loadMysql(admin, planted, text);
     assert.deepStrictEqual(differences(described.shard.sqlite, await describeMysql(admin, planted)), ['transaction_input.planted_column: only on mysql']);
 });
+
+// ---- the schema repository's MySQL statements (database/repositories/mysql/schema.js)
+// give the same answer as its SQLite ones, on the fixture ----
+
+const {equal}       = require('./equal');
+const {Database}    = require('../../database/database');
+const getRepository = Database.prototype.getRepository;
+
+// the node keeps a schema repository on the main database once it has
+// migrated it (Database._migrateTables, SQLite's start only): here each
+// copy's is made on its main database when the start left none
+before(() => {
+    Database.prototype.getRepository = function(name, shardID) {
+        const found = getRepository.call(this, name, shardID);
+        if (found || name !== 'schema' || !this.databaseMillix) {
+            return found;
+        }
+        return new (Database.repositoryClass('Schema'))(this.databaseMillix);
+    };
+});
+
+after(() => {
+    Database.prototype.getRepository = getRepository;
+});
+
+test('getVersion answers the schema\'s version', async(t) => {
+    const version = await equal('schema', 'getVersion');
+    t.diagnostic(`version ${version}`);
+    assert.ok(version);
+});
+
+test('get answers a schema_information row by the columns given', async() => {
+    assert.strictEqual((await equal('schema', 'get', {key: 'version'})).key, 'version');
+    assert.strictEqual(await equal('schema', 'get', {key: 'no-such-key'}), undefined);
+    await equal('schema', 'get', {key: 'version', status: 1});
+});
