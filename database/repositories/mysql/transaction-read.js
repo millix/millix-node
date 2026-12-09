@@ -315,6 +315,27 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // whom these transactions paid (the fee left out), by transaction_output's
+    // key (transaction_id first)
+    listCounterpartyRecipient(transactionIDList) {
+        return this.database.query(
+            `SELECT transaction_id, address_key_identifier FROM transaction_output WHERE transaction_id IN (${transactionIDList.map(() => '?').join(', ')}) AND output_position >= 0`,
+            [...transactionIDList]
+        );
+    }
+
+    // who paid into these transactions, other than the key: the inputs by
+    // their key (transaction_id first), each transaction by its key
+    listCounterpartyPaidBy(transactionIDList, keyIdentifier) {
+        return this.database.query(
+            'SELECT i.transaction_id, i.address_key_identifier, t.transaction_date FROM transaction_input i ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = i.transaction_id ' +
+            `WHERE i.transaction_id IN (${transactionIDList.map(() => '?').join(', ')}) AND i.address_key_identifier IS NOT NULL AND i.address_key_identifier <> ? AND t.status <> 3 ` +
+            'GROUP BY i.transaction_id, i.address_key_identifier',
+            [...transactionIDList, keyIdentifier]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

@@ -265,3 +265,24 @@ test('listCounterpartyPaid', async(t) => {
     t.diagnostic(`counterparties paid in ${transactionIDList.length} transactions: ${paid.length}`);
     assert.ok(paid.length > 0 && paid.every(row => row.address_key_identifier !== made.ledger.busyWallet));
 });
+
+// ten transactions that paid the busy wallet
+async function paidTo() {
+    return (await sqliteAll(made.sqlite.main,
+        'SELECT DISTINCT transaction_id FROM transaction_output WHERE address_key_identifier = ? ORDER BY transaction_id LIMIT 10',
+        [made.ledger.busyWallet])).map(row => row.transaction_id);
+}
+
+test('listCounterpartyRecipient', async(t) => {
+    const transactionIDList = await paidTo();
+    const recipients = await equal(SHARD_ZERO, 'listCounterpartyRecipient', transactionIDList);
+    t.diagnostic(`recipients in ${transactionIDList.length} transactions: ${recipients.length}`);
+    assert.ok(recipients.length >= transactionIDList.length);
+});
+
+test('listCounterpartyPaidBy', async(t) => {
+    const transactionIDList = await paidTo();
+    const payers = await equal(SHARD_ZERO, 'listCounterpartyPaidBy', transactionIDList, made.ledger.busyWallet);
+    t.diagnostic(`payers in ${transactionIDList.length} transactions: ${payers.length}`);
+    assert.ok(payers.length > 0 && payers.every(row => row.address_key_identifier !== made.ledger.busyWallet));
+});
