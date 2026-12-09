@@ -245,6 +245,21 @@ test('WALLET_TRANSACTION: list_wallet_transaction_page', async(t) => {
     assert.ok(total > notOwn && notOwn > 0 && rows.length === Number(notOwn));
     assert.ok(rows.some(row => row.withdrawal) && rows.some(row => !row.withdrawal));
     assert.strictEqual(Number(await equal('transaction', 'countWalletTransactionPage', 'no-such-wallet', {})), 0);
+    // a search: the start of a transaction id, an amount the transaction moved for the wallet, a key it was with
+    const {parseSearch} = require('../../core/wallet/wallet-page');
+    const sample = rows.find(row => row.withdrawal && Number(row.amount_net) !== 0);
+    const other  = await sqliteGet(made.sqlite.main, 'SELECT address_key_identifier FROM transaction_output WHERE transaction_id = ? AND address_key_identifier <> ? AND output_position >= 0 LIMIT 1', [sample.transaction_id, key]);
+    const byID   = await equal(SHARD_ZERO, 'listWalletTransactionPage', key, {search: parseSearch(sample.transaction_id.substring(0, 6))}, parseOrder('transaction', 'transaction_date desc'), 20);
+    const byAmt  = await equal(SHARD_ZERO, 'listWalletTransactionPage', key, {search: parseSearch(String(Math.abs(Number(sample.amount_net))))}, parseOrder('transaction', 'amount asc'), 20);
+    const byKey  = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {own: false, search: parseSearch(other.address_key_identifier)});
+    const byOwn  = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {search: parseSearch(key)});
+    const none   = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {search: parseSearch('zzzz')});
+    t.diagnostic(`busy wallet search: ${byID.length} by id start, ${byAmt.length} by amount ${Math.abs(Number(sample.amount_net))}, ${byKey} with ${other.address_key_identifier}, ${byOwn} by its own key, ${none} by zzzz`);
+    assert.ok(byID.some(row => row.transaction_id === sample.transaction_id));
+    assert.ok(byAmt.some(row => row.transaction_id === sample.transaction_id));
+    assert.ok(Number(byKey) >= 1);
+    assert.strictEqual(Number(byOwn), 0);
+    assert.strictEqual(Number(none), 0);
 });
 
 test('unspentOutputQuery: list_unspent_output_page', async(t) => {
