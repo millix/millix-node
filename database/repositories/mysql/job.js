@@ -128,4 +128,32 @@ export default class JobMysql extends Job {
             ].concat(values))
                    .then(() => undefined);
     }
+
+    // a processor's jobs ready to run, but none sharing an object with a
+    // locked job object; reads job by idx_job_ready and job_object by
+    // idx_job_object_job_id and the unique key (object_id, job_id). answers
+    // none on an error, as on SQLite
+    getJobReadyToRun(processorID) {
+        return this.database.query('SELECT j.* FROM job j ' +
+                                   'WHERE j.processor_id = ? AND j.status = 1 AND j.in_progress = 0 ' +
+                                   'AND NOT EXISTS (SELECT 1 FROM job_object b INNER JOIN job_object a ON a.object_id = b.object_id AND a.locked = 1 WHERE b.job_id = j.job_id) ' +
+                                   'ORDER BY j.priority DESC',
+            [processorID])
+                   .then(rows => rows || [], () => []);
+    }
+
+    // reads by the primary key
+    updateJobProgressStatus(jobID, inProgress, options) {
+        const keys   = _.keys(options);
+        const values = _.values(options);
+        return this.database.query('UPDATE job SET in_progress = ?' + keys.map(key => ', ' + column(key) + ' = ?').join('') + ' WHERE job_id = ?',
+            [inProgress].concat(values).concat([jobID]))
+                   .then(() => undefined);
+    }
+
+    // reads by the primary key
+    updateJobStatus(jobID, status) {
+        return this.database.query('UPDATE job SET status = ? WHERE job_id = ?', [status, jobID])
+                   .then(() => undefined);
+    }
 }

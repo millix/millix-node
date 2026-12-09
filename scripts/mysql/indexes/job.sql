@@ -9,3 +9,6 @@ CREATE INDEX idx_job_object_job_id ON job_object (job_id);
 
 -- getJobTypeID: a job type by its name
 CREATE INDEX idx_job_type_job_type ON job_type (job_type);
+
+-- getJobReadyToRun: a processor's jobs ready to run (status 1, not in progress), by priority
+CREATE INDEX idx_job_ready ON job (processor_id, status, in_progress, priority);

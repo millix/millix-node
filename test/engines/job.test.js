@@ -4,6 +4,7 @@
 // babel and the test configuration, also when run with plain node --test
 require('../setup');
 const {test, before, after} = require('node:test');
+const assert                = require('node:assert');
 const {Database}            = require('../../database/database');
 const Job                   = require('../../database/repositories/job').default;
 const {equal, sameAfter, fixture} = require('./equal');
@@ -23,6 +24,7 @@ after(() => {
     Database.generateID = generateID;
     delete Job.prototype.jobTestAnswer;
     delete Job.prototype.jobTestAfter;
+    delete Job.prototype.jobTestSteps;
 });
 
 // planted by this test only, on both engines (JobMysql extends Job): what a
@@ -33,6 +35,15 @@ Job.prototype.jobTestAnswer = function(method, ...args) {
 // a read after a write on the same copy, so the read meets a row
 Job.prototype.jobTestAfter = function([write, writeArgs], [read, readArgs]) {
     return this[write](...writeArgs).then(() => this.jobTestAnswer(read, ...readArgs));
+};
+// calls one after another on the same copy, so a later one meets the rows;
+// answers what the last one answers
+Job.prototype.jobTestSteps = async function(...steps) {
+    let answer;
+    for (const [method, args] of steps) {
+        answer = await this.jobTestAnswer(method, ...args);
+    }
+    return answer;
 };
 
 // ---- node-099 ----
@@ -112,4 +123,22 @@ test('getJob', async() => {
 
 test('addJob', async() => {
     await sameAfter('job', 'addJob', JOB, ['job']);
+});
+
+// ---- node-104 ----
+
+test('getJobReadyToRun', async() => {
+    await equal('job', 'getJobReadyToRun', 'jobtest_processor');
+    await equal('job', 'jobTestAfter', ['addJob', JOB], ['getJobReadyToRun', ['jobtest_processor']]);
+    // a job sharing an object with a locked job object is not ready
+    const locked = await equal('job', 'jobTestSteps', ['addJob', JOB], ['addJobObject', [ID, 'jobtest_object']], ['lockJobObject', [ID]], ['getJobReadyToRun', ['jobtest_processor']]);
+    assert.deepStrictEqual(locked, {answer: []});
+});
+
+test('updateJobProgressStatus', async() => {
+    await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobProgressStatus', [ID, 1, {last_date_begin: DATE, last_response: 'jobtest'}]]], ['job']);
+});
+
+test('updateJobStatus', async() => {
+    await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobStatus', [ID, 0]]], ['job']);
 });
