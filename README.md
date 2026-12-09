@@ -60,6 +60,68 @@ sudo chmod +x run-millix-node.sh
 sh run-millix-node.sh
 ```
 
+## Normal and enterprise version
+
+millix-node comes in two versions. They are the same node and speak the same protocol; they differ in where the ledger is kept.
+
+| | normal version | enterprise version |
+|---|---|---|
+| ledger | SQLite files in the data folder | a MySQL server (8.4) |
+| build | `npm run dist` → `dist/` | `npm run dist:enterprise` → `dist-enterprise/` |
+| needs | nothing else | a MySQL server the node can reach |
+| made for | a wallet, a node on a desktop or a small server | a large ledger, many clients at once, a database on a machine of its own |
+
+The engine is one setting, `DATABASE_ENGINE` (`sqlite` or `mysql`). Each build starts with its own engine; a node run from source (`npm start`, `run-millix-node.sh`) starts with `sqlite`. Either can be told otherwise at start by environment:
+
+| environment | |
+|---|---|
+| `MILLIX_DATABASE_ENGINE` | `sqlite` or `mysql` |
+| `MILLIX_DATABASE_HOST` | the MySQL server (default `127.0.0.1`) |
+| `MILLIX_DATABASE_PORT` | default `3306` |
+| `MILLIX_DATABASE_SOCKET` | a socket file, in place of host and port |
+| `MILLIX_DATABASE_USER` | default `millix` |
+| `MILLIX_DATABASE_PASSWORD_FILE` | a file that holds the password and that only the node's user can read |
+| `MILLIX_DATABASE_PASSWORD` | the password itself; it is never written to a log |
+| `MILLIX_DATABASE_NAME` | the main database (default `millix`, on the test network `millix_testnet`) |
+| `MILLIX_DATABASE_SSL` | `true`: an encrypted connection; `false`: none. A server on the same computer is reached encrypted by default |
+| `MILLIX_DATABASE_SSL_CA` | the certificate authority's file: encrypted, and the server's certificate is checked |
+| `MILLIX_DATABASE_CONNECTION_LIMIT` | connections to each database (default 10) |
+
+### Setting up the enterprise version
+
+On the MySQL server, once (the node's user may make and use every database whose name begins with `millix`, and nothing else):
+```
+CREATE USER 'millix'@'%' IDENTIFIED BY '<a password>';
+GRANT ALL PRIVILEGES ON `millix%`.* TO 'millix'@'%';
+```
+Then build and start the node:
+```
+npm install
+npm run dist:enterprise
+cp -R dist-enterprise ~/millix-enterprise && echo '{"private": true}' > ~/millix-enterprise/package.json
+echo '<a password>' > ~/millix-database-password && chmod 600 ~/millix-database-password
+cd ~/millix-enterprise && MILLIX_DATABASE_HOST=<server> MILLIX_DATABASE_PASSWORD_FILE=~/millix-database-password node index.dist.js
+```
+The built folder runs on its own, as `dist/` does, started from inside it: it holds the scripts the node makes its databases from (`scripts/mysql`, `scripts/migration/mysql`).
+
+Or from source: `MILLIX_DATABASE_ENGINE=mysql MILLIX_DATABASE_HOST=<server> MILLIX_DATABASE_PASSWORD_FILE=~/millix-database-password sh run-millix-node.sh`
+
+At its first start the node makes its databases itself: the main database (`millix`), one for each shard (`millix_shard_…`) and one for the job engine (`millix_job_engine`), each from its schema (`scripts/mysql/schema`), then its stored procedures (`scripts/mysql/procedures`) and indexes (`scripts/mysql/indexes`). A later start finds them made and changes nothing. The node's keys stay in the data folder, as in the normal version. One node uses one set of databases: do not point two nodes at the same ones.
+
+`docker/docker-compose.enterprise.yml` starts a MySQL server and a node that uses it.
+
+### What the enterprise version does differently
+
+- Every statement is written for MySQL, one repository at a time (`database/repositories/mysql`); nothing translates SQLite statements.
+- A method of several statements is one stored procedure (`scripts/mysql/procedures`), sent as one call.
+- The indexes are made from what MySQL's `EXPLAIN` shows each statement needs (`scripts/mysql/indexes`). `scripts/mysql/explain-check.js <repository>` explains every statement a repository's test sent against a ledger of 200,000 transactions and names any that reads a whole table.
+- Balances are summed from the outputs, as in the normal version.
+- The shards are databases on one server, so one statement can read across them.
+
+### Tests
+
+`npm test` runs on SQLite, and on MySQL with `MILLIX_DATABASE_ENGINE=mysql` and the settings above pointing at a test server. `test/engines` runs each repository on both engines on the same ledger and checks they answer the same.
+
 ## How to Contribute
 
 Anyone and everyone is welcome to contribute. Please take a moment to review the [guidelines for contributing](CONTRIBUTING.md).

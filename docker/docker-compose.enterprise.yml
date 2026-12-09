@@ -1,0 +1,73 @@
+# The enterprise version: a millix node that keeps its ledger on a MySQL
+# server (README, "Enterprise version").
+#
+#   mkdir -p secrets
+#   openssl rand -base64 32 > secrets/mysql_root_password
+#   openssl rand -base64 32 > secrets/millix_database_password
+#   chmod 600 secrets/*
+#   MILLIX_NODE_PORT=30000 MILLIX_NODE_PORT_API=5500 docker-compose -f docker-compose.enterprise.yml up -d
+#
+# The passwords are in files handed over as secrets: they are in no command
+# line, no environment listing and no log.
+version: '3.7'
+
+services:
+  millix-mysql:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_bin
+      - --transaction-isolation=READ-COMMITTED
+      - --innodb-buffer-pool-size=2G
+      - --max-connections=300
+    environment:
+      - MYSQL_ROOT_PASSWORD_FILE=/run/secrets/mysql_root_password
+      - MYSQL_USER=millix
+      - MYSQL_PASSWORD_FILE=/run/secrets/millix_database_password
+      - MYSQL_DATABASE=millix
+    secrets:
+      - mysql_root_password
+      - millix_database_password
+    volumes:
+      - millix-mysql-data:/var/lib/mysql
+      # the node makes a database for each shard and one for its job engine
+      - ./mysql/grant.sql:/docker-entrypoint-initdb.d/grant.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'mysqladmin ping -h 127.0.0.1 --silent']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  millix-node:
+    image: millix/millix-node
+    build: .
+    depends_on:
+      millix-mysql:
+        condition: service_healthy
+    environment:
+      - MILLIX_NODE_PASSWORD=millixpwd
+      - MILLIX_NODE_DATA_FOLDER=./data/
+      - MILLIX_NODE_PORT=${MILLIX_NODE_PORT}
+      - MILLIX_NODE_PORT_API=${MILLIX_NODE_PORT_API}
+      - MILLIX_DATABASE_ENGINE=mysql
+      - MILLIX_DATABASE_HOST=millix-mysql
+      - MILLIX_DATABASE_PORT=3306
+      - MILLIX_DATABASE_USER=millix
+      - MILLIX_DATABASE_PASSWORD_FILE=/run/secrets/millix_database_password
+      # the server's own certificate encrypts the connection; give
+      # MILLIX_DATABASE_SSL_CA a certificate authority to have it checked too
+      - MILLIX_DATABASE_SSL=true
+    secrets:
+      - millix_database_password
+    ports:
+      - ${MILLIX_NODE_PORT}
+      - ${MILLIX_NODE_PORT_API}
+
+secrets:
+  mysql_root_password:
+    file: ./secrets/mysql_root_password
+  millix_database_password:
+    file: ./secrets/millix_database_password
+
+volumes:
+  millix-mysql-data:
