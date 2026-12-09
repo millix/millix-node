@@ -581,4 +581,19 @@ BEGIN
     COMMIT;
 END$$
 
+-- deleteTransactions: every row of the transactions listed (a JSON array of
+-- transaction ids), in one transaction
+CREATE PROCEDURE transaction_delete_transactions(IN p_transactions JSON)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+    START TRANSACTION;
+    DELETE i FROM transaction_input i
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = i.transaction_id;
+    DELETE o FROM transaction_output o
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = o.transaction_id;
+    DELETE a FROM transaction_output_attribute a
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = a.transaction_id;
+    COMMIT;
+END$$
+
 DELIMITER ;

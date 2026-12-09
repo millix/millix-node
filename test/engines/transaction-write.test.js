@@ -25,7 +25,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -416,6 +416,12 @@ before(async() => {
     };
     TransactionSqlite.prototype.testCalls = calls(sqliteAll);
     TransactionMysql.prototype.testCalls  = calls(own => sql => own.database.query(sql));
+    // a procedure called on its own on MySQL (a part of one not yet used by its method)
+    TransactionSqlite.prototype.testCall = async function() {
+    };
+    TransactionMysql.prototype.testCall  = async function(procedure, args) {
+        await this.database.call(procedure, args);
+    };
     TransactionSqlite.prototype.testAtNow = atNow(sqliteAll);
     TransactionMysql.prototype.testAtNow  = atNow(own => sql => own.database.query(sql));
     TransactionMysql.prototype.testStoreStream = async function() {
@@ -728,4 +734,10 @@ test('setTransactionAsStable leaves the same rows as on SQLite', async() => {
     const row           = rows.transaction.find(row => row.transaction_id === transactionID);
     assert.strictEqual(row.is_stable, 1);
     assert.strictEqual(row.stable_date, 'now');
+});
+
+test('transaction_delete_transactions runs on a copy of the fixture without an error', async() => {
+    const transactionID = await fixtureTransaction();
+    // the procedure alone on MySQL; nothing on SQLite
+    await equal('transaction', 'testCall', 'transaction_delete_transactions', [JSON.stringify([transactionID, 'testNotStored'])]);
 });
