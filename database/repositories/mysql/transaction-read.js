@@ -65,24 +65,34 @@ export default Base => class TransactionReadMysql extends Base {
         ).then(([row]) => row ? amountOf(row.amount) || 0 : 0);
     }
 
-    // every wallet's balance in this shard and shard zero, summed from the
-    // unspent outputs when read. Each side is grouped by index
-    // transaction_output_unspent_by_wallet (is_stable, is_spent,
-    // is_double_spend, address_key_identifier, status, amount): a range read
-    // in wallet order, from the index alone
-    getAllWalletBalance(stable) {
+    // the balance of every owner (key column: address_key_identifier or
+    // address) in this shard and shard zero, summed from the unspent outputs
+    // when read. Each side is a range read of an index leading (is_stable,
+    // is_spent, is_double_spend, <key>, status, amount), grouped in its order
+    // from the index alone
+    _allBalance(key, stable) {
         const column = stable ? 'balance_stable' : 'balance_pending';
-        const side   = table => 'SELECT address_key_identifier, SUM(amount) AS amount ' +
+        const side   = table => `SELECT ${key}, SUM(amount) AS amount ` +
                                 `FROM ${table} WHERE is_stable = ? AND is_spent = 0 AND is_double_spend = 0 AND status <> 3 ` +
-                                'GROUP BY address_key_identifier';
+                                `GROUP BY ${key}`;
         return this.database.query(
-            `SELECT address_key_identifier, SUM(amount) AS ${column} FROM (` +
+            `SELECT ${key}, SUM(amount) AS ${column} FROM (` +
             `${side('transaction_output')} UNION ALL ${side(`${this.shardZero}.transaction_output`)}` +
-            ') AS wallet GROUP BY address_key_identifier ORDER BY address_key_identifier',
+            `) AS owner GROUP BY ${key} ORDER BY ${key}`,
             [stable ? 1 : 0, stable ? 1 : 0]
         ).then(rows => rows.map(row => ({
-            address_key_identifier: row.address_key_identifier,
-            [column]              : amountOf(row[column])
+            [key]   : row[key],
+            [column]: amountOf(row[column])
         })));
+    }
+
+    // index transaction_output_unspent_by_wallet
+    getAllWalletBalance(stable) {
+        return this._allBalance('address_key_identifier', stable);
+    }
+
+    // index transaction_output_unspent_by_address
+    getAllAddressBalance(stable) {
+        return this._allBalance('address', stable);
     }
 };

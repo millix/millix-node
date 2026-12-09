@@ -60,3 +60,10 @@ test('getAllWalletBalance', async(t) => {
     assert.ok(stable.length > 0);
     assert.ok(stable.some(row => row.address_key_identifier === made.ledger.busyWallet && row.balance_stable > 0));
 });
+
+test('getAllAddressBalance', async(t) => {
+    const stable  = await equal('transaction', 'getAllAddressBalance', true);
+    const pending = await equal('transaction', 'getAllAddressBalance', false);
+    t.diagnostic(`addresses: ${stable.length} stable, ${pending.length} pending`);
+    assert.ok(stable.some(row => row.address === busyAddress && row.balance_stable > 0));
+});
