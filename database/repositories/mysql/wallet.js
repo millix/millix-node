@@ -22,4 +22,9 @@ export default class WalletMysql extends Wallet {
         return this.database.query('SELECT 1 FROM wallet LIMIT 1')
                    .then(rows => rows.length > 0, () => false);
     }
+
+    getWallet(walletID) {
+        return this.database.query('SELECT * FROM wallet WHERE wallet_id = ?', [walletID])
+                   .then(([row]) => row);
+    }
 }
