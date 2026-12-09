@@ -137,6 +137,11 @@ test('getJobReadyToRun', async() => {
 
 test('updateJobProgressStatus', async() => {
     await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobProgressStatus', [ID, 1, {last_date_begin: DATE, last_response: 'jobtest'}]]], ['job']);
+    // the job engine passes its dates as Date objects (ntp.now()): kept as
+    // their milliseconds on both engines, as SQLite's driver binds them
+    const rows = await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobProgressStatus', [ID, 1, {last_date_begin: new Date(DATE * 1000), last_date_end: new Date(DATE * 1000 + 1500)}]]], ['job']);
+    const job  = rows.job.find(row => row.job_id === ID);
+    assert.deepStrictEqual([job.last_date_begin, job.last_date_end], [DATE * 1000, DATE * 1000 + 1500]);
 });
 
 test('updateJobStatus', async() => {

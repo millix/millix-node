@@ -510,6 +510,23 @@ export default Base => class TransactionWriteMysql extends Base {
         await this.database.call('transaction_set_path_as_stable_from', [transactionID, Math.floor(Date.now() / 1000)]);
     }
 
+    // a stable, valid output marked spent whose every spender is an invalid
+    // input (status 3) is spent no more: is_spent goes back to 0, as on
+    // SQLite for every output of its transaction (develop clears the whole
+    // transaction's outputs, not the one output). One statement: the
+    // invalid inputs by transaction_input_status, each output by its key,
+    // its valid spenders by transaction_input_spent_output
+    checkup() {
+        return this.database.query(
+            'UPDATE transaction_output AS o INNER JOIN (' +
+            'SELECT DISTINCT spent.transaction_id FROM transaction_input AS i ' +
+            'INNER JOIN transaction_output AS spent ON spent.transaction_id = i.output_transaction_id AND spent.output_position = i.output_position ' +
+            'WHERE i.status = 3 AND spent.is_stable = 1 AND spent.status <> 3 AND spent.is_spent = 1 ' +
+            'AND NOT EXISTS (SELECT 1 FROM transaction_input AS valid WHERE valid.output_transaction_id = spent.transaction_id AND valid.output_position = spent.output_position AND valid.status <> 3)' +
+            ') AS unspent ON unspent.transaction_id = o.transaction_id SET o.is_spent = 0'
+        ).then(() => undefined, () => undefined);
+    }
+
     setTransactionAsStable(transactionID) {
         return this.database.query('UPDATE `transaction` SET stable_date = UNIX_TIMESTAMP(), is_stable = 1 WHERE transaction_id = ?', [transactionID])
                    .then(() => undefined)

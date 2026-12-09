@@ -882,6 +882,15 @@ export default Base => class TransactionReadMysql extends Base {
         return this.database.query('SELECT COUNT(*) AS count FROM `transaction` WHERE is_parent = 1').then(([row]) => amountOf(row.count));
     }
 
+    // the transactions dated within the last
+    // TRANSACTION_OUTPUT_REFRESH_OLDER_THAN minutes, each its id and date, in
+    // SQLite's row order (row_cursor); by transaction_node_range
+    // (transaction_date first)
+    getTransactionsNotHibernated() {
+        return this.database.query('SELECT transaction_id, transaction_date FROM `transaction` WHERE transaction_date > UNIX_TIMESTAMP() - ? * 60 ORDER BY row_cursor',
+            [Number(config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN)]);
+    }
+
     // the transaction at an offset, in SQLite's row order (row_cursor); by
     // row_cursor's own index
     getTransactionByOffset(offset) {

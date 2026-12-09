@@ -766,6 +766,12 @@ export class Database {
         // scripts/mysql/ and migrated from scripts/migration/mysql/
         return this._initializeMillixMysql()
                    .then(() => new Migration().migrateMysql(this.databaseMillix, 'main'))
+                   // the schema repository on the main database, as SQLite's
+                   // start keeps it (_migrateTables): the node's about reads
+                   // its version from it
+                   .then(() => {
+                       this.repositories['schema'] = new (Database.repositoryClass('Schema'))(this.databaseMillix);
+                   })
                    .then(() => this._registerDefaultShards())
                    .then(() => this._initializeJobEngineMysql())
                    .then(() => this._initializeShards())

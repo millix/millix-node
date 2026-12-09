@@ -919,3 +919,22 @@ test('_allRows: the wallet reads sent by query', async(t) => {
     t.diagnostic(`busy wallet: ${moves} transactions (${page.length} paged), ${unspent} unspent (${outputs.length} paged), ${paid} paid (${paidPage.length} paged); ${nodes.length} nodes, ${inRange} transactions in range; summary ${JSON.stringify(summary)}`);
     assert.ok(summary && Number(moves) > 20 && page.length === 20 && outputs.length === 20 && paidPage.length === 20 && nodes.length > 0 && Number(inRange) > 0);
 });
+
+test('getTransactionsNotHibernated', async(t) => {
+    const config = require('../../core/config/config').default;
+    const window = config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN;
+    // the node's own window (minutes) holds none of the fixture's rows, dated
+    // 2025; a window reaching back to a minute before the fixture's first
+    // holds them all
+    assert.deepStrictEqual(await equal('transaction', 'getTransactionsNotHibernated'), []);
+    const {LEDGER} = require('./fixture');
+    config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN = Math.floor((Date.now() / 1000 - (LEDGER.date - 60)) / 60);
+    try {
+        const rows = await equal('transaction', 'getTransactionsNotHibernated');
+        t.diagnostic(`${rows.length} transactions in a window of ${config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN} minutes`);
+        assert.ok(rows.length > 0);
+    }
+    finally {
+        config.TRANSACTION_OUTPUT_REFRESH_OLDER_THAN = window;
+    }
+});

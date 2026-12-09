@@ -74,6 +74,13 @@ function callResultSets(result) {
     return Array.isArray(result) ? result.filter(set => Array.isArray(set)) : [];
 }
 
+// a parameter as SQLite's driver binds it: a Date is its milliseconds (the
+// node passes ntp.now() for dates kept as numbers, e.g. the job engine's
+// last_date_begin); mysql2 would send a DATETIME text a BIGINT column refuses
+function bound(params) {
+    return params.map(value => value instanceof Date ? value.getTime() : value);
+}
+
 /**
  * one connection's statements: what transaction(fn) hands fn
  */
@@ -84,11 +91,13 @@ class Session {
     }
 
     query(sql, params = []) {
+        params = bound(params);
         logStatement(this.databaseName, sql, params);
         return this.target.query(sql, params).then(([rows]) => rows);
     }
 
     call(procedure, args = []) {
+        args      = bound(args);
         const sql = `CALL ${mysql.escapeId(procedure)}(${args.map(() => '?').join(', ')})`;
         logStatement(this.databaseName, sql, args);
         return this.target.query(sql, args).then(([result]) => callResultSets(result));

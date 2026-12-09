@@ -369,26 +369,7 @@ test('a column planted in one schema file only is found', async() => {
 // ---- the schema repository's MySQL statements (database/repositories/mysql/schema.js)
 // give the same answer as its SQLite ones, on the fixture ----
 
-const {equal}       = require('./equal');
-const {Database}    = require('../../database/database');
-const getRepository = Database.prototype.getRepository;
-
-// the node keeps a schema repository on the main database once it has
-// migrated it (Database._migrateTables, SQLite's start only): here each
-// copy's is made on its main database when the start left none
-before(() => {
-    Database.prototype.getRepository = function(name, shardID) {
-        const found = getRepository.call(this, name, shardID);
-        if (found || name !== 'schema' || !this.databaseMillix) {
-            return found;
-        }
-        return new (Database.repositoryClass('Schema'))(this.databaseMillix);
-    };
-});
-
-after(() => {
-    Database.prototype.getRepository = getRepository;
-});
+const {equal} = require('./equal');
 
 test('getVersion answers the schema\'s version', async(t) => {
     const version = await equal('schema', 'getVersion');

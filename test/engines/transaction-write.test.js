@@ -26,7 +26,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall', 'testTimeoutSwitchedOn', 'testNotified'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall', 'testTimeoutSwitchedOn', 'testNotified', 'testCheckup'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -884,4 +884,31 @@ test('expireTransactionsOnShard sends one CALL and leaves the same rows as on SQ
     finally {
         config.EXTERNAL_API_NOTIFICATION = notifying;
     }
+});
+
+// checkup: a transaction whose inputs are made invalid (status 3) leaves the
+// outputs it spent marked spent, stable and valid; checkup clears them, as
+// develop does for every output of the spent transaction
+test('checkup', async(t) => {
+    const sqlite3 = require('sqlite3');
+    const main    = new sqlite3.Database(made.sqlite.main, sqlite3.OPEN_READONLY);
+    // a transaction whose every input spends a stable, valid output marked
+    // spent that no other input spends
+    const [candidate] = await new Promise((resolve, reject) => main.all(
+        'SELECT i.transaction_id FROM transaction_input i JOIN transaction_output o ON o.transaction_id = i.output_transaction_id AND o.output_position = i.output_position ' +
+        'WHERE i.status <> 3 GROUP BY i.transaction_id ' +
+        'HAVING MIN(o.is_stable = 1 AND o.status <> 3 AND o.is_spent = 1 AND (SELECT COUNT(*) FROM transaction_input s WHERE s.output_transaction_id = o.transaction_id AND s.output_position = o.output_position) = 1) = 1 ' +
+        'ORDER BY i.transaction_id LIMIT 1', [], (err, rows) => err ? reject(err) : resolve(rows)));
+    main.close();
+    assert.ok(candidate, 'a transaction to make invalid');
+    const plant = run => function(transactionID) {
+        return run(this)('UPDATE transaction_input SET status = 3 WHERE transaction_id = ?', [transactionID]).then(() => this.checkup());
+    };
+    TransactionSqlite.prototype.testCheckup = plant(sqliteRun);
+    TransactionMysql.prototype.testCheckup  = plant(mysqlRun);
+    const rows    = await sameAfter('transaction', 'testCheckup', [candidate.transaction_id], ['transaction_output']);
+    const cleared = rows.transaction_output.filter(row => row.is_spent === 0 && row.is_stable === 1 && row.status !== 3).length;
+    t.diagnostic(`inputs of ${candidate.transaction_id} made invalid; ${cleared} stable valid outputs unspent after checkup`);
+    // and on the fixture as it is, checkup changes nothing on either engine
+    await sameAfter('transaction', 'checkup', [], ['transaction_output']);
 });

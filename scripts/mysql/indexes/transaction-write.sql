@@ -17,3 +17,6 @@ CREATE INDEX transaction_parent_child ON transaction_parent (transaction_id_chil
 -- transaction_expire_transactions_on_shard: the transactions of status 1
 -- dated at or before the expiry time
 CREATE INDEX transaction_status_date ON `transaction` (`status`, transaction_date);
+
+-- checkup: the invalid inputs (status 3), few on any ledger
+CREATE INDEX transaction_input_status ON transaction_input (`status`);
