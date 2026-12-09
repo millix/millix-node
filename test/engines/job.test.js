@@ -36,3 +36,17 @@ test('addObject', async() => {
 test('getJobObject', async() => {
     await equal('job', 'getJobObject', 'no_such_job', 'no_such_object');
 });
+
+// ---- node-100 ----
+
+test('addJobObject', async() => {
+    await sameAfter('job', 'addJobObject', ['jobtest_job', 'jobtest_object'], ['job_object']);
+});
+
+test('lockJobObject', async() => {
+    await sameAfter('job', 'lockJobObject', ['jobtest_job'], ['job_object']);
+});
+
+test('unlockJobObject', async() => {
+    await sameAfter('job', 'unlockJobObject', ['jobtest_job'], ['job_object']);
+});

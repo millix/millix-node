@@ -33,4 +33,26 @@ export default class JobMysql extends Job {
         return this.database.query('SELECT * FROM job_object WHERE job_id = ? AND object_id = ?', [jobID, objectID])
                    .then(() => undefined);
     }
+
+    addJobObject(jobID, objectID) {
+        return this.database.query('INSERT INTO job_object (job_object_id, job_id, object_id) VALUES (?,?,?)',
+            [
+                Database.generateID(20),
+                jobID,
+                objectID
+            ])
+                   .then(() => undefined);
+    }
+
+    // reads by idx_job_object_job_id
+    lockJobObject(jobID) {
+        return this.database.query('UPDATE job_object SET locked = 1 WHERE job_id = ?', [jobID])
+                   .then(() => undefined);
+    }
+
+    // reads by idx_job_object_job_id
+    unlockJobObject(jobID) {
+        return this.database.query('UPDATE job_object SET locked = 0 WHERE job_id = ?', [jobID])
+                   .then(() => undefined);
+    }
 }
