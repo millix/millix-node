@@ -4,6 +4,17 @@
 import walletUtils from '../../../core/wallet/wallet-utils';
 import Keychain from '../keychain';
 
+// a keychain address with its attributes, a row per attribute
+const ADDRESS_ROWS = `SELECT ka.address, ka.address_base, ka.address_version, ka.address_key_identifier, k.wallet_id, k.address_position, k.is_change, ka.create_date,
+                             atp.attribute_type, at.value AS attribute_value, at.status AS attribute_status
+                      FROM keychain AS k INNER JOIN keychain_address AS ka ON k.address_base = ka.address_base
+                      LEFT JOIN address_attribute AS at ON at.address_base = k.address_base
+                      LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id`;
+
+function placeholders(list) {
+    return list.map(() => '?').join(', ');
+}
+
 export default class KeychainMysql extends Keychain {
     addAddress(walletID, isChange, addressPosition, addressBase, addressVersion, addressKeyIdentifier, addressAttribute, status = 1) {
         const address    = addressBase + addressVersion + addressKeyIdentifier;
@@ -47,5 +58,20 @@ export default class KeychainMysql extends Keychain {
                 address_attribute     : addressAttribute
             };
         });
+    }
+
+    getNextAddressPosition(walletID) {
+        return this.database.query('SELECT MAX(address_position) AS address_position FROM keychain WHERE wallet_id = ?', [walletID])
+                   .then(([row]) => row.address_position !== undefined ? row.address_position + 1 : undefined);
+    }
+
+    getAddresses(addresses) {
+        return this.database.query(`${ADDRESS_ROWS} WHERE ka.address IN (${placeholders(addresses)})`, addresses)
+                   .then(rows => this._processAddressList(rows));
+    }
+
+    getAddressesByAddressBase(addressBaseList) {
+        return this.database.query(`${ADDRESS_ROWS} WHERE ka.address_base IN (${placeholders(addressBaseList)})`, addressBaseList)
+                   .then(rows => this._processAddressList(rows));
     }
 }

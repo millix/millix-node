@@ -164,3 +164,40 @@ test('addAddress refuses an attribute it has no type for, after writing the rest
     ]);
     assert.deepStrictEqual(after.answers[0], {failed: true});
 });
+
+// two addresses of the test wallet, the second a change address
+const TWO_ADDRESSES = [
+    ['addAddress', addArgs(first, 0, {key_public: first.key, node_host: 'first.example'})],
+    ['addAddress', addArgs(second, 4, {key_public: second.key}, 1)]
+];
+
+test('getNextAddressPosition answers the position after the wallet\'s last, and for a wallet with none', async() => {
+    const answers = await equal('keychain', 'selfTestRun', null, [
+        ['getNextAddressPosition', [WALLET]],
+        ...TWO_ADDRESSES,
+        ['getNextAddressPosition', [WALLET]]
+    ]);
+    assert.strictEqual(answers[3], 5);
+});
+
+test('getAddresses reads addresses with their attributes', async() => {
+    const answers = await equal('keychain', 'selfTestRun', null, [
+        ...TWO_ADDRESSES,
+        ['getAddresses', [[`${first.base}0a0${first.base}`, `${second.base}0a0${second.base}`, 'noSuchAddress']]]
+    ]);
+    assert.strictEqual(answers[2].length, 2);
+    // node_host has no address_attribute_type: only the key is named
+    assert.deepStrictEqual(answers[2].find(address => address.address_base === first.base).address_attribute, {key_public: first.key});
+});
+
+test('getAddressesByAddressBase reads addresses with their attributes, an unbound key left out', async() => {
+    const answers = await equal('keychain', 'selfTestRun', {
+        address_attribute: [{address_base: second.base, address_attribute_type_id: KEY_TYPE, value: second.key, status: 3}]
+    }, [
+        ['addAddress', addArgs(second, 4, {}, 1)],
+        ...TWO_ADDRESSES.slice(0, 1),
+        ['getAddressesByAddressBase', [[first.base, second.base]]]
+    ]);
+    const second_ = answers[2].find(address => address.address_base === second.base);
+    assert.ok(!second_.address_attribute);
+});
