@@ -230,3 +230,37 @@ test('sentRawQuery: list_transaction_output_attribute_sent', async(t) => {
     assert.strictEqual(other.length, 1);
     assert.strictEqual((await equal(SHARD_ZERO, 'listSentRaw', {}, {key}, order, 20)).length, 0);
 });
+
+test('WALLET_TRANSACTION: list_wallet_transaction_page', async(t) => {
+    const {parseOrder} = require('../../core/wallet/wallet-page');
+    const key = made.ledger.busyWallet;
+    const total = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {});
+    const notOwn = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {own: false});
+    for (const orderBy of ['transaction_date desc', 'amount asc', 'type desc']) {
+        const rows = await equal(SHARD_ZERO, 'listWalletTransactionPage', key, {}, parseOrder('transaction', orderBy), 20);
+        assert.strictEqual(rows.length, 20);
+    }
+    const rows = await equal(SHARD_ZERO, 'listWalletTransactionPage', key, {own: false}, parseOrder('transaction', 'amount desc'), 1000);
+    t.diagnostic(`busy wallet: ${total} transactions, ${notOwn} not its own moves`);
+    assert.ok(total > notOwn && notOwn > 0 && rows.length === Number(notOwn));
+    assert.ok(rows.some(row => row.withdrawal) && rows.some(row => !row.withdrawal));
+    assert.strictEqual(Number(await equal('transaction', 'countWalletTransactionPage', 'no-such-wallet', {})), 0);
+});
+
+test('unspentOutputQuery: list_unspent_output_page', async(t) => {
+    const {parseOrder, parseSearch} = require('../../core/wallet/wallet-page');
+    const key   = made.ledger.busyWallet;
+    const total = await equal(SHARD_ZERO, 'countUnspentOutputPage', key, {});
+    for (const orderBy of ['transaction_date desc', 'amount asc', 'stable_date desc']) {
+        const rows = await equal(SHARD_ZERO, 'listUnspentOutputPage', key, {}, parseOrder('unspent', orderBy), 20);
+        assert.strictEqual(rows.length, Math.min(20, Number(total)));
+    }
+    const first  = (await sqliteGet(made.sqlite.main, 'SELECT transaction_id, amount FROM transaction_output WHERE address_key_identifier = ? AND is_spent = 0 ORDER BY transaction_id LIMIT 1', [key]));
+    const stable = await equal(SHARD_ZERO, 'countUnspentOutputPage', key, {isStable: 1});
+    const byID   = await equal(SHARD_ZERO, 'listUnspentOutputPage', key, {search: parseSearch(first.transaction_id.substring(0, 8))}, parseOrder('unspent', 'transaction_date asc'), 20);
+    const byAmt  = await equal(SHARD_ZERO, 'countUnspentOutputPage', key, {isStable: 1, search: parseSearch(String(first.amount))});
+    const byKey  = await equal(SHARD_ZERO, 'countUnspentOutputPage', key, {search: parseSearch(key)});
+    t.diagnostic(`busy wallet: ${total} unspent, ${stable} stable; ${byID.length} by id start, ${byAmt} by amount, ${byKey} by a key alone`);
+    assert.ok(Number(total) > 20 && byID.length >= 1 && Number(byAmt) >= 1);
+    assert.strictEqual(Number(byKey), 0);
+});
