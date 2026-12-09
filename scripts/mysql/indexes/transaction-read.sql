@@ -60,3 +60,6 @@ CREATE INDEX transaction_unstable_by_date ON `transaction` (is_stable, transacti
 
 -- getFreeTransactions: the transactions no transaction names as parent
 CREATE INDEX transaction_free ON `transaction` (is_parent);
+
+-- listTransactions: a shard's transactions by date (a page, the newest first)
+CREATE INDEX transaction_shard_date ON `transaction` (shard_id, transaction_date);

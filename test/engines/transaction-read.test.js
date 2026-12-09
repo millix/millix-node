@@ -670,3 +670,23 @@ test('getTransaction', async(t) => {
     assert.deepStrictEqual(inShard, transaction);
     assert.strictEqual(await equal(SHARD_ZERO, 'getTransaction', transactionID, 'no-such-shard'), undefined);
 });
+
+test('getTransactionExtended', async(t) => {
+    const [transactionID] = await spentIn();
+    const rows    = await equal(SHARD_ZERO, 'getTransactionExtended', {'`transaction`.transaction_id': transactionID});
+    const inShard = await equal(SHARD_ZERO, 'getTransactionExtended', {'`transaction`.transaction_id': transactionID, '`transaction`.shard_id': rows[0].shard_id});
+    t.diagnostic(`rows of ${transactionID}: ${rows.length}`);
+    assert.ok(rows.length > 0 && inShard.length === rows.length);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionExtended', {'`transaction`.transaction_id': 'no-such-transaction'}), []);
+});
+
+test('listTransactions', async(t) => {
+    // as the API reads them: a page by date, the newest before now, by a
+    // list of ids, in a shard
+    const page    = await equal(SHARD_ZERO, 'listTransactions', {transaction_date_begin: recentFrom}, 'transaction_date asc', 100);
+    const newest  = await equal(SHARD_ZERO, 'listTransactions', {transaction_date_end: Math.floor(Date.now() / 1000)}, 'transaction_date desc', 1);
+    const listed  = await equal(SHARD_ZERO, 'listTransactions', {transaction_id_in: await spentIn()});
+    const inShard = await equal(SHARD_ZERO, 'listTransactions', {shard_id: newest[0].shard_id}, 'transaction_date desc', 10, undefined, 5);
+    t.diagnostic(`from ${recentFrom}: ${page.length}; newest ${newest[0].transaction_id}; listed ${listed.length}; in shard from 5: ${inShard.length}`);
+    assert.ok(page.length > 0 && newest.length === 1 && listed.length === 10 && inShard.length === 10);
+});
