@@ -30,7 +30,11 @@ const INPUT_COLUMNS  = ['transaction_id', 'shard_id', 'input_position', 'output_
     'output_transaction_date', 'double_spend_date', 'is_double_spend', 'address', 'address_key_identifier', 'status', 'create_date'];
 const OUTPUT_COLUMNS = ['transaction_id', 'shard_id', 'output_position', 'address', 'address_key_identifier', 'amount', 'stable_date',
     'is_stable', 'spent_date', 'is_spent', 'double_spend_date', 'is_double_spend', 'status', 'create_date'];
+const TRANSACTION_COLUMNS = ['transaction_id', 'shard_id', 'transaction_date', 'node_id_origin', 'node_id_proxy', 'version', 'payload_hash',
+    'stable_date', 'is_stable', 'parent_date', 'is_parent', 'timeout_date', 'is_timeout', 'status', 'create_date'];
 const columnsOf      = (table, columns) => columns.map(column => `${table}.${column}`).join(', ');
+// transaction's columns unqualified, as SQLite's * gives them
+const TRANSACTION_LIST = TRANSACTION_COLUMNS.map(column => `\`${column}\``).join(', ');
 
 /**
  * a where object as Database.buildQuery reads it, written for MySQL: a key
@@ -168,7 +172,7 @@ export default Base => class TransactionReadMysql extends Base {
     getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList) {
         const excluded = excludeTransactionIDList || [];
         return this.database.query(
-            'SELECT t.* FROM (SELECT DISTINCT transaction_id FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0) AS o ' +
+            `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM (SELECT DISTINCT transaction_id` + ' FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0) AS o ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id' +
             (excluded.length ? ` WHERE t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
             ' ORDER BY t.transaction_date ASC, t.transaction_id ASC LIMIT 1',
@@ -193,7 +197,7 @@ export default Base => class TransactionReadMysql extends Base {
         return Promise.resolve().then(() => {
             const dateTime = Math.floor(fromTimestamp.getTime() / 1000);
             return this.database.query(
-                'SELECT t.* FROM (SELECT transaction_id, MIN(create_date) AS output_date FROM transaction_output WHERE address = ? GROUP BY transaction_id) AS o ' +
+                `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM (SELECT transaction_id, MIN(create_date)` + ' AS output_date FROM transaction_output WHERE address = ? GROUP BY transaction_id) AS o ' +
                 'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
                 'WHERE t.transaction_date > ? ORDER BY o.output_date, t.transaction_id LIMIT 100',
                 [address, dateTime]
@@ -467,14 +471,14 @@ export default Base => class TransactionReadMysql extends Base {
                 return this.database.query(`SELECT COUNT(*) AS transaction_count FROM (SELECT transaction_id FROM \`transaction\`${whereSQL}${node.replace('{columns}', 'transaction_id')}) AS node_transaction`, both)
                            .then(rows => rows.map(row => ({transaction_count: amountOf(row.transaction_count)})));
             }
-            return this.database.query(`SELECT * FROM (SELECT * FROM \`transaction\`${whereSQL}${node.replace('{columns}', '*')}) AS node_transaction ORDER BY ${orderBy} LIMIT ?`, [...both, Number(limit)])
+            return this.database.query(`SELECT * FROM (SELECT ${TRANSACTION_LIST} FROM \`transaction\`${whereSQL}${node.replace('{columns}', TRANSACTION_LIST)}) AS node_transaction ORDER BY ${orderBy} LIMIT ?`, [...both, Number(limit)])
                        .then(rows => this._withDetail(rows, detail));
         }
         if (countOnly) {
             return this.database.query(`SELECT COUNT(*) AS transaction_count FROM \`transaction\`${whereSQL}`, parameters)
                        .then(rows => rows.map(row => ({transaction_count: amountOf(row.transaction_count)})));
         }
-        return this.database.query(`SELECT * FROM \`transaction\`${whereSQL} ORDER BY ${orderBy} LIMIT ?`, [...parameters, Number(limit)])
+        return this.database.query(`SELECT ${TRANSACTION_LIST} FROM \`transaction\`${whereSQL} ORDER BY ${orderBy} LIMIT ?`, [...parameters, Number(limit)])
                    .then(rows => this._withDetail(rows, detail));
     }
 
@@ -707,7 +711,7 @@ export default Base => class TransactionReadMysql extends Base {
             parameters.push(Math.floor((ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000) / 1000), UNBOUND_SIGNER_STATUS);
         }
         return this.database.query(
-            'SELECT t.* FROM `transaction` t WHERE t.create_date < ? AND t.is_stable = 0 AND t.status <> 3 ' +
+            `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM \`transaction\` t WHERE t.create_date < ?` + ' AND t.is_stable = 0 AND t.status <> 3 ' +
             'AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)' +
             (excluded.length ? ` AND t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
             expiration + ' ORDER BY t.transaction_date, t.transaction_id LIMIT 1',
@@ -756,7 +760,7 @@ export default Base => class TransactionReadMysql extends Base {
     // rest by the keys
     listTransactionSpendingOutput(transactionID, outputPosition) {
         return this.database.query(
-            'SELECT t.*, o.is_double_spend, o.is_spent FROM `transaction` t ' +
+            `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)}, o.is_double_spend, o.is_spent FROM \`transaction\` t ` +
             'INNER JOIN transaction_input i ON t.transaction_id = i.transaction_id ' +
             'INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id ' +
             'WHERE i.output_transaction_id = ? AND i.output_position = ? ' +
@@ -851,12 +855,12 @@ export default Base => class TransactionReadMysql extends Base {
     // two transactions picked at random among those no transaction names as
     // parent; by transaction_free
     getFreeTransactions() {
-        return this.database.query('SELECT * FROM `transaction` WHERE is_parent = 0 ORDER BY RAND() LIMIT 2');
+        return this.database.query(`SELECT ${TRANSACTION_LIST} FROM \`transaction\` WHERE is_parent = 0 ORDER BY RAND() LIMIT 2`);
     }
 
     // the newest transactions to the limit; by transaction_date
     getTopNTransactions(limit) {
-        return this.database.query('SELECT * FROM `transaction` ORDER BY transaction_date DESC LIMIT ?', [Number(limit)]);
+        return this.database.query(`SELECT ${TRANSACTION_LIST} FROM \`transaction\` ORDER BY transaction_date DESC LIMIT ?`, [Number(limit)]);
     }
 
     // how many transactions, counted
@@ -874,6 +878,12 @@ export default Base => class TransactionReadMysql extends Base {
     // transaction_free
     getIncludedTransactionsCount() {
         return this.database.query('SELECT COUNT(*) AS count FROM `transaction` WHERE is_parent = 1').then(([row]) => amountOf(row.count));
+    }
+
+    // the transaction at an offset, in SQLite's row order (row_cursor); by
+    // row_cursor's own index
+    getTransactionByOffset(offset) {
+        return this.database.query(`SELECT ${TRANSACTION_LIST} FROM \`transaction\` ORDER BY row_cursor LIMIT 1 OFFSET ?`, [Number(offset)]).then(([row]) => row);
     }
 
     // how many transactions are stable, counted by
@@ -924,7 +934,7 @@ export default Base => class TransactionReadMysql extends Base {
     // its key
     getTransaction(transactionID, shardID) {
         const filter = whereOf({transaction_id: transactionID, shard_id: shardID});
-        return this.database.query(`SELECT * FROM \`transaction\`${filter.sql}`, filter.parameters)
+        return this.database.query(`SELECT ${TRANSACTION_LIST} FROM \`transaction\`${filter.sql}`, filter.parameters)
                    .then(([row]) => {
                        if (row) {
                            row.transaction_date = new Date(row.transaction_date * 1000);
@@ -939,7 +949,7 @@ export default Base => class TransactionReadMysql extends Base {
     getTransactionExtended(where) {
         const filter = whereOf(where);
         return this.database.query(
-            'SELECT `transaction`.*, ' +
+            `SELECT ${columnsOf('`transaction`', TRANSACTION_COLUMNS)}, ` +
             'TS.address_base, TS.signature, TS.status AS signature_status, TS.create_date AS signature_create_date, ' +
             'TIN.input_position, TIN.output_transaction_id AS input_output_transaction_id, TIN.output_shard_id AS input_output_shard_id, TIN.output_position AS input_output_position, TIN.output_transaction_date AS input_output_transaction_date, TIN.double_spend_date AS input_double_spend_date, TIN.is_double_spend AS input_is_double_spend, TIN.address AS input_address, TIN.address_key_identifier AS input_address_key_identifier, TIN.status AS input_status, TIN.create_date AS input_create_date, ' +
             'TOUT.output_position, TOUT.address AS output_address, TOUT.address_key_identifier AS output_address_key_identifier, TOUT.amount, TOUT.stable_date AS output_stable_date, TOUT.is_stable AS output_is_stable, TOUT.spent_date, TOUT.is_spent, TOUT.double_spend_date AS output_double_spend_date, TOUT.is_double_spend AS output_is_double_spend, TOUT.status AS output_status, TOUT.create_date AS output_create_date, ' +
@@ -964,7 +974,7 @@ export default Base => class TransactionReadMysql extends Base {
     listTransactions(where, orderBy, limit, shardID, offset) {
         const filter     = whereOf(where, shardID);
         const parameters = [...filter.parameters];
-        let sql          = 'SELECT * FROM `transaction`' + filter.sql + (orderBy ? ` ORDER BY ${orderBy}` : '');
+        let sql          = `SELECT ${TRANSACTION_LIST} FROM \`transaction\`` + filter.sql + (orderBy ? ` ORDER BY ${orderBy}` : '');
         if (limit) {
             sql += ' LIMIT ?';
             parameters.push(Number(limit));
@@ -992,7 +1002,7 @@ export default Base => class TransactionReadMysql extends Base {
         where['address_key_identifier'] = keyIdentifier;
         const filter = whereOf(where);
         const order  = orderBy ? ` ORDER BY ${orderBy}` : '';
-        const side   = table => `SELECT /*+ JOIN_PREFIX(${table}) */ DISTINCT \`transaction\`.* FROM ${table} LEFT JOIN \`transaction\` USING (transaction_id)` +
+        const side   = table => `SELECT /*+ JOIN_PREFIX(${table}) */ DISTINCT ${columnsOf('`transaction`', TRANSACTION_COLUMNS)} FROM ${table} LEFT JOIN \`transaction\` USING (transaction_id)` +
                                 filter.sql + order + (limit ? ' LIMIT ?' : '');
         const page   = limit ? [...filter.parameters, Number(limit)] : filter.parameters;
         const parameters = [...page, ...page];

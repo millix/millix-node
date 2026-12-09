@@ -828,3 +828,10 @@ test('getTransactionObjectBySpentOutputTransaction', async(t) => {
         delete TransactionMysql.prototype.selfTestUncached;
     }
 });
+
+test('getTransactionByOffset', async(t) => {
+    const first = await equal(SHARD_ZERO, 'getTransactionByOffset', 0);
+    const tenth = await equal(SHARD_ZERO, 'getTransactionByOffset', 9);
+    t.diagnostic(`at 0: ${first.transaction_id}, at 9: ${tenth.transaction_id}`);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionByOffset', 100000), undefined);
+});

@@ -18,7 +18,10 @@ CREATE TABLE IF NOT EXISTS `transaction`
     timeout_date BIGINT NULL,
     is_timeout TINYINT NOT NULL DEFAULT 0 CHECK (is_timeout = 0 OR is_timeout = 1),
     `status` INT NOT NULL DEFAULT 1,
-    create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP())
+    create_date BIGINT NOT NULL DEFAULT (UNIX_TIMESTAMP()),
+    -- SQLite's row order of the table, which getTransactionByOffset reads
+    -- by, filled by import-sqlite.js from rowid in rowid order
+    row_cursor BIGINT NOT NULL AUTO_INCREMENT UNIQUE
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin;
 
 CREATE TABLE IF NOT EXISTS `transaction_parent`
