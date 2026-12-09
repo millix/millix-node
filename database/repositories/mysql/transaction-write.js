@@ -533,4 +533,32 @@ export default Base => class TransactionWriteMysql extends Base {
             console.log('[Database] Failed pruning transactions. [message] ', err);
         }
     }
+
+    async deleteTransaction(transactionID, {strict = false} = {}) {
+        const statements = [
+            'DELETE FROM transaction_input WHERE transaction_id = ?',
+            'DELETE FROM transaction_output WHERE transaction_id = ?',
+            'DELETE FROM transaction_output_attribute WHERE transaction_id = ?',
+            'DELETE FROM transaction_signature WHERE transaction_id = ?',
+            'DELETE FROM transaction_parent WHERE transaction_id_child = ?',
+            'DELETE FROM `transaction` WHERE transaction_id = ?'
+        ];
+        this.clearTransactionObjectCache(transactionID);
+        try {
+            for (const sql of statements) {
+                try {
+                    await this.database.query(sql, [transactionID]);
+                }
+                catch (error) {
+                    if (strict) {
+                        throw error;
+                    }
+                    console.log('[Database] failed deleting transaction rows', transactionID, sql, error);
+                }
+            }
+        }
+        finally {
+            this.clearTransactionObjectCache(transactionID);
+        }
+    }
 };

@@ -753,3 +753,12 @@ test('deleteTransactions sends one CALL and leaves the same rows as on SQLite', 
     // none: nothing sent
     await equalCalls([['deleteTransactions', [[]]]], tables, []);
 });
+
+test('deleteTransaction leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    const tables        = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
+    let rows            = await sameAfter('transaction', 'deleteTransaction', [transactionID], tables);
+    assert.deepStrictEqual(tables.map(table => rows[table].filter(row => row.transaction_id === transactionID || row.transaction_id_child === transactionID).length), [0, 0, 0, 0, 0, 0]);
+    rows = await sameAfter('transaction', 'deleteTransaction', ['testNotStored', {strict: true}], tables);
+    assert.ok(rows.transaction.some(row => row.transaction_id === transactionID));
+});
