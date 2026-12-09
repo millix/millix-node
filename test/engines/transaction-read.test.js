@@ -178,3 +178,19 @@ test('getPeersAsProxyCandidate', async(t) => {
     assert.strictEqual(peers.length, 2);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getPeersAsProxyCandidate', []), []);
 });
+
+test('getTransactionsByAddressKeyIdentifier', async(t) => {
+    const all    = await equal(SHARD_ZERO, 'getTransactionsByAddressKeyIdentifier', made.ledger.busyWallet);
+    const latest = await equal(SHARD_ZERO, 'getTransactionsByAddressKeyIdentifier', made.ledger.busyWallet, 20);
+    t.diagnostic(`busy wallet's transactions: ${all.length}; with a limit of 20: ${latest.length}`);
+    assert.ok(all.length > 20 && all.some(row => row.withdrawal > 0) && all.some(row => row.withdrawal === 0));
+    assert.ok(latest.length > 0 && latest.length <= 20);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionsByAddressKeyIdentifier', 'no-such-wallet'), []);
+});
+
+test('getReceivedTransactionOutputCountByAddressKeyIdentifier', async(t) => {
+    const count = await equal(SHARD_ZERO, 'getReceivedTransactionOutputCountByAddressKeyIdentifier', made.ledger.busyWallet);
+    t.diagnostic(`busy wallet's outputs: ${count}`);
+    assert.ok(count > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getReceivedTransactionOutputCountByAddressKeyIdentifier', 'no-such-wallet'), 0);
+});

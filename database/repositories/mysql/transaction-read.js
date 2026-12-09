@@ -191,6 +191,54 @@ export default Base => class TransactionReadMysql extends Base {
         });
     }
 
+    // the wallet's latest `limit` transactions it spent in (inputs) or was paid
+    // in (outputs), each with every output's amount summed, how many of the
+    // wallet's rows in it are inputs and how many are double spent, newest
+    // first. The latest rows are SQLite's last inserted; MySQL keeps
+    // no insertion order, so the row's create_date is read in its place. The
+    // two lists joined are cut to `limit` in the order SQLite's UNION gives
+    // them (sorted by its columns). The wallet's latest inputs and outputs are
+    // read newest first from indexes transaction_input_wallet_latest and
+    // transaction_output_wallet_latest (address_key_identifier, create_date,
+    // then the key: the order asked for), stopping at `limit`; each
+    // transaction and its outputs by their keys
+    getTransactionsByAddressKeyIdentifier(keyIdentifier, limit = 1000) {
+        return this.database.query(
+            'WITH wallet_row AS (' +
+            '(SELECT * FROM (SELECT ti.transaction_id, ti.is_double_spend, 1 AS withdrawal, t.transaction_date FROM transaction_input ti ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = ti.transaction_id ' +
+            'WHERE ti.address_key_identifier = ? AND ti.status <> 3 ' +
+            'ORDER BY ti.create_date DESC, ti.transaction_id DESC, ti.input_position DESC LIMIT ?) AS spent) ' +
+            'UNION ' +
+            '(SELECT * FROM (SELECT o.transaction_id, o.is_double_spend, 0 AS withdrawal, t.transaction_date FROM transaction_output o ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
+            'WHERE o.address_key_identifier = ? AND o.status <> 3 ' +
+            'ORDER BY o.create_date DESC, o.transaction_id DESC, o.output_position DESC LIMIT ?) AS paid) ' +
+            'ORDER BY transaction_id, is_double_spend, withdrawal, transaction_date LIMIT ?' +
+            '), ' +
+            'wallet_side AS (SELECT transaction_id, SUM(withdrawal) AS withdrawal, COALESCE(SUM(is_double_spend), 0) AS is_double_spend FROM wallet_row GROUP BY transaction_id), ' +
+            'wallet_amount AS (SELECT o.transaction_id, SUM(o.amount) AS amount FROM wallet_side s STRAIGHT_JOIN transaction_output o ON o.transaction_id = s.transaction_id GROUP BY o.transaction_id) ' +
+            'SELECT t.transaction_id, t.transaction_date, a.amount, s.withdrawal, t.stable_date, t.parent_date, s.is_double_spend FROM wallet_side s ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = s.transaction_id ' +
+            'STRAIGHT_JOIN wallet_amount a ON a.transaction_id = s.transaction_id ' +
+            'ORDER BY t.transaction_date DESC',
+            [keyIdentifier, Number(limit), keyIdentifier, Number(limit), Number(limit)]
+        ).then(rows => rows.map(row => ({
+            ...row,
+            amount         : amountOf(row.amount),
+            withdrawal     : amountOf(row.withdrawal),
+            is_double_spend: amountOf(row.is_double_spend)
+        })));
+    }
+
+    // index transaction_output_wallet_balance (address_key_identifier, ...)
+    getReceivedTransactionOutputCountByAddressKeyIdentifier(keyIdentifier) {
+        return this.database.query(
+            'SELECT COUNT(*) AS transaction_count FROM transaction_output WHERE address_key_identifier = ?',
+            [keyIdentifier]
+        ).then(([row]) => amountOf(row.transaction_count));
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

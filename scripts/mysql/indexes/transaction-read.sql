@@ -31,3 +31,8 @@ CREATE INDEX transaction_output_unspent_by_address ON transaction_output (is_sta
 -- getTransactionByAddressKeyIdentifier, getProxyCandidates: the inputs a
 -- wallet spends, with their shard, from the index alone
 CREATE INDEX transaction_input_wallet ON transaction_input (address_key_identifier, status, shard_id);
+
+-- getTransactionsByAddressKeyIdentifier: a wallet's latest inputs and
+-- outputs, newest first (create_date, then the key), read until the limit
+CREATE INDEX transaction_input_wallet_latest ON transaction_input (address_key_identifier, create_date);
+CREATE INDEX transaction_output_wallet_latest ON transaction_output (address_key_identifier, create_date);
