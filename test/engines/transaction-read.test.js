@@ -608,3 +608,19 @@ test('getFreeTransactionsCount', async(t) => {
     t.diagnostic(`transactions no transaction names as parent: ${count}`);
     assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getFreeTransactionsCount'), 3);
 });
+
+test('getIncludedTransactionsCount', async(t) => {
+    const transactionIDList = (await spentIn()).slice(0, 3);
+    const plants = [['UPDATE `transaction` SET is_parent = 0', []], ['UPDATE `transaction` SET is_parent = 1 WHERE transaction_id IN (?, ?, ?)', transactionIDList]];
+    const count  = await equal(SHARD_ZERO, 'getIncludedTransactionsCount');
+    t.diagnostic(`transactions some transaction names as parent: ${count}`);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getIncludedTransactionsCount'), 3);
+});
+
+test('getStableTransactionsCount', async(t) => {
+    const transactionIDList = (await spentIn()).slice(0, 3);
+    const plants = [['UPDATE `transaction` SET is_stable = 0 WHERE transaction_id IN (?, ?, ?)', transactionIDList]];
+    const count  = await equal(SHARD_ZERO, 'getStableTransactionsCount');
+    t.diagnostic(`stable transactions: ${count}`);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getStableTransactionsCount'), count - 3);
+});
