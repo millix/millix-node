@@ -130,4 +130,23 @@ export default class CloudBrokerMysql extends CloudBroker {
               } = Database.buildQuery('SELECT * FROM cloud_broker_host', where, orderBy, limit);
         return this.database.query(sql, parameters);
     }
+
+    /**
+     * records a payout transaction and what it paid each exit node, in one
+     * call of cloud_broker_add_payout (one transaction)
+     * @param transactionID
+     * @param paymentList [{address_key_identifier, amount, amount_trial}]:
+     * amount_trial is the part of amount paid for trial traffic
+     */
+    addPayout(transactionID, paymentList, now) {
+        return this.database.call('cloud_broker_add_payout', [
+            transactionID,
+            JSON.stringify(paymentList.map(payment => ({
+                address_key_identifier: payment.address_key_identifier,
+                amount                : payment.amount,
+                amount_trial          : payment.amount_trial || 0
+            }))),
+            now
+        ]).then(() => undefined);
+    }
 }

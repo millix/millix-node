@@ -154,3 +154,17 @@ test('listHost answers the same', async() => {
         ['listHost', {address_key_identifier: key(2)}]);
     assert.deepStrictEqual([answers[2].length, answers[3].map(row => row.payout_address)], [2, [payout(2)]]);
 });
+
+test('addPayout leaves the same rows', async() => {
+    const payout = n => `1Pay${String(n).padStart(30, '0')}0a01Pay${String(n).padStart(30, '0')}`;
+    const txID   = n => `payoutTransaction${String(n).padStart(33, '0')}`;
+    const rows   = await sameAfter('cloud_broker', 'seededSteps', [
+        ['upsertHost', key(1), payout(1), NOW],
+        ['upsertHost', key(2), payout(2), NOW],
+        ['addPayout', txID(1), [{address_key_identifier: key(1), amount: 1000, amount_trial: 200}, {address_key_identifier: key(2), amount: 500}], NOW + 100],
+        ['addPayout', txID(2), [{address_key_identifier: key(1), amount: 300, amount_trial: null}, {address_key_identifier: key(3), amount: 50, amount_trial: 50}], NOW + 200]
+    ], ['cloud_broker_payout', 'cloud_broker_host']);
+    assert.strictEqual(rows.cloud_broker_payout.length, 4);
+    const host = rows.cloud_broker_host.find(row => row.address_key_identifier === key(1));
+    assert.deepStrictEqual([host.amount_paid, host.amount_paid_trial, host.update_date], [1300, 200, NOW + 200]);
+});
