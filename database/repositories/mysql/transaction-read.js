@@ -86,6 +86,46 @@ export default Base => class TransactionReadMysql extends Base {
         })));
     }
 
+    // the earliest transaction (by date, then id) with an unstable output of
+    // the wallet, leaving out excludeTransactionIDList: the wallet's unstable
+    // outputs are read first, by index transaction_output_wallet_balance
+    // (address_key_identifier, is_stable, ...), and each transaction by its key
+    getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList) {
+        const excluded = excludeTransactionIDList || [];
+        return this.database.query(
+            'SELECT t.* FROM (SELECT DISTINCT transaction_id FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0) AS o ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id' +
+            (excluded.length ? ` WHERE t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
+            ' ORDER BY t.transaction_date ASC, t.transaction_id ASC LIMIT 1',
+            [addressKeyIdentifier, ...excluded]
+        );
+    }
+
+    // index transaction_output_wallet_balance (address_key_identifier, is_stable, ...)
+    countWalletUnstableTransactions(addressKeyIdentifier) {
+        return this.database.query(
+            'SELECT COUNT(*) AS transaction_count FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0',
+            [addressKeyIdentifier]
+        ).then(([row]) => amountOf(row.transaction_count) || 0);
+    }
+
+    // the first 100 transactions (by their output's create_date) paying the
+    // address, dated after fromTimestamp: the address's outputs are read by
+    // index transaction_output_address_balance (address, ...), one row per
+    // transaction (SQLite's DISTINCT over the transaction's columns), and each
+    // transaction by its key
+    getTransactionByOutputAddress(address, fromTimestamp) {
+        return Promise.resolve().then(() => {
+            const dateTime = Math.floor(fromTimestamp.getTime() / 1000);
+            return this.database.query(
+                'SELECT t.* FROM (SELECT transaction_id, MIN(create_date) AS output_date FROM transaction_output WHERE address = ? GROUP BY transaction_id) AS o ' +
+                'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
+                'WHERE t.transaction_date > ? ORDER BY o.output_date, t.transaction_id LIMIT 100',
+                [address, dateTime]
+            );
+        });
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
