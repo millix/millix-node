@@ -55,4 +55,22 @@ export default class JobMysql extends Job {
         return this.database.query('UPDATE job_object SET locked = 0 WHERE job_id = ?', [jobID])
                    .then(() => undefined);
     }
+
+    addJobType(type) {
+        const typeID = Database.generateID(20);
+        return this.database.query('INSERT INTO job_type (job_type_id, job_type) VALUES (?,?)', [typeID, type])
+                   .then(() => typeID);
+    }
+
+    // reads by idx_job_type_job_type
+    getJobTypeID(type) {
+        return this.database.query('SELECT job_type_id FROM job_type WHERE job_type = ? LIMIT 1', [type])
+                   .then(rows => rows[0]);
+    }
+
+    addJobGroup(group) {
+        const groupID = Database.generateID(20);
+        return this.database.query('INSERT INTO job_group (job_group_id, job_group_name) VALUES (?,?)', [groupID, group])
+                   .then(() => groupID);
+    }
 }

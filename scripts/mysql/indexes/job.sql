@@ -6,3 +6,6 @@ CREATE INDEX idx_object_object_name ON `object` (object_name);
 
 -- lockJobObject, unlockJobObject: a job's objects by the job (the unique key leads with object_id)
 CREATE INDEX idx_job_object_job_id ON job_object (job_id);
+
+-- getJobTypeID: a job type by its name
+CREATE INDEX idx_job_type_job_type ON job_type (job_type);

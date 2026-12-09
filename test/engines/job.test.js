@@ -50,3 +50,18 @@ test('lockJobObject', async() => {
 test('unlockJobObject', async() => {
     await sameAfter('job', 'unlockJobObject', ['jobtest_job'], ['job_object']);
 });
+
+// ---- node-101 ----
+
+test('addJobType', async() => {
+    await sameAfter('job', 'addJobType', ['jobtest_type'], ['job_type']);
+});
+
+test('getJobTypeID', async() => {
+    await equal('job', 'getJobTypeID', 'function');
+    await equal('job', 'getJobTypeID', 'no_such_type');
+});
+
+test('addJobGroup', async() => {
+    await sameAfter('job', 'addJobGroup', ['jobtest_group'], ['job_group']);
+});
