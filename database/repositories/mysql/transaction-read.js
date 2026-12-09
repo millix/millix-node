@@ -1014,6 +1014,49 @@ export default Base => class TransactionReadMysql extends Base {
             () => this.database.query('SELECT 1 FROM `transaction` WHERE transaction_id = ? LIMIT 1', [transactionID]).then(rows => rows.length > 0));
     }
 
+    // where the spend queue ends: a wallet's latest output (by create_date,
+    // then row_cursor) with the newest output's cursor, by
+    // transaction_output_wallet_date and row_cursor's own index; or the
+    // newest input's or output's cursor, by row_cursor's own index. The
+    // cursor is row_cursor, the row order SQLite keeps
+    async getSpendQueueEnd(source, walletKey) {
+        if (source === 'wallet') {
+            if (!walletKey) {
+                return undefined;
+            }
+            const [last] = await this.database.query(
+                'SELECT row_cursor AS `cursor`, create_date AS cursor_date, (SELECT MAX(row_cursor) FROM transaction_output) AS max_cursor ' +
+                'FROM transaction_output FORCE INDEX (transaction_output_wallet_date) WHERE address_key_identifier = ? ' +
+                'ORDER BY create_date DESC, row_cursor DESC LIMIT 1',
+                [walletKey]
+            );
+            return last;
+        }
+        const table  = source === 'inputs' ? 'transaction_input' : 'transaction_output';
+        const [last] = await this.database.query(`SELECT row_cursor AS \`cursor\` FROM ${table} ORDER BY row_cursor DESC LIMIT 1`);
+        return last;
+    }
+
+    // a page of outputs (index: a FORCE INDEX or nothing; where and orderBy
+    // written for MySQL over o, row_cursor for the row order), each with
+    // its cursor, create_date and whether it may be spent (unspent, not
+    // double spent, its transaction valid, and stable when walletOnly), in
+    // cursor order (create_date first when walletOnly); each transaction by
+    // its key
+    _readOutputSpendQueuePage(index, where, orderBy, parameters, limit, walletOnly = false) {
+        return this.database.query(
+            'WITH page AS (' +
+            'SELECT o.row_cursor AS `cursor`, o.create_date AS cursor_date, o.transaction_id, o.shard_id, o.output_position, o.address_key_identifier, ' +
+            'o.is_spent, o.is_double_spend, o.is_stable ' +
+            `FROM transaction_output AS o ${index || ''} WHERE ${where} ORDER BY ${orderBy} LIMIT ?) ` +
+            'SELECT page.`cursor`, page.cursor_date, page.transaction_id, page.shard_id, page.output_position, page.address_key_identifier, ' +
+            `(page.is_spent = 0 AND page.is_double_spend = 0 AND t.status <> 3${walletOnly ? ' AND page.is_stable = 1' : ''}) AS eligible ` +
+            'FROM page LEFT JOIN `transaction` AS t ON t.transaction_id = page.transaction_id ' +
+            `ORDER BY ${walletOnly ? 'page.cursor_date, ' : ''}page.\`cursor\``,
+            [...parameters, Number(limit)]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

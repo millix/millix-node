@@ -740,3 +740,42 @@ test('hasTransaction', async(t) => {
         delete TransactionMysql.prototype.selfTestUncached;
     }
 });
+
+test('getSpendQueueEnd', async(t) => {
+    const wallet  = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet', made.ledger.busyWallet);
+    const inputs  = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'inputs');
+    const outputs = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'outputs');
+    t.diagnostic(`ends: wallet ${JSON.stringify(wallet)}, inputs ${inputs.cursor}, outputs ${outputs.cursor}`);
+    assert.ok(wallet.cursor > 0 && wallet.max_cursor === outputs.cursor && inputs.cursor > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet', 'no-such-wallet'), undefined);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet'), undefined);
+});
+
+test('_readOutputSpendQueuePage', async(t) => {
+    // its callers' forms, each engine's own (rowid and INDEXED BY on SQLite,
+    // row_cursor and FORCE INDEX on MySQL): a page of every output after a
+    // cursor, and a wallet's page by create_date
+    TransactionSqlite.prototype.selfTestOutputPage = function(after, end, limit, walletKey, endDate) {
+        return walletKey ?
+               this._readOutputSpendQueuePage('INDEXED BY idx_transaction_output_address_key_identifier_create_date',
+                   'o.address_key_identifier = ? AND o.create_date <= ? AND o.rowid <= ?', 'o.create_date, o.rowid', [walletKey, endDate, end], limit, true) :
+               this._readOutputSpendQueuePage('NOT INDEXED', 'o.rowid > ? AND o.rowid <= ?', 'o.rowid', [after, end], limit);
+    };
+    TransactionMysql.prototype.selfTestOutputPage  = function(after, end, limit, walletKey, endDate) {
+        return walletKey ?
+               this._readOutputSpendQueuePage('FORCE INDEX (transaction_output_wallet_date)',
+                   'o.address_key_identifier = ? AND o.create_date <= ? AND o.row_cursor <= ?', 'o.create_date, o.row_cursor', [walletKey, endDate, end], limit, true) :
+               this._readOutputSpendQueuePage('', 'o.row_cursor > ? AND o.row_cursor <= ?', 'o.row_cursor', [after, end], limit);
+    };
+    try {
+        const end    = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet', made.ledger.busyWallet);
+        const page   = await equal(SHARD_ZERO, 'selfTestOutputPage', 10, end.max_cursor, 50);
+        const wallet = await equal(SHARD_ZERO, 'selfTestOutputPage', 0, end.max_cursor, 50, made.ledger.busyWallet, end.cursor_date);
+        t.diagnostic(`page after 10: ${page.length} (${page.filter(row => row.eligible).length} eligible); wallet's: ${wallet.length} (${wallet.filter(row => row.eligible).length} eligible)`);
+        assert.ok(page.length === 50 && wallet.length === 50);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestOutputPage;
+        delete TransactionMysql.prototype.selfTestOutputPage;
+    }
+});
