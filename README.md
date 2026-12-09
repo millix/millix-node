@@ -110,6 +110,20 @@ At its first start the node makes its databases itself: the main database (`mill
 
 `docker/docker-compose.enterprise.yml` starts a MySQL server and a node that uses it.
 
+### Moving a node from SQLite to the enterprise version
+
+A node that has run on SQLite keeps its ledger when it moves: its SQLite databases are copied into MySQL, and it starts on them. With the MySQL server set up as above and the `MILLIX_DATABASE_*` settings pointing at it:
+
+1. Stop the node.
+2. From the millix-node folder, copy its data folder's databases into MySQL:
+   ```
+   npx babel-node scripts/mysql/import-sqlite.js --folder <its data folder>
+   ```
+   It copies every table of the main, job engine and shard databases, then compares each table's row count on both sides. It refuses to copy into MySQL databases that already hold a ledger.
+3. Start the node on the same data folder with `MILLIX_DATABASE_ENGINE=mysql` (the enterprise build starts on MySQL by itself).
+
+The SQLite files are only read: they stay as they were, and the node can go back to them.
+
 ### What the enterprise version does differently
 
 - Every statement is written for MySQL, one repository at a time (`database/repositories/mysql`); nothing translates SQLite statements.
