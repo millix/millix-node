@@ -3,11 +3,6 @@
 // through the transaction repository's methods the pages call. Run on the
 // Starlink mini through ~/keel/rig/node-mysql.sh wallet, which sets
 // MILLIX_DATABASE_*.
-//
-// The repository sends these reads through _allRows, which on MySQL has no
-// form of its own yet (it calls the pool's all, which refuses): this test
-// plants one that sends the same statement by the pool's query, and takes it
-// away after.
 // babel and the test configuration, also when run with plain node --test
 require('../setup');
 const {test, before, after} = require('node:test');
@@ -27,7 +22,6 @@ const SHARD_ZERO = {name: 'transaction', shard: 'shard_zero'};
 const METADATA   = 'Adl87cz8kC190Nqc';
 
 let made, busyAddress, dateMiddle, createMiddle, attributeIDs;
-const hadAllRows = Object.prototype.hasOwnProperty.call(TransactionMysql.prototype, '_allRows');
 
 // WALLET_SUMMARY is a statement, not a function: ledger-read.js chooses it
 // once, when it loads, by the engine the node starts with. This process
@@ -71,11 +65,6 @@ before(async() => {
         enumerable  : true,
         get         : () => config.DATABASE_ENGINE === 'mysql' ? ledgerReadMysql.WALLET_SUMMARY : summarySqlite
     });
-    if (!hadAllRows) {
-        TransactionMysql.prototype._allRows = function(sql, parameters) {
-            return this.database.query(sql, parameters);
-        };
-    }
     TransactionSqlite.prototype.selfTestPlantThen = async function(plants, method, ...args) {
         for (const [sql, parameters] of plants) {
             await new Promise((resolve, reject) => this.database.run(sql, parameters, err => err ? reject(err) : resolve()));
@@ -103,9 +92,6 @@ before(async() => {
 
 after(() => {
     Object.defineProperty(ledgerRead, 'WALLET_SUMMARY', summaryExport);
-    if (!hadAllRows) {
-        delete TransactionMysql.prototype._allRows;
-    }
     delete TransactionSqlite.prototype.selfTestPlantThen;
     delete TransactionMysql.prototype.selfTestPlantThen;
 });
