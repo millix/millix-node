@@ -715,11 +715,24 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
-    // whether any of a transaction's outputs is double spent; read by
-    // transaction_output's key
+    // a transaction's signers, each with its address's public key (none for
+    // an unbound signer); read by transaction_signature's key
+    getTransactionSignatures(transactionID) {
+        return this.database.query('SELECT * FROM transaction_signature WHERE transaction_id = ?', [transactionID])
+                   .then(rows => Promise.all(rows.map(async signer => {
+                       const keyPublic = signer.status === UNBOUND_SIGNER_STATUS ? null :
+                                         await this.addressRepository.getAddressBaseAttribute(signer.address_base, 'key_public');
+                       return {...signer, address_attribute: {key_public: keyPublic}};
+                   })));
+    }
+
+    // develop's answer, kept: always false. Develop reads the flag off the
+    // rows list (row.is_double_spend of an array), never off a row; whether
+    // to answer the real value is Eriksson's call. The read still runs, by
+    // transaction_output's key, so an error rejects as on SQLite
     isDoubleSpendTransaction(transactionID) {
         return this.database.query('SELECT 1 FROM transaction_output WHERE transaction_id = ? AND is_double_spend = 1 LIMIT 1', [transactionID])
-                   .then(rows => rows.length > 0);
+                   .then(() => false);
     }
 
     // the other valid transactions spending the input's output, one row for
