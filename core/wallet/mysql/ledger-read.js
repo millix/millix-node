@@ -123,3 +123,48 @@ export function nodeTransactionCountQuery({dateBegin, dateEnd}) {
         parameters
     };
 }
+
+/**
+ * get_wallet_summary, per shard: a wallet's valid transactions taken whole.
+ * One that spends none of the wallet's outputs is money received from others
+ * (every output to it, a proxy fee included); one that spends them paid
+ * others what went to other keys (its change left out) and the fee; one that
+ * paid no one else is the wallet's own move. The output and input counts are
+ * the outputs paid to the wallet (fee outputs left out) and the transactions
+ * spending from it. Every amount is summed from the outputs when read.
+ *
+ * The key is given once (the repository sends [keyIdentifier]) and joined
+ * in as a one-row table. The wallet's transactions are found from its
+ * outputs and inputs by their key indexes; each transaction's outputs are
+ * then read once, by its primary key, and summed in one pass (where SQLite
+ * reads them five times, once per sum).
+ */
+export const WALLET_SUMMARY = `WITH k AS (SELECT CAST(? AS CHAR(34)) AS id),
+wallet AS (
+    SELECT o.transaction_id FROM k JOIN transaction_output o ON o.address_key_identifier = k.id WHERE o.status <> 3
+    UNION SELECT i.transaction_id FROM k JOIN transaction_input i ON i.address_key_identifier = k.id WHERE i.status <> 3
+), wallet_row AS (
+    SELECT t.transaction_id, t.transaction_date,
+        SUM(CASE WHEN o.address_key_identifier = k.id THEN o.amount ELSE 0 END) AS to_wallet,
+        SUM(CASE WHEN o.address_key_identifier = k.id AND o.output_position >= 0 THEN o.amount ELSE 0 END) AS to_wallet_paid,
+        MAX(CASE WHEN o.address_key_identifier = k.id AND o.output_position >= 0 THEN 1 ELSE 0 END) AS has_output,
+        SUM(CASE WHEN o.address_key_identifier <> k.id AND o.output_position >= 0 THEN o.amount ELSE 0 END) AS to_others,
+        SUM(CASE WHEN o.address_key_identifier <> k.id AND o.output_position < 0 THEN o.amount ELSE 0 END) AS fee,
+        EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = t.transaction_id AND i.address_key_identifier = k.id) AS spends
+    FROM k JOIN wallet w JOIN \`transaction\` t ON t.transaction_id = w.transaction_id
+    LEFT JOIN transaction_output o ON o.transaction_id = t.transaction_id
+    WHERE t.status <> 3
+    GROUP BY k.id, t.transaction_id, t.transaction_date
+)
+SELECT COUNT(*) AS transaction_count,
+    COALESCE(SUM(CASE WHEN spends AND to_others = 0 THEN 1 ELSE 0 END), 0) AS transaction_own_count,
+    MAX(transaction_date) AS transaction_date_last,
+    COALESCE(SUM(CASE WHEN NOT spends THEN to_wallet ELSE 0 END), 0) AS amount_received,
+    COALESCE(SUM(CASE WHEN NOT spends AND to_wallet > 0 THEN 1 ELSE 0 END), 0) AS transaction_received_count,
+    COALESCE(SUM(CASE WHEN spends AND to_others > 0 THEN to_others ELSE 0 END), 0) AS amount_paid,
+    COALESCE(SUM(CASE WHEN spends AND to_others > 0 THEN 1 ELSE 0 END), 0) AS transaction_paid_count,
+    COALESCE(SUM(CASE WHEN spends THEN fee ELSE 0 END), 0) AS amount_fee,
+    COALESCE(SUM(has_output), 0) AS transaction_output_count,
+    COALESCE(SUM(to_wallet_paid), 0) AS amount_output,
+    COALESCE(SUM(spends), 0) AS transaction_input_count
+FROM wallet_row`;

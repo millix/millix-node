@@ -16,7 +16,10 @@ const sqlite3        = require('sqlite3');
 require('../../database/database');
 const TransactionSqlite = require('../../database/repositories/transaction').default;
 const TransactionMysql  = require('../../database/repositories/mysql/transaction').default;
-const {PAID_ORDER, parseListOrder} = require('../../core/wallet/ledger-read');
+const ledgerRead      = require('../../core/wallet/ledger-read');
+const ledgerReadMysql = require('../../core/wallet/mysql/ledger-read');
+const config          = require('../../core/config/config').default;
+const {PAID_ORDER, parseListOrder} = ledgerRead;
 const {equal, fixture} = require('./equal');
 
 // the fixture's wallets hold their outputs in shard zero (the main database)
@@ -25,6 +28,13 @@ const METADATA   = 'Adl87cz8kC190Nqc';
 
 let made, busyAddress, dateMiddle, createMiddle, attributeIDs;
 const hadAllRows = Object.prototype.hasOwnProperty.call(TransactionMysql.prototype, '_allRows');
+
+// WALLET_SUMMARY is a statement, not a function: ledger-read.js chooses it
+// once, when it loads, by the engine the node starts with. This process
+// loaded it on SQLite and then switches engines, so each engine is given the
+// statement a node started on it would have loaded
+const summarySqlite = ledgerRead.WALLET_SUMMARY;
+const summaryExport = Object.getOwnPropertyDescriptor(ledgerRead, 'WALLET_SUMMARY');
 
 function sqliteGet(file, sql, parameters = []) {
     return new Promise((resolve, reject) => {
@@ -55,6 +65,12 @@ before(async() => {
         'SELECT DISTINCT transaction_id FROM transaction_output WHERE address_key_identifier = ? ORDER BY transaction_id LIMIT 6',
         [made.ledger.busyWallet])).map(row => row.transaction_id);
 
+    assert.notStrictEqual(summarySqlite, ledgerReadMysql.WALLET_SUMMARY, 'ledger-read.js loaded on SQLite');
+    Object.defineProperty(ledgerRead, 'WALLET_SUMMARY', {
+        configurable: true,
+        enumerable  : true,
+        get         : () => config.DATABASE_ENGINE === 'mysql' ? ledgerReadMysql.WALLET_SUMMARY : summarySqlite
+    });
     if (!hadAllRows) {
         TransactionMysql.prototype._allRows = function(sql, parameters) {
             return this.database.query(sql, parameters);
@@ -86,6 +102,7 @@ before(async() => {
 });
 
 after(() => {
+    Object.defineProperty(ledgerRead, 'WALLET_SUMMARY', summaryExport);
     if (!hadAllRows) {
         delete TransactionMysql.prototype._allRows;
     }
@@ -160,4 +177,20 @@ test('nodeTransactionCountQuery: list_node_transaction_count', async(t) => {
         }
     }
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listNodeTransactionCount', {dateBegin: 4102444800}), []);
+});
+
+test('WALLET_SUMMARY: get_wallet_summary', async(t) => {
+    // a quiet wallet: the one paid least in shard zero
+    const quiet = (await sqliteGet(made.sqlite.main,
+        'SELECT address_key_identifier AS k FROM transaction_output WHERE output_position >= 0 GROUP BY address_key_identifier ORDER BY COUNT(*), address_key_identifier LIMIT 1')).k;
+    for (const key of [made.ledger.busyWallet, quiet]) {
+        const zero   = await equal(SHARD_ZERO, 'getWalletSummary', key);
+        const ledger = await equal('transaction', 'getWalletSummary', key);
+        t.diagnostic(`${key}: shard zero ${JSON.stringify(zero)}; the ledger's shard ${ledger.transaction_count} transactions`);
+        assert.ok(zero.transaction_count > 0 && Number(zero.amount_output) > 0);
+    }
+    const busy = await equal(SHARD_ZERO, 'getWalletSummary', made.ledger.busyWallet);
+    assert.ok(busy.transaction_paid_count > 0 && busy.transaction_received_count > 0 && Number(busy.amount_fee) > 0);
+    const none = await equal(SHARD_ZERO, 'getWalletSummary', 'no-such-wallet');
+    assert.strictEqual(none.transaction_count, 0);
 });
