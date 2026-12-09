@@ -556,3 +556,10 @@ test('getFreeOutput', async(t) => {
     assert.ok(free.length > 0 && free.every(row => !('row_cursor' in row)));
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getFreeOutput', 'no-such-wallet'), []);
 });
+
+test('countWalletFreeOutput', async(t) => {
+    const count = await equal(SHARD_ZERO, 'countWalletFreeOutput', made.ledger.busyWallet);
+    t.diagnostic(`busy wallet's free outputs counted: ${count}`);
+    assert.ok(count > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'countWalletFreeOutput', 'no-such-wallet'), 0);
+});

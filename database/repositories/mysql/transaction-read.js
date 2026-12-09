@@ -792,6 +792,19 @@ export default Base => class TransactionReadMysql extends Base {
         ).catch(() => undefined);
     }
 
+    // how many outputs getFreeOutput answers, counted; by
+    // transaction_output_wallet_balance and the transaction's key
+    countWalletFreeOutput(addressKeyIdentifier) {
+        return this.database.query(
+            'SELECT COUNT(1) AS count FROM transaction_output ' +
+            'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
+            'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
+            'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
+            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE}`,
+            [addressKeyIdentifier, Math.floor(ntp.now().getTime() / 1000), ...addressExclusions()]
+        ).then(([row]) => amountOf(row.count));
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
