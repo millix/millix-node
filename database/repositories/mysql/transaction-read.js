@@ -664,6 +664,34 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // the first input matching a where (whereOf), in the order SQLite keeps
+    // them (row_cursor); read by the key (transaction_id, input_position)
+    getTransactionInput(where) {
+        const filter = whereOf(where);
+        return this.database.query(
+            `SELECT ${INPUT_COLUMNS.join(', ')} FROM transaction_input${filter.sql} ORDER BY row_cursor LIMIT 1`,
+            filter.parameters
+        ).then(([row]) => row);
+    }
+
+    // the first output matching a where (whereOf), with its transaction's
+    // date, in the order SQLite keeps them (row_cursor); read by the keys
+    getTransactionOutput(where) {
+        const filter = whereOf(where);
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date ` +
+            'FROM transaction_output INNER JOIN `transaction` ON transaction_output.transaction_id = `transaction`.transaction_id' +
+            filter.sql + ' ORDER BY transaction_output.row_cursor LIMIT 1',
+            filter.parameters
+        ).then(([row]) => row);
+    }
+
+    // read by the key
+    isTransactionStable(transactionID) {
+        return this.database.query('SELECT transaction_id FROM `transaction` WHERE transaction_id = ? AND is_stable = 1', [transactionID])
+                   .then(rows => rows.length > 0);
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

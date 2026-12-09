@@ -465,3 +465,31 @@ test('listWalletTransactionOutputNotSpent', async(t) => {
     assert.ok(rows.every(row => !('row_cursor' in row)));
     assert.deepStrictEqual(await equal('transaction', 'listWalletTransactionOutputNotSpent', 'no-such-wallet'), []);
 });
+
+test('getTransactionInput', async(t) => {
+    const [transactionID] = await spentIn();
+    const first  = await equal(SHARD_ZERO, 'getTransactionInput', {transaction_id: transactionID, input_position: 0});
+    const shard  = await equal(SHARD_ZERO, 'getTransactionInput', {transaction_id: transactionID, input_position: 0, shard_id: first.shard_id});
+    t.diagnostic(`input 0 of ${transactionID}: ${first.output_transaction_id}:${first.output_position}`);
+    assert.deepStrictEqual(shard, first);
+    assert.ok(!('row_cursor' in first));
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionInput', {transaction_id: 'no-such-transaction', input_position: 0}), undefined);
+});
+
+test('getTransactionOutput', async(t) => {
+    const [transactionID] = await spentIn();
+    const first  = await equal(SHARD_ZERO, 'getTransactionOutput', {'`transaction`.transaction_id': transactionID, 'output_position': 0});
+    const shard  = await equal(SHARD_ZERO, 'getTransactionOutput', {'`transaction`.transaction_id': transactionID, 'output_position': 0, '`transaction`.shard_id': first.shard_id});
+    const own    = await equal(SHARD_ZERO, 'getTransactionOutput', {'`transaction`.transaction_id': transactionID, 'address_key_identifier': made.ledger.busyWallet, 'output_position!': -1});
+    t.diagnostic(`output 0 of ${transactionID}: ${first.amount} on ${first.transaction_date}; the busy wallet's: ${own && own.output_position}`);
+    assert.deepStrictEqual(shard, first);
+    assert.ok(own && !('row_cursor' in own));
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionOutput', {'`transaction`.transaction_id': 'no-such-transaction', 'output_position': 0}), undefined);
+});
+
+test('isTransactionStable', async(t) => {
+    const [transactionID] = await spentIn();
+    assert.strictEqual(await equal(SHARD_ZERO, 'isTransactionStable', transactionID), true);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', [['UPDATE `transaction` SET is_stable = 0 WHERE transaction_id = ?', [transactionID]]], 'isTransactionStable', transactionID), false);
+    assert.strictEqual(await equal(SHARD_ZERO, 'isTransactionStable', 'no-such-transaction'), false);
+});
