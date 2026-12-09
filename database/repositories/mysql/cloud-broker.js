@@ -44,4 +44,26 @@ export default class CloudBrokerMysql extends CloudBroker {
         return this.database.query('SELECT * FROM cloud_broker_certificate WHERE certificate_id = ?', [certificateID])
                    .then(rows => this._parseCertificate(rows[0]));
     }
+
+    // by the unique key on funding_transaction_id
+    getCertificateByFundingTransaction(fundingTransactionID) {
+        return this.database.query('SELECT * FROM cloud_broker_certificate WHERE funding_transaction_id = ?', [fundingTransactionID])
+                   .then(rows => this._parseCertificate(rows[0]));
+    }
+
+    // the count moves forward only (by the primary key)
+    updatePieceIssuedCount(certificateID, pieceIssuedCount) {
+        return this.database.query('UPDATE cloud_broker_certificate SET piece_issued_count = GREATEST(piece_issued_count, ?) WHERE certificate_id = ?', [
+            pieceIssuedCount,
+            certificateID
+        ]).then(() => undefined);
+    }
+
+    // by the primary key (certificate_id, address_key_identifier)
+    getReceipt(certificateID, addressKeyIdentifier) {
+        return this.database.query('SELECT * FROM cloud_broker_receipt WHERE certificate_id = ? AND address_key_identifier = ?', [
+            certificateID,
+            addressKeyIdentifier
+        ]).then(rows => rows[0]);
+    }
 }
