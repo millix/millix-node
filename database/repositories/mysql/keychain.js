@@ -2,6 +2,7 @@
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
 import walletUtils from '../../../core/wallet/wallet-utils';
+import {Database} from '../../database';
 import Keychain from '../keychain';
 
 // a keychain address with its attributes, a row per attribute
@@ -114,6 +115,19 @@ export default class KeychainMysql extends Keychain {
                                     LEFT JOIN address_attribute AS at ON at.address_base = k.address_base
                                     LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id
                                     WHERE k.wallet_id = ?`, [walletID])
+                   .then(rows => this._processAddressList(rows));
+    }
+
+    listWalletAddresses(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery(`SELECT ka.address, ka.address_base, ka.address_version, ka.address_key_identifier, k.wallet_id, k.address_position, k.is_change, ka.status, ka.create_date,
+                                              atp.attribute_type, at.value AS attribute_value, at.status AS attribute_status
+                                       FROM keychain AS k INNER JOIN keychain_address AS ka ON k.address_base = ka.address_base
+                                       LEFT JOIN address_attribute AS at ON at.address_base = k.address_base
+                                       LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id`, where, 'ka.' + orderBy, limit);
+        return this.database.query(sql, parameters)
                    .then(rows => this._processAddressList(rows));
     }
 }

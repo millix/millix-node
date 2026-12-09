@@ -256,3 +256,27 @@ test('getWalletAddresses reads a wallet\'s addresses with their attributes', asy
     assert.strictEqual(answers[2].length, 2);
     assert.deepStrictEqual(answers[3], []);
 });
+
+// two addresses of the test wallet, planted with their own dates
+const TWO_PLANTED = {
+    keychain        : [
+        {wallet_id: WALLET, is_change: 0, address_position: 0, address_base: first.base, status: 1},
+        {wallet_id: WALLET, is_change: 1, address_position: 4, address_base: second.base, status: 0}
+    ],
+    keychain_address: [
+        {address: `${first.base}0a0${first.base}`, address_base: first.base, address_version: '0a0', address_key_identifier: first.base, status: 1},
+        {address: `${second.base}0a0${second.base}`, address_base: second.base, address_version: '0a0', address_key_identifier: second.base, status: 0}
+    ],
+    address_attribute: [{address_base: first.base, address_attribute_type_id: KEY_TYPE, value: first.key, status: 1}]
+};
+
+test('listWalletAddresses lists a wallet\'s active addresses as the api asks', async() => {
+    const answers = await equal('keychain', 'selfTestRun', TWO_PLANTED, [
+        ['listWalletAddresses', [{address_key_identifier: undefined, wallet_id: WALLET, is_change: undefined, 'ka.status': 1}, 'create_date desc', 1000]],
+        ['listWalletAddresses', [{address_key_identifier: second.base, wallet_id: undefined, is_change: 1, 'ka.status': 1}, 'create_date desc', 1000]],
+        ['listWalletAddresses', [{wallet_id: WALLET}, 'address_base', 1]]
+    ]);
+    assert.deepStrictEqual(answers[0].map(address => [address.address_base, address.address_attribute]), [[first.base, {key_public: first.key}]]);
+    assert.deepStrictEqual(answers[1], []);
+    assert.strictEqual(answers[2].length, 1);
+});
