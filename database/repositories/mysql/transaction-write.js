@@ -7,6 +7,7 @@ import ntp from '../../../core/ntp';
 import eventBus from '../../../core/event-bus';
 import config from '../../../core/config/config';
 import console from '../../../core/console';
+import wallet from '../../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 import database from '../../database';
 import ledgerLock from '../../mysql/ledger-lock';
@@ -567,5 +568,26 @@ export default Base => class TransactionWriteMysql extends Base {
             return;
         }
         await this.database.call('transaction_timeout_transaction', [transactionID, Math.floor(Date.now() / 1000)]);
+    }
+
+    async expireTransactionsOnShard(expireTime, addressKeyIdentifierList) {
+        const notify = !!config.EXTERNAL_API_NOTIFICATION;
+        let walletTransactionList;
+        try {
+            [walletTransactionList] = await this.database.call('transaction_expire_transactions_on_shard', [
+                expireTime,
+                JSON.stringify(addressKeyIdentifierList),
+                notify ? 1 : 0
+            ]);
+        }
+        catch (err) {
+            console.log('[Database] Failed updating transactions to expired. [message] ', err);
+            throw err;
+        }
+        // SQLite notifies before it writes status 2; the procedure answers the
+        // same rows before its writes, all in one call
+        if (notify) {
+            _.each(walletTransactionList, transaction => wallet.notifyExternalAPI(transaction, 'transaction_hibernate'));
+        }
     }
 };

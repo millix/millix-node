@@ -15,6 +15,7 @@ const database              = require('../../database/database').default;
 const ntp                   = require('../../core/ntp').default;
 const config                = require('../../core/config/config').default;
 const walletUtils           = require('../../core/wallet/wallet-utils').default;
+const wallet                = require('../../core/wallet/wallet').default;
 const {UNBOUND_SIGNER_STATUS} = require('../../core/wallet/wallet-utils');
 const TransactionSqlite     = require('../../database/repositories/transaction').default;
 const TransactionMysql      = require('../../database/repositories/mysql/transaction').default;
@@ -25,7 +26,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall', 'testTimeoutSwitchedOn'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall', 'testTimeoutSwitchedOn', 'testNotified'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -456,6 +457,21 @@ before(async() => {
         await this.database.call('transaction_timeout_transaction', [transactionID, now]);
         return timeoutRows(sql => this.database.query(sql), transactionID);
     };
+    // the notifications sent so far, emptied: equal on both engines (equal()
+    // compares the rows testCalls answers; these are checked here instead)
+    const notifiedBy = {};
+    for (const [engine, prototype] of [['sqlite', TransactionSqlite.prototype], ['mysql', TransactionMysql.prototype]]) {
+        prototype.testNotified = async function(list) {
+            notifiedBy[engine] = [...list].sort();
+            list.length        = 0;
+            if (notifiedBy.sqlite && notifiedBy.mysql) {
+                assert.deepStrictEqual(notifiedBy.mysql, notifiedBy.sqlite, 'expireTransactionsOnShard notifies differently on MySQL');
+                TransactionMysql.prototype.testNotified.compared = notifiedBy.mysql.length;
+                delete notifiedBy.sqlite;
+                delete notifiedBy.mysql;
+            }
+        };
+    }
     TransactionSqlite.prototype.testCall = async function() {
     };
     TransactionMysql.prototype.testCall  = async function(procedure, args) {
@@ -815,9 +831,31 @@ test('timeoutTransaction sends nothing while switched off, as on develop; transa
     assert.ok(['transaction_signature', 'transaction_input', 'transaction_output'].every(table => rows[table].every(r => r.transaction_id !== transactionID)));
 });
 
-test('transaction_expire_transactions_on_shard runs on a copy of the fixture without an error', async() => {
+test('expireTransactionsOnShard sends one CALL and leaves the same rows as on SQLite, notifying the same transactions', async(t) => {
+    // the wallet's keys: 3 of the fixture's; the date by which the first 200 transactions are expired
     const [{keys}] = await readFixture('SELECT json_group_array(address_key_identifier) AS keys FROM (SELECT DISTINCT address_key_identifier FROM transaction_output ORDER BY address_key_identifier LIMIT 3)');
-    // the procedure alone on MySQL; nothing on SQLite
-    await equal('transaction', 'testCall', 'transaction_expire_transactions_on_shard', [1735700000, keys]);
-    await equal('transaction', 'testCall', 'transaction_expire_transactions_on_shard', [1735700000, '[]']);
+    const [{date}] = await readFixture('SELECT transaction_date AS date FROM `transaction` ORDER BY transaction_date LIMIT 1 OFFSET 199');
+    const tables   = ['transaction', 'transaction_input', 'transaction_output'];
+    const call     = ['CALL `transaction_expire_transactions_on_shard`(?, ?, ?)'];
+    const notified = [];
+    t.mock.method(wallet, 'notifyExternalAPI', (transaction, status) => notified.push(`${transaction.transaction_id} ${status}`));
+    const notifying = config.EXTERNAL_API_NOTIFICATION;
+    try {
+        for (const notify of [false, true]) {
+            config.EXTERNAL_API_NOTIFICATION = notify;
+            notified.length = 0;
+            const rows      = await equalCalls([['expireTransactionsOnShard', [date, JSON.parse(keys)]], ['testNotified', [notified]]], tables, call);
+            const expired   = rows.transaction.filter(row => row.status === 2).length;
+            const sent      = TransactionMysql.prototype.testNotified.compared;
+            t.diagnostic(`expired by ${date}${notify ? ` with notification (${sent} notified)` : ''}: ${expired} transactions, ${rows.transaction_output.filter(row => row.status === 2).length} outputs; equal on both engines`);
+            assert.ok(expired > 0 && expired <= 1000);
+            assert.ok(notify ? sent > 0 : sent === 0);
+        }
+        // no keys: no error, as SQLite's IN () is none
+        config.EXTERNAL_API_NOTIFICATION = false;
+        await equalCalls([['expireTransactionsOnShard', [date, []]]], tables, call);
+    }
+    finally {
+        config.EXTERNAL_API_NOTIFICATION = notifying;
+    }
 });

@@ -620,8 +620,11 @@ END$$
 -- before p_expire_time, none with an unstable output of the wallet's keys
 -- (p_address_key_identifiers, a JSON array) nor an input of those keys while it
 -- has an unstable output, set to status 2 with their inputs and outputs, in
--- one transaction. SQLite's temporary table becomes a JSON list read once
-CREATE PROCEDURE transaction_expire_transactions_on_shard(IN p_expire_time BIGINT, IN p_address_key_identifiers JSON)
+-- one transaction. SQLite's temporary table becomes a JSON list read once.
+-- With p_notify (EXTERNAL_API_NOTIFICATION) it first answers the expired
+-- transactions with an output of those keys, not of a version with b, one row
+-- per output, for the node to notify (transaction_hibernate); else no rows
+CREATE PROCEDURE transaction_expire_transactions_on_shard(IN p_expire_time BIGINT, IN p_address_key_identifiers JSON, IN p_notify TINYINT)
 BEGIN
     DECLARE v_expired JSON;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
@@ -645,6 +648,13 @@ BEGIN
           )
         LIMIT 1000
     ) expired;
+    SELECT o.transaction_id
+    FROM JSON_TABLE(v_expired, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS e
+    INNER JOIN `transaction` t ON t.transaction_id = e.transaction_id
+    INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id
+    WHERE p_notify = 1
+      AND o.address_key_identifier IN (SELECT kn.address_key_identifier FROM JSON_TABLE(p_address_key_identifiers, '$[*]' COLUMNS (address_key_identifier VARCHAR(34) COLLATE utf8mb4_0900_bin PATH '$')) AS kn)
+      AND t.`version` NOT LIKE '%b%';
     UPDATE transaction_output o
     INNER JOIN JSON_TABLE(v_expired, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS e ON e.transaction_id = o.transaction_id
     SET o.status = 2;
