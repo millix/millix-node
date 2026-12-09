@@ -2,4 +2,85 @@
 // each one exported here, by the same name, takes the place of the SQLite
 // one in core/wallet/ledger-read.js; one not written yet stays SQLite's, and the
 // pool refuses it.
-export {};
+
+// normalization 'transaction_output_metadata' (core/wallet/ledger-read.js)
+const METADATA_ATTRIBUTE_TYPE_ID = 'Adl87cz8kC190Nqc';
+
+// the first input of a transaction (who sent it), joined to each row: one
+// read along transaction_input's primary key (transaction_id,
+// input_position). A LATERAL join, not two subqueries in the SELECT list, so
+// the page's outer SELECT is merged into the read and only the page's rows
+// are made.
+const FIRST_INPUT = transactionID => `LEFT JOIN LATERAL (SELECT i.address, i.address_key_identifier FROM transaction_input i WHERE i.transaction_id = ${transactionID} ORDER BY i.input_position LIMIT 1) s ON TRUE`;
+
+/**
+ * list_transaction_output_paid: the outputs paid to a key identifier
+ * (optionally one address of it), each with its transaction's dates, its
+ * first input's address and key identifier and the data the transaction
+ * carries as stored (null when none). invalid transactions are left out.
+ * The outputs are read by index transaction_output_paid
+ * (address_key_identifier, address, output_position); each one's
+ * transaction, data and first input by their primary keys. {columns}, ORDER BY and LIMIT are the page code's.
+ */
+export function outputPaidQuery({key, address, dateBegin, createDateBegin, contains, includeFee = true, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID}) {
+    // in the order the ? stand in the statement: the data's type (in the
+    // join), then the WHERE
+    const parameters = [attributeTypeID, key];
+    const where      = ['o.address_key_identifier = ?', 't.status <> 3'];
+    if (address) {
+        parameters.push(address);
+        where.push('o.address = ?');
+    }
+    if (dateBegin !== undefined && dateBegin !== null) {
+        parameters.push(dateBegin);
+        where.push('t.transaction_date >= ?');
+    }
+    if (createDateBegin !== undefined && createDateBegin !== null) {
+        parameters.push(createDateBegin);
+        where.push('t.create_date >= ?');
+    }
+    if (contains) {
+        parameters.push(contains);
+        where.push('INSTR(a.`value`, ?) > 0');
+    }
+    if (!includeFee) {
+        where.push('o.output_position >= 0');
+    }
+    return {
+        sql: `SELECT {columns} FROM (SELECT o.transaction_id, o.shard_id, o.output_position, o.address, o.address_key_identifier, o.amount, o.is_stable, o.is_spent,
+                t.transaction_date, t.create_date AS transaction_create_date,
+                s.address AS address_sender, s.address_key_identifier AS address_key_identifier_sender,
+                a.\`value\` AS attribute_value
+            FROM transaction_output o JOIN \`transaction\` t ON t.transaction_id = o.transaction_id
+            LEFT JOIN transaction_output_attribute a ON a.transaction_id = o.transaction_id AND a.attribute_type_id = ?
+            ${FIRST_INPUT('o.transaction_id')}
+            WHERE ${where.join(' AND ')}) AS paid`,
+        parameters
+    };
+}
+
+/**
+ * list_transaction_output_attribute_window: the data rows of one shard
+ * between two cursors (row_cursor, which stands for SQLite's rowid),
+ * optionally only those whose value contains a text, each with its
+ * transaction's date and its first input's address and key identifier. The
+ * rows are read along row_cursor's unique index; each one's transaction and
+ * first input by their primary keys.
+ */
+export function attributeWindowQuery({cursorBegin, cursorEnd, contains, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID, desc, limit}) {
+    const parameters = [cursorBegin, cursorEnd, attributeTypeID];
+    const where      = ['a.row_cursor > ?', 'a.row_cursor <= ?', 'a.attribute_type_id = ?'];
+    if (contains) {
+        parameters.push(contains);
+        where.push('INSTR(a.`value`, ?) > 0');
+    }
+    parameters.push(Number(limit));
+    return {
+        sql: `SELECT a.row_cursor AS \`cursor\`, a.transaction_id, a.\`value\` AS attribute_value, t.transaction_date,
+                s.address AS address_sender, s.address_key_identifier AS address_key_identifier_sender
+            FROM transaction_output_attribute a JOIN \`transaction\` t ON t.transaction_id = a.transaction_id
+            ${FIRST_INPUT('a.transaction_id')}
+            WHERE ${where.join(' AND ')} ORDER BY a.row_cursor ${desc ? 'DESC' : 'ASC'} LIMIT ?`,
+        parameters
+    };
+}

@@ -1,0 +1,144 @@
+// The wallet pages' reads written for MySQL (core/wallet/mysql/ledger-read.js,
+// core/wallet/mysql/wallet-page.js) answer as SQLite's do, on the fixture,
+// through the transaction repository's methods the pages call. Run on the
+// Starlink mini through ~/keel/rig/node-mysql.sh wallet, which sets
+// MILLIX_DATABASE_*.
+//
+// The repository sends these reads through _allRows, which on MySQL has no
+// form of its own yet (it calls the pool's all, which refuses): this test
+// plants one that sends the same statement by the pool's query, and takes it
+// away after.
+// babel and the test configuration, also when run with plain node --test
+require('../setup');
+const {test, before, after} = require('node:test');
+const assert         = require('node:assert');
+const sqlite3        = require('sqlite3');
+require('../../database/database');
+const TransactionSqlite = require('../../database/repositories/transaction').default;
+const TransactionMysql  = require('../../database/repositories/mysql/transaction').default;
+const {PAID_ORDER, parseListOrder} = require('../../core/wallet/ledger-read');
+const {equal, fixture} = require('./equal');
+
+// the fixture's wallets hold their outputs in shard zero (the main database)
+const SHARD_ZERO = {name: 'transaction', shard: 'shard_zero'};
+const METADATA   = 'Adl87cz8kC190Nqc';
+
+let made, busyAddress, dateMiddle, createMiddle, attributeIDs;
+const hadAllRows = Object.prototype.hasOwnProperty.call(TransactionMysql.prototype, '_allRows');
+
+function sqliteGet(file, sql, parameters = []) {
+    return new Promise((resolve, reject) => {
+        const database = new sqlite3.Database(file, sqlite3.OPEN_READONLY);
+        database.get(sql, parameters, (err, row) => database.close(() => err ? reject(err) : resolve(row)));
+    });
+}
+
+function sqliteAll(file, sql, parameters = []) {
+    return new Promise((resolve, reject) => {
+        const database = new sqlite3.Database(file, sqlite3.OPEN_READONLY);
+        database.all(sql, parameters, (err, rows) => database.close(() => err ? reject(err) : resolve(rows)));
+    });
+}
+
+before(async() => {
+    made         = await fixture();
+    busyAddress  = (await sqliteGet(made.sqlite.main,
+        'SELECT address FROM transaction_output WHERE address_key_identifier = ? GROUP BY address ORDER BY COUNT(*) DESC, address LIMIT 1',
+        [made.ledger.busyWallet])).address;
+    const middle = await sqliteGet(made.sqlite.main,
+        'SELECT (MIN(t.transaction_date) + MAX(t.transaction_date)) / 2 AS date_middle, (MIN(t.create_date) + MAX(t.create_date)) / 2 AS create_middle FROM transaction_output o JOIN `transaction` t ON t.transaction_id = o.transaction_id WHERE o.address_key_identifier = ?',
+        [made.ledger.busyWallet]);
+    dateMiddle   = middle.date_middle;
+    createMiddle = middle.create_middle;
+    // transactions paying the busy wallet, to carry planted data
+    attributeIDs = (await sqliteAll(made.sqlite.main,
+        'SELECT DISTINCT transaction_id FROM transaction_output WHERE address_key_identifier = ? ORDER BY transaction_id LIMIT 6',
+        [made.ledger.busyWallet])).map(row => row.transaction_id);
+
+    if (!hadAllRows) {
+        TransactionMysql.prototype._allRows = function(sql, parameters) {
+            return this.database.query(sql, parameters);
+        };
+    }
+    TransactionSqlite.prototype.selfTestPlantThen = async function(plants, method, ...args) {
+        for (const [sql, parameters] of plants) {
+            await new Promise((resolve, reject) => this.database.run(sql, parameters, err => err ? reject(err) : resolve()));
+        }
+        return this[method](...args);
+    };
+    // the planted statements are the test's, not the repository's: they are
+    // kept out of the log the explain check reads
+    TransactionMysql.prototype.selfTestPlantThen  = async function(plants, method, ...args) {
+        const log = process.env.MILLIX_SQL_LOG;
+        delete process.env.MILLIX_SQL_LOG;
+        try {
+            for (const [sql, parameters] of plants) {
+                await this.database.query(sql, parameters);
+            }
+        }
+        finally {
+            if (log) {
+                process.env.MILLIX_SQL_LOG = log;
+            }
+        }
+        return this[method](...args);
+    };
+});
+
+after(() => {
+    if (!hadAllRows) {
+        delete TransactionMysql.prototype._allRows;
+    }
+    delete TransactionSqlite.prototype.selfTestPlantThen;
+    delete TransactionMysql.prototype.selfTestPlantThen;
+});
+
+// data on some of the busy wallet's transactions (the fixture has none), the
+// same rows in the same order on both engines: SQLite's rowid and MySQL's
+// row_cursor count them alike
+const PLANT = 'INSERT INTO transaction_output_attribute (transaction_id, attribute_type_id, shard_id, value, status, create_date) VALUES (?, ?, ?, ?, 1, 1735689600)';
+
+function attributes() {
+    return attributeIDs.map((id, n) => [PLANT, [id, n === 5 ? 'planted0000000000000' : METADATA, 'shard', n % 2 ? `{"file_list":[],"note":"needle ${n}"}` : '{"file_list":[]}']]);
+}
+
+const order = orderBy => parseListOrder(PAID_ORDER.columns, PAID_ORDER.tail, orderBy);
+
+test('outputPaidQuery: list_transaction_output_paid', async(t) => {
+    const key   = made.ledger.busyWallet;
+    const total = await equal(SHARD_ZERO, 'countOutputPaid', {key});
+    const first = await equal(SHARD_ZERO, 'listOutputPaid', {key}, order('create_date asc'), 20);
+    const last  = await equal(SHARD_ZERO, 'listOutputPaid', {key}, order('transaction_date desc'), 20);
+    t.diagnostic(`busy wallet: ${total} outputs paid`);
+    assert.ok(total > 20 && first.length === 20 && last.length === 20);
+
+    // one address, dates from the middle, fee left out
+    const filter = {key, address: busyAddress, dateBegin: dateMiddle, createDateBegin: createMiddle, includeFee: false};
+    const some   = await equal(SHARD_ZERO, 'countOutputPaid', filter);
+    await equal(SHARD_ZERO, 'listOutputPaid', filter, order('transaction_date asc'), 50);
+    t.diagnostic(`${busyAddress} from the middle, no fee: ${some}`);
+    assert.ok(some > 0 && some < total);
+
+    // the data the transactions carry, and only those containing a text
+    const withData = await equal(SHARD_ZERO, 'selfTestPlantThen', attributes(), 'listOutputPaid', {key}, order('create_date asc'), 2000);
+    assert.ok(withData.some(row => row.attribute_value !== null));
+    const needle   = await equal(SHARD_ZERO, 'selfTestPlantThen', attributes(), 'listOutputPaid', {key, contains: 'needle'}, order('create_date desc'), 20);
+    t.diagnostic(`outputs whose data contains "needle": ${needle.length}`);
+    assert.ok(needle.length > 0 && needle.every(row => row.attribute_value.includes('needle')));
+
+    assert.strictEqual(await equal(SHARD_ZERO, 'countOutputPaid', {key: 'no-such-wallet'}), 0);
+});
+
+test('attributeWindowQuery: list_transaction_output_attribute_window', async(t) => {
+    const window = filter => equal(SHARD_ZERO, 'selfTestPlantThen', attributes(), 'listAttributeWindow', filter);
+    const all    = await window({cursorBegin: 0, cursorEnd: 100, limit: 100});
+    const back   = await window({cursorBegin: 1, cursorEnd: 5, desc: true, limit: 2});
+    const needle = await window({cursorBegin: 0, cursorEnd: 100, contains: 'needle', limit: 100});
+    const other  = await window({cursorBegin: 0, cursorEnd: 100, attributeTypeID: 'planted0000000000000', limit: 100});
+    t.diagnostic(`window: ${all.length} rows, ${back.length} back from 5, ${needle.length} with "needle", ${other.length} of the other type`);
+    assert.strictEqual(all.length, 5);
+    assert.deepStrictEqual(back.map(row => Number(row.cursor)), [5, 4]);
+    assert.strictEqual(needle.length, 2);
+    assert.strictEqual(other.length, 1);
+    assert.strictEqual((await equal('transaction', 'listAttributeWindow', {cursorBegin: 0, cursorEnd: 100, limit: 10})).length, 0);
+});
