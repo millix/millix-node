@@ -53,3 +53,7 @@ CREATE INDEX transaction_create_date ON `transaction` (create_date);
 CREATE INDEX transaction_date ON `transaction` (transaction_date);
 CREATE INDEX transaction_node_origin ON `transaction` (node_id_origin);
 CREATE INDEX transaction_node_proxy ON `transaction` (node_id_proxy);
+
+-- findUnstableTransaction: the unstable transactions oldest first (date, then
+-- id), their status and create_date filtered from the index
+CREATE INDEX transaction_unstable_by_date ON `transaction` (is_stable, transaction_date, transaction_id, status, create_date);

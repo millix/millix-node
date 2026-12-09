@@ -493,3 +493,21 @@ test('isTransactionStable', async(t) => {
     assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', [['UPDATE `transaction` SET is_stable = 0 WHERE transaction_id = ?', [transactionID]]], 'isTransactionStable', transactionID), false);
     assert.strictEqual(await equal(SHARD_ZERO, 'isTransactionStable', 'no-such-transaction'), false);
 });
+
+test('findUnstableTransaction', async(t) => {
+    // ten of the busy wallet's transactions made unstable, the oldest excluded
+    const transactionIDList = await spentIn();
+    const plants  = [[`UPDATE \`transaction\` SET is_stable = 0 WHERE transaction_id IN (${transactionIDList.map(() => '?').join(', ')})`, transactionIDList]];
+    const oldest  = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'findUnstableTransaction', [], true);
+    const next    = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'findUnstableTransaction', [oldest[0].transaction_id], true);
+    const fresh   = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'findUnstableTransaction', null, false);
+    t.diagnostic(`oldest unstable: ${oldest[0].transaction_id}, next ${next[0].transaction_id}; not expired: ${fresh.length}`);
+    assert.notStrictEqual(next[0].transaction_id, oldest[0].transaction_id);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'findUnstableTransaction', [], true), []);
+});
+
+test('isDoubleSpendTransaction', async(t) => {
+    const [transactionID] = await spentIn();
+    assert.strictEqual(await equal(SHARD_ZERO, 'isDoubleSpendTransaction', transactionID), false);
+    assert.strictEqual(await equal(SHARD_ZERO, 'isDoubleSpendTransaction', 'no-such-transaction'), false);
+});

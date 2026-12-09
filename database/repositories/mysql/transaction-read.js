@@ -5,6 +5,8 @@
 import config from '../../../core/config/config';
 import mutex from '../../../core/mutex';
 import console from '../../../core/console';
+import ntp from '../../../core/ntp';
+import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
 // (utf8mb4_0900_bin) would not, so the address filters name one that does
@@ -689,6 +691,33 @@ export default Base => class TransactionReadMysql extends Base {
     // read by the key
     isTransactionStable(transactionID) {
         return this.database.query('SELECT transaction_id FROM `transaction` WHERE transaction_id = ? AND is_stable = 1', [transactionID])
+                   .then(rows => rows.length > 0);
+    }
+
+    // the oldest unstable, not invalid transaction with outputs, made over 30
+    // seconds ago, not in the list given; unless hibernated ones are asked
+    // for, only those not yet expired or with an unbound signer
+    findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
+        const excluded   = excludeTransactionIDList || [];
+        const parameters = [Math.floor(Date.now() / 1000) - 30, ...excluded];
+        let expiration   = '';
+        if (!returnHibernatedTransactions) {
+            expiration = ' AND (t.transaction_date > ? OR EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id AND s.status = ?))';
+            parameters.push(Math.floor((ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000) / 1000), UNBOUND_SIGNER_STATUS);
+        }
+        return this.database.query(
+            'SELECT t.* FROM `transaction` t WHERE t.create_date < ? AND t.is_stable = 0 AND t.status <> 3 ' +
+            'AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)' +
+            (excluded.length ? ` AND t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
+            expiration + ' ORDER BY t.transaction_date, t.transaction_id LIMIT 1',
+            parameters
+        );
+    }
+
+    // whether any of a transaction's outputs is double spent; read by
+    // transaction_output's key
+    isDoubleSpendTransaction(transactionID) {
+        return this.database.query('SELECT 1 FROM transaction_output WHERE transaction_id = ? AND is_double_spend = 1 LIMIT 1', [transactionID])
                    .then(rows => rows.length > 0);
     }
 
