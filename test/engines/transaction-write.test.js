@@ -554,3 +554,24 @@ test('updateAllTransactionOutput leaves the same rows as on SQLite', async() => 
     rows = await sameAfter('transaction', 'updateAllTransactionOutput', [transactionID, null, null, null], ['transaction_output']);
     assert.ok(rows.transaction_output.filter(row => row.transaction_id === transactionID).every(row => row.is_spent === 0 && row.is_double_spend === 0 && row.is_stable === 0));
 });
+
+test('addTransaction leaves the same rows as on SQLite', async() => {
+    await fixture();
+    const shardID = made.ledger.shardID;
+    // every value given
+    let rows      = await sameAfter('transaction', 'addTransaction', ['testAddTransaction1', shardID, 'payload1', 1767225600, 'node1', 'proxy1', '0a0', 1767225660, 1767225720, 1767225780, 2, 1767225800], ['transaction']);
+    let added     = rows.transaction.find(row => row.transaction_id === 'testAddTransaction1');
+    assert.ok(added.is_parent === 1 && added.is_stable === 1 && added.is_timeout === 1 && added.status === 2);
+    // no dates, no status: the flags 0 and status 1
+    rows  = await sameAfter('transaction', 'addTransaction', ['testAddTransaction2', shardID, 'payload2', 1767225600, 'node1', null, '0a0', null, null, null, undefined, 1767225800], ['transaction']);
+    added = rows.transaction.find(row => row.transaction_id === 'testAddTransaction2');
+    assert.ok(added.is_parent === 0 && added.is_stable === 0 && added.is_timeout === 0 && added.status === 1 && added.node_id_proxy === null);
+});
+
+test('updateTransaction leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    // some values given, the rest left; no parent date: is_parent 0 (develop)
+    const rows          = await sameAfter('transaction', 'updateTransaction', [transactionID, null, 'payloadChanged', undefined, null, 'proxyChanged', undefined, null, 1767225720, undefined, 3, null], ['transaction']);
+    const updated       = rows.transaction.find(row => row.transaction_id === transactionID);
+    assert.ok(updated.payload_hash === 'payloadChanged' && updated.node_id_proxy === 'proxyChanged' && updated.stable_date === 1767225720 && updated.is_parent === 0 && updated.parent_date !== null && updated.status === 3);
+});

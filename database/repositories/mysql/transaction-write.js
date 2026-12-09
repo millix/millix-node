@@ -415,4 +415,58 @@ export default Base => class TransactionWriteMysql extends Base {
         return this.database.query(`UPDATE transaction_output SET ${set.join(', ')} WHERE transaction_id = ?`, parameters)
                    .then(() => undefined);
     }
+
+    /**
+     * a transaction's row; fails when the transaction is stored already
+     */
+    addTransaction(transactionID, shardID, payloadHash, transactionDate, nodeIDOrigin, nodeIDProxy, version, parentDate, stableDate, timeoutDate, status, createDate) {
+        if (!createDate) {
+            createDate = Math.floor(ntp.now().getTime() / 1000);
+        }
+        return this.database.query('INSERT INTO `transaction` (transaction_id, `version`, shard_id, payload_hash, transaction_date, node_id_origin, node_id_proxy, parent_date, is_parent, stable_date, is_stable, timeout_date, is_timeout, `status`, create_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+            transactionID,
+            version,
+            shardID,
+            payloadHash,
+            transactionDate,
+            nodeIDOrigin,
+            nodeIDProxy,
+            parentDate,
+            !!parentDate ? 1 : 0,
+            stableDate,
+            !!stableDate ? 1 : 0,
+            timeoutDate,
+            !!timeoutDate ? 1 : 0,
+            status !== undefined ? status : 1,
+            createDate
+        ]).then(() => console.log('[transaction] transaction added ' + transactionID));
+    }
+
+    /**
+     * a transaction's row takes each value given (null or undefined leaves
+     * one); its flags follow the dates given
+     */
+    updateTransaction(transactionID, shardID, payloadHash, transactionDate, nodeIDOrigin, nodeIDProxy, version, parentDate, stableDate, timeoutDate, status, createDate) {
+        return this.database.query('UPDATE `transaction` SET `version` = COALESCE(?, `version`), shard_id = COALESCE(?, shard_id), payload_hash = COALESCE(?, payload_hash), ' +
+                                   'transaction_date = COALESCE(?, transaction_date), node_id_origin = COALESCE(?, node_id_origin), node_id_proxy = COALESCE(?, node_id_proxy), ' +
+                                   'parent_date = COALESCE(?, parent_date), is_parent = COALESCE(?, is_parent), stable_date = COALESCE(?, stable_date), is_stable = COALESCE(?, is_stable), ' +
+                                   'timeout_date = COALESCE(?, timeout_date), is_timeout = COALESCE(?, is_timeout), `status` = COALESCE(?, `status`), create_date = COALESCE(?, create_date) ' +
+                                   'WHERE transaction_id = ?', [
+            version,
+            shardID,
+            payloadHash,
+            transactionDate,
+            nodeIDOrigin,
+            nodeIDProxy,
+            parentDate,
+            !!parentDate ? 1 : 0,
+            stableDate,
+            !!stableDate ? 1 : 0,
+            timeoutDate,
+            !!timeoutDate ? 1 : 0,
+            status !== undefined ? status : 1,
+            createDate,
+            transactionID
+        ]).then(() => console.log('[transaction] transaction updated ' + transactionID));
+    }
 };
