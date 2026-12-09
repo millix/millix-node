@@ -66,4 +66,59 @@ export default class CloudBrokerMysql extends CloudBroker {
             addressKeyIdentifier
         ]).then(rows => rows[0]);
     }
+
+    /**
+     * stores the receipt, or moves the stored one forward when its sequence
+     * grows and its total does not shrink (by the primary key). each column
+     * is set only on that condition; total_bytes and sequence are set last,
+     * so every condition reads the stored values.
+     */
+    _upsertReceipt(certificateID, addressKeyIdentifier, receipt, receiptSignature, now) {
+        const forward = 'cloud_broker_receipt.`sequence` < fresh.`sequence` AND cloud_broker_receipt.total_bytes <= fresh.total_bytes';
+        return this.database.query('INSERT INTO cloud_broker_receipt (certificate_id, address_key_identifier, piece_index, total_bytes, `sequence`, `receipt`, receipt_signature, first_receipt_date, update_date) ' +
+                                   'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) AS fresh ON DUPLICATE KEY UPDATE ' +
+                                   `piece_index = IF(${forward}, fresh.piece_index, cloud_broker_receipt.piece_index), ` +
+                                   `\`receipt\` = IF(${forward}, fresh.\`receipt\`, cloud_broker_receipt.\`receipt\`), ` +
+                                   `receipt_signature = IF(${forward}, fresh.receipt_signature, cloud_broker_receipt.receipt_signature), ` +
+                                   `update_date = IF(${forward}, fresh.update_date, cloud_broker_receipt.update_date), ` +
+                                   `total_bytes = IF(${forward}, fresh.total_bytes, cloud_broker_receipt.total_bytes), ` +
+                                   `\`sequence\` = IF(${forward}, fresh.\`sequence\`, cloud_broker_receipt.\`sequence\`)`, [
+            certificateID,
+            addressKeyIdentifier,
+            receipt.piece_index,
+            receipt.total_bytes,
+            receipt.sequence,
+            JSON.stringify(receipt),
+            receiptSignature,
+            now,
+            now
+        ]).then(() => undefined);
+    }
+
+    /**
+     * every receipt with the data of its certificate, oldest first for each
+     * certificate: the broker counts what every receipt earned, so every
+     * receipt is read; each certificate by its primary key
+     */
+    listReceiptWithCertificate() {
+        return this.database.query('SELECT cloud_broker_receipt.certificate_id, cloud_broker_receipt.address_key_identifier, cloud_broker_receipt.total_bytes, ' +
+                                   'cloud_broker_receipt.first_receipt_date, cloud_broker_receipt.update_date, cloud_broker_certificate.is_trial, cloud_broker_certificate.`certificate` ' +
+                                   'FROM cloud_broker_receipt INNER JOIN cloud_broker_certificate ON cloud_broker_certificate.certificate_id = cloud_broker_receipt.certificate_id ' +
+                                   'ORDER BY cloud_broker_receipt.certificate_id, cloud_broker_receipt.first_receipt_date, cloud_broker_receipt.address_key_identifier', [])
+                   .then(rows => rows.map(row => ({
+                       ...row,
+                       data_bytes : JSON.parse(row.certificate).data_bytes,
+                       certificate: undefined
+                   })));
+    }
+
+    // by the primary key
+    upsertHost(addressKeyIdentifier, payoutAddress, now) {
+        return this.database.query('INSERT INTO cloud_broker_host (address_key_identifier, payout_address, update_date) VALUES (?, ?, ?) AS fresh ' +
+                                   'ON DUPLICATE KEY UPDATE payout_address = fresh.payout_address, update_date = fresh.update_date', [
+            addressKeyIdentifier,
+            payoutAddress,
+            now
+        ]).then(() => undefined);
+    }
 }

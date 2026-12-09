@@ -101,3 +101,46 @@ test('getReceipt answers the same', async() => {
     assert.deepStrictEqual([found.sequence, found.total_bytes], [2, 1000]);
     assert.strictEqual(missing, undefined);
 });
+
+const receipt = (sequence, totalBytes, pieceIndex) => ({sequence, total_bytes: totalBytes, piece_index: pieceIndex});
+
+test('_upsertReceipt stores a receipt or moves the stored one forward only', async() => {
+    const rows = await sameAfter('cloud_broker', 'seededSteps', [
+        ['_upsertReceipt', certID(3), key(1), receipt(1, 100, 0), 'signatureA', NOW + 100],
+        ['_upsertReceipt', certID(1), key(1), receipt(5, 3500, 4), 'signatureB', NOW + 200],
+        ['_upsertReceipt', certID(1), key(2), receipt(3, 900, 2), 'signatureC', NOW + 300],
+        ['_upsertReceipt', certID(1), key(2), receipt(2, 5000, 2), 'signatureD', NOW + 400],
+        ['_upsertReceipt', certID(2), key(1), receipt(1, 600, 0), 'signatureE', NOW + 500]
+    ], ['cloud_broker_receipt']);
+    const stored = (certificateID, wallet) => rows.cloud_broker_receipt.find(row => row.certificate_id === certificateID && row.address_key_identifier === wallet);
+    assert.deepStrictEqual([stored(certID(1), key(1)).sequence, stored(certID(1), key(1)).receipt_signature, stored(certID(1), key(1)).first_receipt_date], [5, 'signatureB', NOW]);
+    assert.deepStrictEqual([stored(certID(1), key(2)).sequence, stored(certID(1), key(2)).update_date], [2, NOW + 30]);
+    assert.strictEqual(stored(certID(3), key(1)).update_date, NOW + 100);
+});
+
+test('upsertReceipt answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps',
+        ['upsertReceipt', certID(1), key(1), receipt(5, 3500, 4), 'signatureB', NOW + 200],
+        ['upsertReceipt', certID(1), key(1), receipt(5, 3600, 4), 'signatureC', NOW + 300],
+        ['upsertReceipt', certID(3), key(3), receipt(1, 10, 0), 'signatureD', NOW + 400]);
+    assert.deepStrictEqual(answers, [true, false, true]);
+});
+
+test('listReceiptWithCertificate answers the same', async() => {
+    const [list] = await equal('cloud_broker', 'seededSteps', ['listReceiptWithCertificate']);
+    assert.deepStrictEqual(list.map(row => [row.certificate_id, row.address_key_identifier, row.data_bytes, row.is_trial]), [
+        [certID(1), key(1), 1000000, 0], [certID(1), key(2), 1000000, 0], [certID(2), key(1), 2000000, 1]
+    ]);
+});
+
+test('upsertHost leaves the same rows', async() => {
+    const payout = n => `1Pay${String(n).padStart(30, '0')}0a01Pay${String(n).padStart(30, '0')}`;
+    const rows   = await sameAfter('cloud_broker', 'seededSteps', [
+        ['upsertHost', key(1), payout(1), NOW],
+        ['upsertHost', key(2), payout(2), NOW + 10],
+        ['upsertHost', key(1), payout(3), NOW + 20]
+    ], ['cloud_broker_host']);
+    assert.deepStrictEqual(rows.cloud_broker_host.map(row => [row.address_key_identifier, row.payout_address, row.update_date]).sort(), [
+        [key(1), payout(3), NOW + 20], [key(2), payout(2), NOW + 10]
+    ]);
+});
