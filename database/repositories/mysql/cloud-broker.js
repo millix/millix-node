@@ -197,4 +197,14 @@ export default class CloudBrokerMysql extends CloudBroker {
         return this.database.query('SELECT address_key_identifier FROM cloud_broker_trial_block WHERE address_key_identifier = ?', [addressKeyIdentifier])
                    .then(rows => rows.length > 0);
     }
+
+    /**
+     * replaces the exit nodes the trial does not extend to, in one call of
+     * cloud_broker_set_trial_block_list (one transaction). nodes already on
+     * the list keep the date they were added.
+     * @param keyIdentifierList
+     */
+    setTrialBlockList(keyIdentifierList, now) {
+        return this.database.call('cloud_broker_set_trial_block_list', [JSON.stringify(keyIdentifierList), now]).then(() => undefined);
+    }
 }

@@ -35,3 +35,29 @@ BEGIN
     COMMIT;
 END$$
 DELIMITER ;
+
+-- setTrialBlockList: the exit nodes the trial does not extend to become the
+-- list given; nodes already on it keep the date they were added. The list
+-- comes as one JSON array of key identifiers, read as rows by JSON_TABLE.
+-- The writes are one transaction.
+DELIMITER $$
+CREATE PROCEDURE cloud_broker_set_trial_block_list(IN p_key_identifier_list JSON, IN p_now BIGINT)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+    START TRANSACTION;
+    DELETE FROM cloud_broker_trial_block
+    WHERE address_key_identifier NOT IN (
+        SELECT listed.address_key_identifier
+        FROM JSON_TABLE(p_key_identifier_list, '$[*]' COLUMNS (address_key_identifier VARCHAR(34) PATH '$')) AS listed
+    );
+    INSERT INTO cloud_broker_trial_block (address_key_identifier, create_date)
+    SELECT listed.address_key_identifier, p_now
+    FROM JSON_TABLE(p_key_identifier_list, '$[*]' COLUMNS (address_key_identifier VARCHAR(34) PATH '$')) AS listed
+    ON DUPLICATE KEY UPDATE create_date = cloud_broker_trial_block.create_date;
+    COMMIT;
+END$$
+DELIMITER ;

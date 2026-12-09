@@ -231,3 +231,24 @@ test('isTrialBlocked answers the same', async() => {
     const answers = await equal('cloud_broker', 'seededSteps', ['insertRow', BLOCK, [key(1), NOW]], ['isTrialBlocked', key(1)], ['isTrialBlocked', key(2)]);
     assert.deepStrictEqual(answers.slice(1), [true, false]);
 });
+
+test('setTrialBlockList leaves the same rows', async() => {
+    const rows = await sameAfter('cloud_broker', 'seededSteps', [
+        ['setTrialBlockList', [key(1), key(2), key(3)], NOW],
+        ['setTrialBlockList', [key(2), key(4)], NOW + 60],
+        ['setTrialBlockList', [key(4), key(5), key(2)], NOW + 120]
+    ], ['cloud_broker_trial_block']);
+    assert.deepStrictEqual(rows.cloud_broker_trial_block.map(row => [row.address_key_identifier, row.create_date]).sort(), [
+        [key(2), NOW], [key(4), NOW + 60], [key(5), NOW + 120]
+    ]);
+    const emptied = await sameAfter('cloud_broker', 'seededSteps', [
+        ['insertRow', BLOCK, [key(6), NOW]],
+        ['setTrialBlockList', [], NOW + 180]
+    ], ['cloud_broker_trial_block']);
+    assert.deepStrictEqual(emptied.cloud_broker_trial_block, []);
+    const replaced = await sameAfter('cloud_broker', 'seededSteps', [
+        ['insertRow', BLOCK, [key(6), NOW]],
+        ['setTrialBlockList', [key(7)], NOW + 240]
+    ], ['cloud_broker_trial_block']);
+    assert.deepStrictEqual(replaced.cloud_broker_trial_block.map(row => row.address_key_identifier), [key(7)]);
+});
