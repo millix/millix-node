@@ -336,6 +336,81 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    /**
+     * list_transaction with the filters it had (where: a column, or
+     * <column>_begin / _end for a range, as Database.buildQuery reads them)
+     * and its optional ones: nodeID (made or proxied by that node), countOnly
+     * (the count of the rows), detail (each row's parent ids, output count
+     * and output amount, the fee left out). The rows are read by the
+     * transaction indexes of the filter or order asked for
+     * (transaction_create_date, transaction_date, transaction_node_origin,
+     * transaction_node_proxy); a node's rows as the union of its two
+     */
+    listTransactionFiltered(where, {nodeID, countOnly, detail}, orderBy, limit, shardID) {
+        const conditions = [];
+        const parameters = [];
+        for (const key of Object.keys(where || {})) {
+            const value = where[key];
+            const range = /_(begin|min|end|max)$/.exec(key);
+            if (value === undefined || (range && !value)) {
+                continue;
+            }
+            if (range) {
+                conditions.push(`\`${key.substring(0, key.lastIndexOf('_'))}\` ${['begin', 'min'].includes(range[1]) ? '>=' : '<='} ?`);
+            }
+            else {
+                conditions.push(`\`${key}\` = ?`);
+            }
+            parameters.push(value);
+        }
+        if (shardID) {
+            conditions.push('shard_id = ?');
+            parameters.push(shardID);
+        }
+        const whereSQL = conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '';
+        if (nodeID) {
+            const node = ` ${conditions.length ? 'AND' : 'WHERE'} node_id_origin = ? UNION SELECT {columns} FROM \`transaction\`${whereSQL} ${conditions.length ? 'AND' : 'WHERE'} node_id_proxy = ?`;
+            const both = [...parameters, nodeID, ...parameters, nodeID];
+            if (countOnly) {
+                return this.database.query(`SELECT COUNT(*) AS transaction_count FROM (SELECT transaction_id FROM \`transaction\`${whereSQL}${node.replace('{columns}', 'transaction_id')}) AS node_transaction`, both)
+                           .then(rows => rows.map(row => ({transaction_count: amountOf(row.transaction_count)})));
+            }
+            return this.database.query(`SELECT * FROM (SELECT * FROM \`transaction\`${whereSQL}${node.replace('{columns}', '*')}) AS node_transaction ORDER BY ${orderBy} LIMIT ?`, [...both, Number(limit)])
+                       .then(rows => this._withDetail(rows, detail));
+        }
+        if (countOnly) {
+            return this.database.query(`SELECT COUNT(*) AS transaction_count FROM \`transaction\`${whereSQL}`, parameters)
+                       .then(rows => rows.map(row => ({transaction_count: amountOf(row.transaction_count)})));
+        }
+        return this.database.query(`SELECT * FROM \`transaction\`${whereSQL} ORDER BY ${orderBy} LIMIT ?`, [...parameters, Number(limit)])
+                   .then(rows => this._withDetail(rows, detail));
+    }
+
+    // each row's parent ids (by index transaction_parent_child), output count
+    // and output amount (by transaction_output's key, the fee left out)
+    _withDetail(rows, detail) {
+        if (!detail || !rows.length) {
+            return rows;
+        }
+        const ids  = rows.map(row => row.transaction_id);
+        const list = ids.map(() => '?').join(', ');
+        return Promise.all([
+            this.database.query(`SELECT transaction_id_child, transaction_id_parent FROM transaction_parent WHERE transaction_id_child IN (${list}) ORDER BY transaction_id_parent`, ids),
+            this.database.query(`SELECT transaction_id, COUNT(*) AS output_count, SUM(amount) AS output_amount FROM transaction_output WHERE transaction_id IN (${list}) AND output_position >= 0 GROUP BY transaction_id`, ids)
+        ]).then(([parents, outputs]) => {
+            const parentOf = new Map(ids.map(id => [id, []]));
+            parents.forEach(p => parentOf.get(p.transaction_id_child).push(p.transaction_id_parent));
+            const outputOf = new Map(outputs.map(o => [o.transaction_id, o]));
+            rows.forEach(row => {
+                const output                   = outputOf.get(row.transaction_id);
+                row.transaction_parent_id_list = parentOf.get(row.transaction_id);
+                row.output_count               = output ? amountOf(output.output_count) : 0;
+                row.output_amount              = output ? amountOf(output.output_amount) : 0;
+            });
+            return rows;
+        });
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

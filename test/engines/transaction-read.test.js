@@ -286,3 +286,18 @@ test('listCounterpartyPaidBy', async(t) => {
     t.diagnostic(`payers in ${transactionIDList.length} transactions: ${payers.length}`);
     assert.ok(payers.length > 0 && payers.every(row => row.address_key_identifier !== made.ledger.busyWallet));
 });
+
+test('listTransactionFiltered', async(t) => {
+    const {from, to, node} = await sqliteGet(made.sqlite.main,
+        'SELECT MIN(transaction_date) + 3600 AS `from`, MIN(transaction_date) + 7200 AS `to`, MIN(node_id_origin) AS node FROM `transaction`');
+    const newest  = await equal(SHARD_ZERO, 'listTransactionFiltered', {}, {}, 'create_date desc', 50);
+    const hour    = await equal(SHARD_ZERO, 'listTransactionFiltered', {transaction_date_begin: from, transaction_date_end: to, is_stable: 1}, {detail: true}, 'transaction_date asc', 1000);
+    const byNode  = await equal(SHARD_ZERO, 'listTransactionFiltered', {}, {nodeID: node, detail: true}, 'create_date desc', 20);
+    const counted = await equal(SHARD_ZERO, 'listTransactionFiltered', {}, {nodeID: node, countOnly: true}, 'create_date desc', 1000);
+    const inHour  = await equal(SHARD_ZERO, 'listTransactionFiltered', {transaction_date_begin: from, transaction_date_end: to}, {countOnly: true}, 'create_date desc', 1000);
+    t.diagnostic(`newest ${newest.length}; in an hour ${hour.length} (${inHour[0].transaction_count} counted); node's ${byNode.length} of ${counted[0].transaction_count}`);
+    assert.strictEqual(newest.length, 50);
+    assert.ok(hour.length > 0 && hour.every(row => Array.isArray(row.transaction_parent_id_list)));
+    assert.strictEqual(byNode.length, 20);
+    assert.ok(counted[0].transaction_count >= 20);
+});

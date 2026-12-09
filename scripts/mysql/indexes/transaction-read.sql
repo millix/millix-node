@@ -44,3 +44,11 @@ CREATE INDEX transaction_parent_child ON transaction_parent (transaction_id_chil
 -- listTransactionSpender: the inputs spending a transaction's outputs (the
 -- same index, by the same name and columns, as transaction-write.sql's)
 CREATE INDEX transaction_input_spent_output ON transaction_input (output_transaction_id, output_position);
+
+-- listTransactionFiltered: the transactions by their date or create_date
+-- (a range, or the newest first to the limit), and a node's: made by it or
+-- proxied by it
+CREATE INDEX transaction_create_date ON `transaction` (create_date);
+CREATE INDEX transaction_date ON `transaction` (transaction_date);
+CREATE INDEX transaction_node_origin ON `transaction` (node_id_origin);
+CREATE INDEX transaction_node_proxy ON `transaction` (node_id_proxy);
