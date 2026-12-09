@@ -142,3 +142,15 @@ test('updateJobProgressStatus', async() => {
 test('updateJobStatus', async() => {
     await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobStatus', [ID, 0]]], ['job']);
 });
+
+// ---- node-105 ----
+
+test('resetAllJobProgress', async() => {
+    await sameAfter('job', 'resetAllJobProgress', [], ['job']);
+    await sameAfter('job', 'jobTestSteps', [['addJob', JOB], ['updateJobProgressStatus', [ID, 1, {}]], ['resetAllJobProgress', []]], ['job']);
+});
+
+test('resetAllJobObjectLock', async() => {
+    await sameAfter('job', 'resetAllJobObjectLock', [], ['job_object']);
+    await sameAfter('job', 'jobTestSteps', [['addJobObject', [ID, 'jobtest_object']], ['lockJobObject', [ID]], ['resetAllJobObjectLock', []]], ['job_object']);
+});

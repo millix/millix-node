@@ -156,4 +156,16 @@ export default class JobMysql extends Job {
         return this.database.query('UPDATE job SET status = ? WHERE job_id = ?', [status, jobID])
                    .then(() => undefined);
     }
+
+    // every job: the job engine's start
+    resetAllJobProgress() {
+        return this.database.query('UPDATE job SET in_progress = 0')
+                   .then(() => undefined);
+    }
+
+    // every job object: the job engine's start
+    resetAllJobObjectLock() {
+        return this.database.query('UPDATE job_object SET locked = 0')
+                   .then(() => undefined);
+    }
 }
