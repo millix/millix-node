@@ -10,7 +10,7 @@ const sqlite3        = require('sqlite3');
 require('../../database/database');
 const TransactionSqlite = require('../../database/repositories/transaction').default;
 const TransactionMysql  = require('../../database/repositories/mysql/transaction').default;
-const {equal, fixture} = require('./equal');
+const {equal, sameAfter, fixture} = require('./equal');
 const cache = require('../../core/cache').default;
 
 // every output of the fixture is stable: to read unstable ones, a case first
@@ -803,4 +803,80 @@ test('getTransactionSignatures', async(t) => {
     t.diagnostic(`signers of ${transactionID}: ${signers.length}, key ${signers[0] && signers[0].address_attribute.key_public}`);
     assert.ok(signers.length > 0);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionSignatures', 'no-such-transaction'), []);
+});
+
+test('getTransactionObjectBySpentOutputTransaction', async(t) => {
+    // the transaction objects are kept in a cache both engines share by
+    // name: each engine reads them fresh
+    const uncached = async function(transactionID, spenders) {
+        spenders.forEach(id => this.clearTransactionObjectCache(id));
+        return this.getTransactionObjectBySpentOutputTransaction(transactionID);
+    };
+    TransactionSqlite.prototype.selfTestUncached = uncached;
+    TransactionMysql.prototype.selfTestUncached  = uncached;
+    try {
+        const [transactionID] = await spentIn();
+        const source   = (await sqliteGet(made.sqlite.main, 'SELECT output_transaction_id FROM transaction_input WHERE transaction_id = ? AND input_position = 0', [transactionID])).output_transaction_id;
+        const spenders = (await sqliteAll(made.sqlite.main, 'SELECT transaction_id FROM transaction_input WHERE output_transaction_id = ?', [source])).map(row => row.transaction_id);
+        const objects  = await equal(SHARD_ZERO, 'selfTestUncached', source, spenders);
+        t.diagnostic(`spenders of ${source}: ${objects.map(row => `${row.transaction.transaction_id} (${row.transaction.transaction_input_list.length} in, ${row.transaction.transaction_output_list.length} out, ${row.transaction.transaction_signature_list.length} signed)`).join(', ')}`);
+        assert.ok(objects.length > 0 && objects.every(row => row.transaction && row.transaction_input.output_transaction_id === source));
+        assert.deepStrictEqual(await equal(SHARD_ZERO, 'selfTestUncached', 'no-such-transaction', []), []);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestUncached;
+        delete TransactionMysql.prototype.selfTestUncached;
+    }
+});
+
+test('getTransactionByOffset', async(t) => {
+    const first = await equal(SHARD_ZERO, 'getTransactionByOffset', 0);
+    const tenth = await equal(SHARD_ZERO, 'getTransactionByOffset', 9);
+    t.diagnostic(`at 0: ${first.transaction_id}, at 9: ${tenth.transaction_id}`);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionByOffset', 100000), undefined);
+});
+
+test('pruneShardZero', async(t) => {
+    // every fixture transaction is older than the prune age: shard zero's are
+    // moved to the ledger's shard (held by this node) or deleted. The
+    // transaction objects are kept in a cache both engines share by name:
+    // each engine reads them fresh
+    const fresh = async function(keys) {
+        Object.keys(cache.cache).filter(store => store.startsWith('transaction_')).forEach(store => delete cache.cache[store]);
+        return this.pruneShardZero(new Set(keys));
+    };
+    TransactionSqlite.prototype.selfTestFresh = fresh;
+    TransactionMysql.prototype.selfTestFresh  = fresh;
+    try {
+        const before = await equal(SHARD_ZERO, 'getTransactionCount');
+        const rows   = await sameAfter(SHARD_ZERO, 'selfTestFresh', [[made.ledger.busyWallet]],
+            ['transaction', 'transaction_input', 'transaction_output', 'transaction_signature', 'transaction_parent', 'transaction_output_attribute']);
+        const others = await sameAfter(SHARD_ZERO, 'selfTestFresh', [['no-such-wallet']], ['transaction', 'transaction_input', 'transaction_output']);
+        t.diagnostic(`shard zero's transactions: ${before} before, ${rows.transaction.length} after keeping the busy wallet's, ${others.transaction.length} after keeping none`);
+        assert.ok(rows.transaction.length < before && others.transaction.length <= rows.transaction.length);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestFresh;
+        delete TransactionMysql.prototype.selfTestFresh;
+    }
+});
+
+test('getWalletSpendQueuePage', async(t) => {
+    // as wallet-sync reads it: the busy wallet's queue page by page to its
+    // end, each page after the last row of the one before
+    const end   = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet', made.ledger.busyWallet);
+    const pages = [];
+    let after;
+    for (let page = 0; page < 20; page++) {
+        const rows = await equal(SHARD_ZERO, 'getWalletSpendQueuePage', made.ledger.busyWallet, after, end, 25);
+        pages.push(rows.length);
+        if (rows.length === 0) {
+            break;
+        }
+        after = rows[rows.length - 1];
+    }
+    const total = await equal(SHARD_ZERO, 'countTransactionOutputs', {address_key_identifier: made.ledger.busyWallet});
+    t.diagnostic(`busy wallet's queue pages: ${pages.join(', ')} of ${total} outputs`);
+    assert.strictEqual(pages.reduce((sum, size) => sum + size, 0), total);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getWalletSpendQueuePage', undefined, undefined, end, 25), []);
 });

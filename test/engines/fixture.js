@@ -29,8 +29,9 @@ const LEDGER = {
 // the tables develop reads rowid from (database/repositories/transaction.js,
 // core/wallet/ledger-read.js), which the API hands out as a cursor: on MySQL
 // their row_cursor column, filled from rowid by import-sqlite.js and compared
-// with SQLite's rowid
-const ROW_CURSOR_TABLES = ['transaction_input', 'transaction_output', 'transaction_output_attribute'];
+// with SQLite's rowid; and transaction, whose row order getTransactionByOffset
+// reads
+const ROW_CURSOR_TABLES = ['transaction', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
 
 const PREFIX        = 'millix_fx_';
 const STALE_SECONDS = 1800;
