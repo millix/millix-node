@@ -637,3 +637,19 @@ test('updateTransactionAsDoubleSpend sends one CALL and leaves the same rows as 
     result = await equalAtNow('updateTransactionAsDoubleSpend', ['testNotStored', input], tables, call);
     assert.strictEqual(result.answer, false);
 });
+
+test('resetTransaction sends one CALL and leaves the same rows as on SQLite', async(t) => {
+    const transactionID = await fixtureTransaction();
+    const [before]      = await readFixture('SELECT is_stable, status FROM `transaction` WHERE transaction_id = ?', [transactionID]);
+    const tables        = ['transaction', 'transaction_input', 'transaction_output'];
+    const call          = ['CALL `transaction_reset_transaction`(?)'];
+    let result          = await equalAtNow('resetTransaction', [transactionID, 'test'], tables, call);
+    const own           = table => result.rows[table].filter(row => row.transaction_id === transactionID);
+    t.diagnostic(`reset ${transactionID} (was stable ${before.is_stable}, status ${before.status}): ${own('transaction_input').length} inputs and ${own('transaction_output').length} outputs back to unchecked; equal on both engines`);
+    assert.ok(own('transaction').every(row => row.is_stable === 0 && row.stable_date === null && row.status === 1));
+    assert.ok(own('transaction_input').every(row => row.is_double_spend === 0 && row.double_spend_date === null && row.status === 1));
+    assert.ok(own('transaction_output').every(row => row.is_stable === 0 && row.is_spent === 0 && row.spent_date === null && row.is_double_spend === 0 && row.status === 1));
+    // a transaction not stored: nothing written
+    result = await equalAtNow('resetTransaction', ['testNotStored'], tables, call);
+    assert.strictEqual(result.answer, undefined);
+});

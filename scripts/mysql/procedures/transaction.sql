@@ -470,4 +470,16 @@ BEGIN
     SELECT v_updated AS updated;
 END$$
 
+-- resetTransaction: the transaction, its inputs and its outputs back to
+-- unchecked (status 1, nothing stable, spent or double spent), in one transaction
+CREATE PROCEDURE transaction_reset_transaction(IN p_transaction_id VARCHAR(50))
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+    START TRANSACTION;
+    UPDATE transaction_input SET double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = p_transaction_id;
+    UPDATE transaction_output SET stable_date = NULL, is_stable = 0, spent_date = NULL, is_spent = 0, double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = p_transaction_id;
+    UPDATE `transaction` SET stable_date = NULL, is_stable = 0, status = 1 WHERE transaction_id = p_transaction_id;
+    COMMIT;
+END$$
+
 DELIMITER ;

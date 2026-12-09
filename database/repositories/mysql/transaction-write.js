@@ -490,4 +490,14 @@ export default Base => class TransactionWriteMysql extends Base {
         ]);
         return updated > 0;
     }
+
+    async resetTransaction(transactionID, cause) {
+        console.log(`[transaction-object] reset transaction (${transactionID}${cause ? `: cause ${cause}` : ''})`);
+        try {
+            await this.database.call('transaction_reset_transaction', [transactionID]);
+        }
+        catch (err) {
+            console.log('[Database] reset transaction. [message] ', err);
+        }
+    }
 };
