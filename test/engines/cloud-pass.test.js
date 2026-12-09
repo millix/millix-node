@@ -98,3 +98,33 @@ test('addVPNCertificate leaves the same rows, keeping a certificate already stor
     assert.strictEqual(rows.cloud_vpn_certificate.length, 4);
     assert.strictEqual(rows.cloud_vpn_certificate.find(row => row.certificate_id === certID(1)).end_date, NOW + DAY);
 });
+
+const receipt = (sequence, totalBytes) => ({sequence, total_bytes: totalBytes, certificate_id: certID(1)});
+
+test('getVPNCertificate answers the same', async() => {
+    const [found, missing] = await equal('cloud_pass', 'seededSteps',
+        ['updateVPNCertificateReceipt', certID(2), receipt(1, 100), 'signature1'],
+        ['getVPNCertificate', certID(2)],
+        ['getVPNCertificate', certID(9)]).then(answers => answers.slice(1));
+    assert.deepStrictEqual([found.receipt.sequence, found.piece_index_list], [1, []]);
+    assert.strictEqual(missing, undefined);
+});
+
+test('updateVPNCertificatePieceList leaves the same rows', async() => {
+    const rows = await sameAfter('cloud_pass', 'seededSteps', [
+        ['updateVPNCertificatePieceList', certID(1), [0, 4, 9]],
+        ['updateVPNCertificatePieceList', certID(9), [1]]
+    ], ['cloud_vpn_certificate']);
+    assert.strictEqual(rows.cloud_vpn_certificate.find(row => row.certificate_id === certID(1)).piece_index_list, '[0,4,9]');
+});
+
+test('updateVPNCertificateReceipt keeps a receipt that moves forward only', async() => {
+    const rows = await sameAfter('cloud_pass', 'seededSteps', [
+        ['updateVPNCertificateReceipt', certID(1), receipt(2, 500), 'signature2'],
+        ['updateVPNCertificateReceipt', certID(1), receipt(1, 900), 'signature1'],
+        ['updateVPNCertificateReceipt', certID(1), receipt(2, 700), 'signature2b'],
+        ['updateVPNCertificateReceipt', certID(9), receipt(1, 100), 'signature9']
+    ], ['cloud_vpn_certificate']);
+    const row = rows.cloud_vpn_certificate.find(stored => stored.certificate_id === certID(1));
+    assert.deepStrictEqual([row.receipt_sequence, row.receipt_total_bytes, row.receipt_signature], [2, 500, 'signature2']);
+});

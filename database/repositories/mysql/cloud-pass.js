@@ -61,4 +61,30 @@ export default class CloudPassMysql extends CloudPass {
             certificate.end_date
         ]).then(() => undefined);
     }
+
+    // by the primary key
+    getVPNCertificate(certificateID) {
+        return this.database.query('SELECT * FROM cloud_vpn_certificate WHERE certificate_id = ?', [certificateID])
+                   .then(rows => this._parseVPNCertificate(rows[0]));
+    }
+
+    // by the primary key
+    updateVPNCertificatePieceList(certificateID, pieceIndexList) {
+        return this.database.query('UPDATE cloud_vpn_certificate SET piece_index_list = ? WHERE certificate_id = ?', [
+            JSON.stringify(pieceIndexList),
+            certificateID
+        ]).then(() => undefined);
+    }
+
+    // keeps the receipt only if its sequence moves forward (by the primary key)
+    updateVPNCertificateReceipt(certificateID, receipt, receiptSignature) {
+        return this.database.query('UPDATE cloud_vpn_certificate SET `receipt` = ?, receipt_signature = ?, receipt_total_bytes = ?, receipt_sequence = ? WHERE certificate_id = ? AND receipt_sequence < ?', [
+            JSON.stringify(receipt),
+            receiptSignature,
+            receipt.total_bytes,
+            receipt.sequence,
+            certificateID,
+            receipt.sequence
+        ]).then(() => undefined);
+    }
 }
