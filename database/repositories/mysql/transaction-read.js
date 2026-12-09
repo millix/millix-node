@@ -721,6 +721,39 @@ export default Base => class TransactionReadMysql extends Base {
                    .then(rows => rows.length > 0);
     }
 
+    // the other valid transactions spending the input's output, one row for
+    // each of their valid outputs, with the transaction's date; the spenders
+    // by transaction_input_spent_output, the rest by the keys
+    getInputDoubleSpend(input, transactionID) {
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_input', INPUT_COLUMNS)}, \`transaction\`.transaction_date FROM transaction_input ` +
+            'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_input.transaction_id ' +
+            'INNER JOIN transaction_output ON transaction_output.transaction_id = `transaction`.transaction_id ' +
+            'WHERE transaction_input.output_transaction_id = ? AND transaction_input.output_position = ? AND transaction_input.transaction_id <> ? ' +
+            'AND transaction_output.is_double_spend = 0 AND `transaction`.status <> 3 ' +
+            'AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = `transaction`.transaction_id AND s.status = ?)',
+            [input.output_transaction_id, input.output_position, transactionID, UNBOUND_SIGNER_STATUS]
+        );
+    }
+
+    // the transactions spending an output, without an unbound signer, one row
+    // for each of their outputs with its is_double_spend and is_spent, the
+    // date as a Date; the spenders by transaction_input_spent_output, the
+    // rest by the keys
+    listTransactionSpendingOutput(transactionID, outputPosition) {
+        return this.database.query(
+            'SELECT t.*, o.is_double_spend, o.is_spent FROM `transaction` t ' +
+            'INNER JOIN transaction_input i ON t.transaction_id = i.transaction_id ' +
+            'INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id ' +
+            'WHERE i.output_transaction_id = ? AND i.output_position = ? ' +
+            'AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id AND s.status = ?)',
+            [transactionID, outputPosition, UNBOUND_SIGNER_STATUS]
+        ).then(rows => {
+            rows.forEach(row => row.transaction_date = new Date(row.transaction_date * 1000));
+            return rows;
+        });
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
