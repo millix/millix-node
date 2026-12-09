@@ -3,6 +3,7 @@
 // SQLite text and the pool refuses it, naming it.
 import {Database} from '../../database';
 import _ from 'lodash';
+import console from '../../../core/console';
 import Job from '../job';
 
 // a column named by the job engine's configuration (object_list), quoted
@@ -167,5 +168,14 @@ export default class JobMysql extends Job {
     resetAllJobObjectLock() {
         return this.database.query('UPDATE job_object SET locked = 0')
                    .then(() => undefined);
+    }
+
+    // empties the job engine's tables in one call (scripts/mysql/procedures/
+    // job.sql); a failure is logged and the promise kept, as on SQLite
+    cleanAll() {
+        return this.database.call('job_clean_all')
+                   .then(() => undefined, err => {
+                       console.log('[job-repository] failed job_clean_all. [message] ', err);
+                   });
     }
 }

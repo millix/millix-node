@@ -14,6 +14,9 @@ BEGIN
     DELETE FROM job_group;
     DELETE FROM job;
     DELETE FROM `object`;
+    DELETE FROM job_type;
+    DELETE FROM job_group;
+    DELETE FROM job_processor;
     COMMIT;
 END //
 DELIMITER ;
