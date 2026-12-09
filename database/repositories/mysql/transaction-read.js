@@ -200,17 +200,18 @@ export default Base => class TransactionReadMysql extends Base {
     // them (sorted by its columns). The wallet's latest inputs and outputs are
     // read newest first from indexes transaction_input_wallet_latest and
     // transaction_output_wallet_latest (address_key_identifier, create_date,
-    // then the key: the order asked for), stopping at `limit`; each
-    // transaction and its outputs by their keys
+    // then the key: the order asked for), stopping at `limit` (FORCE INDEX:
+    // also for a wallet holding most of the rows); each transaction and its
+    // outputs by their keys
     getTransactionsByAddressKeyIdentifier(keyIdentifier, limit = 1000) {
         return this.database.query(
             'WITH wallet_row AS (' +
-            '(SELECT * FROM (SELECT ti.transaction_id, ti.is_double_spend, 1 AS withdrawal, t.transaction_date FROM transaction_input ti ' +
+            '(SELECT * FROM (SELECT ti.transaction_id, ti.is_double_spend, 1 AS withdrawal, t.transaction_date FROM transaction_input ti FORCE INDEX (transaction_input_wallet_latest) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = ti.transaction_id ' +
             'WHERE ti.address_key_identifier = ? AND ti.status <> 3 ' +
             'ORDER BY ti.create_date DESC, ti.transaction_id DESC, ti.input_position DESC LIMIT ?) AS spent) ' +
             'UNION ' +
-            '(SELECT * FROM (SELECT o.transaction_id, o.is_double_spend, 0 AS withdrawal, t.transaction_date FROM transaction_output o ' +
+            '(SELECT * FROM (SELECT o.transaction_id, o.is_double_spend, 0 AS withdrawal, t.transaction_date FROM transaction_output o FORCE INDEX (transaction_output_wallet_latest) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address_key_identifier = ? AND o.status <> 3 ' +
             'ORDER BY o.create_date DESC, o.transaction_id DESC, o.output_position DESC LIMIT ?) AS paid) ' +
@@ -237,6 +238,39 @@ export default Base => class TransactionReadMysql extends Base {
             'SELECT COUNT(*) AS transaction_count FROM transaction_output WHERE address_key_identifier = ?',
             [keyIdentifier]
         ).then(([row]) => amountOf(row.transaction_count));
+    }
+
+    // how many transactions the wallet spent in or was paid in, each once:
+    // its inputs by index transaction_input_wallet, its outputs by
+    // transaction_output_wallet_balance, both from the index alone
+    getTransactionCountByAddressKeyIdentifier(keyIdentifier) {
+        return this.database.query(
+            'SELECT COUNT(*) AS transaction_count FROM (' +
+            'SELECT transaction_id FROM transaction_input WHERE address_key_identifier = ? ' +
+            'UNION SELECT transaction_id FROM transaction_output WHERE address_key_identifier = ?' +
+            ') AS wallet_transaction',
+            [keyIdentifier, keyIdentifier]
+        ).then(([row]) => amountOf(row.transaction_count));
+    }
+
+    // the outputs of these transactions (optionally only those to a key), by
+    // transaction_output's key (transaction_id, output_position)
+    listTransactionOutputOf(transactionIDList, keyIdentifier) {
+        return this.database.query(
+            `SELECT transaction_id, output_position, address, address_key_identifier, amount FROM transaction_output WHERE transaction_id IN (${transactionIDList.map(() => '?').join(', ')})` +
+            (keyIdentifier ? ' AND address_key_identifier = ?' : ''),
+            keyIdentifier ? [...transactionIDList, keyIdentifier] : [...transactionIDList]
+        );
+    }
+
+    // the inputs of these transactions (optionally only those from a key), by
+    // transaction_input's key (transaction_id, input_position)
+    listTransactionInputOf(transactionIDList, keyIdentifier) {
+        return this.database.query(
+            `SELECT transaction_id, input_position, output_transaction_id, output_position, address_key_identifier FROM transaction_input WHERE transaction_id IN (${transactionIDList.map(() => '?').join(', ')})` +
+            (keyIdentifier ? ' AND address_key_identifier = ?' : ''),
+            keyIdentifier ? [...transactionIDList, keyIdentifier] : [...transactionIDList]
+        );
     }
 
     // index transaction_output_unspent_by_wallet

@@ -30,6 +30,13 @@ function sqliteGet(file, sql, parameters = []) {
     });
 }
 
+function sqliteAll(file, sql, parameters = []) {
+    return new Promise((resolve, reject) => {
+        const database = new sqlite3.Database(file, sqlite3.OPEN_READONLY);
+        database.all(sql, parameters, (err, rows) => database.close(() => err ? reject(err) : resolve(rows)));
+    });
+}
+
 before(async() => {
     made        = await fixture();
     // the busy wallet's address holding the most unspent outputs
@@ -193,4 +200,35 @@ test('getReceivedTransactionOutputCountByAddressKeyIdentifier', async(t) => {
     t.diagnostic(`busy wallet's outputs: ${count}`);
     assert.ok(count > 0);
     assert.strictEqual(await equal(SHARD_ZERO, 'getReceivedTransactionOutputCountByAddressKeyIdentifier', 'no-such-wallet'), 0);
+});
+
+test('getTransactionCountByAddressKeyIdentifier', async(t) => {
+    const count = await equal(SHARD_ZERO, 'getTransactionCountByAddressKeyIdentifier', made.ledger.busyWallet);
+    t.diagnostic(`busy wallet's transactions: ${count}`);
+    assert.ok(count > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionCountByAddressKeyIdentifier', 'no-such-wallet'), 0);
+});
+
+// ten transactions the busy wallet spent in
+async function spentIn() {
+    return (await sqliteAll(made.sqlite.main,
+        'SELECT DISTINCT transaction_id FROM transaction_input WHERE address_key_identifier = ? ORDER BY transaction_id LIMIT 10',
+        [made.ledger.busyWallet])).map(row => row.transaction_id);
+}
+
+test('listTransactionOutputOf', async(t) => {
+    const transactionIDList = await spentIn();
+    const outputs = await equal(SHARD_ZERO, 'listTransactionOutputOf', transactionIDList);
+    const change  = await equal(SHARD_ZERO, 'listTransactionOutputOf', transactionIDList, made.ledger.busyWallet);
+    t.diagnostic(`outputs of ${transactionIDList.length} transactions: ${outputs.length}, ${change.length} to the busy wallet`);
+    assert.ok(outputs.length > change.length && change.length > 0);
+});
+
+test('listTransactionInputOf', async(t) => {
+    const transactionIDList = await spentIn();
+    const inputs = await equal(SHARD_ZERO, 'listTransactionInputOf', transactionIDList);
+    const own    = await equal(SHARD_ZERO, 'listTransactionInputOf', transactionIDList, made.ledger.busyWallet);
+    t.diagnostic(`inputs of ${transactionIDList.length} transactions: ${inputs.length}, ${own.length} from the busy wallet`);
+    assert.ok(own.length > 0 && inputs.length >= own.length);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionInputOf', transactionIDList, 'no-such-wallet'), []);
 });
