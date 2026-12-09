@@ -868,6 +868,22 @@ export default Base => class TransactionReadMysql extends Base {
         return this.database.query('SELECT COUNT(*) AS count FROM `transaction` WHERE is_stable = 1').then(([row]) => amountOf(row.count));
     }
 
+    // how many transactions are not yet stable, counted by
+    // transaction_unstable_by_date
+    getPendingTransactionsCount() {
+        return this.database.query('SELECT COUNT(*) AS count FROM `transaction` WHERE is_stable = 0').then(([row]) => amountOf(row.count));
+    }
+
+    // how many inputs, counted
+    getInputsCount() {
+        return this.database.query('SELECT COUNT(*) AS count FROM transaction_input').then(([row]) => amountOf(row.count));
+    }
+
+    // how many outputs, counted
+    getOutputsCount() {
+        return this.database.query('SELECT COUNT(*) AS count FROM transaction_output').then(([row]) => amountOf(row.count));
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

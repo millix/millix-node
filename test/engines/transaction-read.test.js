@@ -624,3 +624,24 @@ test('getStableTransactionsCount', async(t) => {
     t.diagnostic(`stable transactions: ${count}`);
     assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getStableTransactionsCount'), count - 3);
 });
+
+test('getPendingTransactionsCount', async(t) => {
+    const transactionIDList = (await spentIn()).slice(0, 3);
+    const plants = [['UPDATE `transaction` SET is_stable = 0 WHERE transaction_id IN (?, ?, ?)', transactionIDList]];
+    assert.strictEqual(await equal(SHARD_ZERO, 'getPendingTransactionsCount'), 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getPendingTransactionsCount'), 3);
+});
+
+test('getInputsCount', async(t) => {
+    const main  = await equal(SHARD_ZERO, 'getInputsCount');
+    const shard = await equal('transaction', 'getInputsCount');
+    t.diagnostic(`inputs: ${main} in shard zero, ${shard} in the ledger's shard`);
+    assert.ok(main > 0);
+});
+
+test('getOutputsCount', async(t) => {
+    const main  = await equal(SHARD_ZERO, 'getOutputsCount');
+    const shard = await equal('transaction', 'getOutputsCount');
+    t.diagnostic(`outputs: ${main} in shard zero, ${shard} in the ledger's shard`);
+    assert.ok(main > 0);
+});
