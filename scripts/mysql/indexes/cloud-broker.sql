@@ -9,3 +9,7 @@ CREATE INDEX idx_cloud_broker_payout_summary ON cloud_broker_payout (address_key
 -- listTrialBlock: every row ORDER BY create_date, address_key_identifier: read in
 -- this index's order, no sort
 CREATE INDEX idx_cloud_broker_trial_block_create_date ON cloud_broker_trial_block (create_date, address_key_identifier);
+-- listPayout as the broker's API calls it: ORDER BY create_date desc LIMIT 1000:
+-- with the primary key's columns it holds every column, so the newest payouts
+-- are read from it in order, no row read and no sort
+CREATE INDEX idx_cloud_broker_payout_newest ON cloud_broker_payout (create_date, amount, amount_trial);

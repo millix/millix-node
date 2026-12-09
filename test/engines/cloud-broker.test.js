@@ -252,3 +252,10 @@ test('setTrialBlockList leaves the same rows', async() => {
     ], ['cloud_broker_trial_block']);
     assert.deepStrictEqual(replaced.cloud_broker_trial_block.map(row => row.address_key_identifier), [key(7)]);
 });
+
+test('listPayout answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps', ['listPayout', undefined, 'create_date desc', 1000], ...PAYOUT_STEPS,
+        ['listPayout', undefined, 'create_date desc', 1000],
+        ['listPayout', {address_key_identifier: key(1)}, 'create_date desc', 1]);
+    assert.deepStrictEqual([answers[0], answers[5].length, answers[6].map(row => row.create_date)], [[], 3, [NOW + 200]]);
+});

@@ -207,4 +207,13 @@ export default class CloudBrokerMysql extends CloudBroker {
     setTrialBlockList(keyIdentifierList, now) {
         return this.database.call('cloud_broker_set_trial_block_list', [JSON.stringify(keyIdentifierList), now]).then(() => undefined);
     }
+
+    // the broker's API lists the newest payouts first: read in the order of idx_cloud_broker_payout_newest
+    listPayout(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM cloud_broker_payout', where, orderBy, limit);
+        return this.database.query(sql, parameters);
+    }
 }
