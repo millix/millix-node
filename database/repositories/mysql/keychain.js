@@ -96,4 +96,24 @@ export default class KeychainMysql extends Keychain {
                        return nextAddress;
                    });
     }
+
+    getWalletDefaultKeyIdentifier(walletID) {
+        return this.database.query('SELECT address_base AS address_key_identifier FROM keychain WHERE wallet_id = ? AND is_change = 0 AND address_position = 0', [walletID])
+                   .then(([row]) => row ? row.address_key_identifier : null, () => null);
+    }
+
+    getWalletKnownKeyIdentifier() {
+        return this.database.query('SELECT DISTINCT address_base AS address_key_identifier FROM keychain WHERE is_change = 0 AND address_position = 0')
+                   .then(rows => new Set(rows.map(row => row.address_key_identifier)), () => new Set());
+    }
+
+    getWalletAddresses(walletID) {
+        return this.database.query(`SELECT ka.address, ka.address_base, ka.address_version, ka.address_key_identifier, k.wallet_id, k.address_position, k.is_change, k.create_date,
+                                           atp.attribute_type, at.value AS attribute_value, at.status AS attribute_status
+                                    FROM keychain AS k INNER JOIN keychain_address AS ka ON k.address_base = ka.address_base
+                                    LEFT JOIN address_attribute AS at ON at.address_base = k.address_base
+                                    LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id
+                                    WHERE k.wallet_id = ?`, [walletID])
+                   .then(rows => this._processAddressList(rows));
+    }
 }

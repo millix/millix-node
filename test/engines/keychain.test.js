@@ -227,3 +227,32 @@ test('activateAndGetNextAddress makes the wallet\'s first inactive address activ
     assert.deepStrictEqual(after.rows.keychain.map(row => row.status), [1, 1]);
     assert.deepStrictEqual(after.rows.keychain_address.map(row => row.status), [1, 1]);
 });
+
+const OTHER_WALLET = 'keychainTestWallet1111111111111111111111111';
+
+test('getWalletDefaultKeyIdentifier and getWalletKnownKeyIdentifier name each wallet\'s first address', async() => {
+    const answers = await equal('keychain', 'selfTestRun', null, [
+        ['getWalletDefaultKeyIdentifier', [WALLET]],
+        ['getWalletKnownKeyIdentifier', []],
+        ...TWO_ADDRESSES,
+        ['addAddress', [OTHER_WALLET, 0, 0, second.base, '0b0', second.base, {}]],
+        ['getWalletDefaultKeyIdentifier', [WALLET]],
+        ['getWalletDefaultKeyIdentifier', [OTHER_WALLET]],
+        ['getWalletKnownKeyIdentifier', []]
+    ]);
+    assert.strictEqual(answers[0], null);
+    assert.deepStrictEqual([...answers[1]], []);
+    // the other wallet's address is refused its keychain row (its base is the test wallet's)
+    assert.deepStrictEqual(answers.slice(5, 7), [first.base, null]);
+    assert.deepStrictEqual([...answers[7]], [first.base]);
+});
+
+test('getWalletAddresses reads a wallet\'s addresses with their attributes', async() => {
+    const answers = await equal('keychain', 'selfTestRun', null, [
+        ...TWO_ADDRESSES,
+        ['getWalletAddresses', [WALLET]],
+        ['getWalletAddresses', [OTHER_WALLET]]
+    ]);
+    assert.strictEqual(answers[2].length, 2);
+    assert.deepStrictEqual(answers[3], []);
+});
