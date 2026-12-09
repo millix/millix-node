@@ -40,4 +40,42 @@ export default class EscrowMysql extends Escrow {
         return this.database.query(sql, parameters)
                    .then(rows => rows.map(row => this._parse(row)));
     }
+
+    /**
+     * keeps the receipt only if its sequence and total move forward. the
+     * check and the write are one statement; the stored sequence is read
+     * back alone, by idx_escrow_address_base.
+     * @return {Promise<boolean>} true if the receipt is the latest stored
+     */
+    updateReceipt(addressBase, receipt, receiptSignature) {
+        return this.database.query('UPDATE escrow SET `receipt` = ?, receipt_signature = ?, receipt_total_bytes = ?, receipt_sequence = ? ' +
+                                   'WHERE address_base = ? AND receipt_sequence < ? AND receipt_total_bytes <= ?',
+            [
+                JSON.stringify(receipt),
+                receiptSignature,
+                receipt.total_bytes,
+                receipt.sequence,
+                addressBase,
+                receipt.sequence,
+                receipt.total_bytes
+            ])
+                   .then(() => this.database.query('SELECT receipt_sequence FROM escrow WHERE address_base = ? LIMIT 1', [addressBase]))
+                   .then(rows => rows.length > 0 && Number(rows[0].receipt_sequence) === receipt.sequence);
+    }
+
+    // by idx_escrow_address_base
+    updateFundingTransaction(addressBase, fundingTransactionID) {
+        return this.database.query('UPDATE escrow SET funding_transaction_id = ? WHERE address_base = ?', [
+            fundingTransactionID,
+            addressBase
+        ]).then(() => undefined);
+    }
+
+    // by idx_escrow_address_base
+    updateStatus(addressBase, status) {
+        return this.database.query('UPDATE escrow SET `status` = ? WHERE address_base = ?', [
+            status,
+            addressBase
+        ]).then(() => undefined);
+    }
 }
