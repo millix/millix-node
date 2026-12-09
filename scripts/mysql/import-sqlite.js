@@ -4,7 +4,9 @@
 // version, and how the tests get their ledger. It opens the folder's main,
 // job engine and shard SQLite files read only and copies every table into the
 // MySQL databases the node makes on start (made here from scripts/mysql/ when
-// absent), 1,000 rows to a transaction. It refuses to copy into a MySQL
+// absent), 1,000 rows to a transaction: into the tables alone first, then the
+// procedures and indexes are made once over the copied rows (a fresh install
+// makes the same, on empty tables). It refuses to copy into a MySQL
 // database that already holds ledger rows, and ends by comparing each table's
 // row count on both sides. The server and database name come from
 // MILLIX_DATABASE_* as for the node; run it with babel-node.
@@ -150,8 +152,14 @@ export async function importSqlite({folder, log = () => undefined}) {
     const sourceList = await sources(folder, engine);
     const report     = {};
     try {
+        // the tables first, holding only their keys: the rows go in without
+        // updating every index row by row; the procedures and indexes are
+        // made once the rows are in
         for (const source of sourceList) {
-            await Database.initializeMysqlDatabase(source.pool, source.kind);
+            const [schema, ...rest] = Database.mysqlScripts(source.kind);
+            source.afterCopy        = rest;
+            await Database.createMysqlDatabase(source.pool.databaseName);
+            await Database.loadMysqlScripts(source.pool, [schema]);
         }
         for (const source of sourceList) {
             await refuseLedgerRows(source);
@@ -180,6 +188,11 @@ export async function importSqlite({folder, log = () => undefined}) {
             finally {
                 await sqliteClose(sqlite);
             }
+        }
+        for (const source of sourceList) {
+            const start = Date.now();
+            await Database.loadMysqlScripts(source.pool, source.afterCopy);
+            log(`[import-sqlite] ${source.pool.databaseName}: procedures and indexes made in ${Math.round((Date.now() - start) / 1000)} s`);
         }
     }
     finally {
