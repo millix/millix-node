@@ -182,4 +182,19 @@ export default class CloudBrokerMysql extends CloudBroker {
         return this.database.query('SELECT COUNT(DISTINCT transaction_id) AS transaction_count FROM cloud_broker_payout', [])
                    .then(rows => rows[0].transaction_count);
     }
+
+    /**
+     * every exit node the trial does not extend to, oldest first: the broker
+     * reads the whole list, in the order of
+     * idx_cloud_broker_trial_block_create_date
+     */
+    listTrialBlock() {
+        return this.database.query('SELECT * FROM cloud_broker_trial_block ORDER BY create_date, address_key_identifier', []);
+    }
+
+    // by the primary key
+    isTrialBlocked(addressKeyIdentifier) {
+        return this.database.query('SELECT address_key_identifier FROM cloud_broker_trial_block WHERE address_key_identifier = ?', [addressKeyIdentifier])
+                   .then(rows => rows.length > 0);
+    }
 }

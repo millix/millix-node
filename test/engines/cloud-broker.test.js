@@ -54,6 +54,12 @@ before(() => {
         }
         return answers;
     };
+    // a row written as the node writes it, by a statement both engines read
+    // alike (for a table whose own method is not under test)
+    CloudBroker.prototype.insertRow = function(sql, values) {
+        return this.database.query ? this.database.query(sql, values).then(() => undefined)
+                                   : new Promise((resolve, reject) => this.database.run(sql, values, err => err ? reject(err) : resolve()));
+    };
     // the answers of seededSteps with each value given as its type: a sum
     // or count is a number on both engines
     CloudBroker.prototype.typedSteps = async function(...steps) {
@@ -65,6 +71,7 @@ before(() => {
 after(() => {
     delete CloudBroker.prototype.seededSteps;
     delete CloudBroker.prototype.typedSteps;
+    delete CloudBroker.prototype.insertRow;
 });
 
 test('addCertificate leaves the same rows, keeping a certificate already stored by id or funding transaction', async() => {
@@ -208,4 +215,19 @@ test('countPayoutTransaction answers the same', async() => {
     const answers = await equal('cloud_broker', 'seededSteps', ['countPayoutTransaction'], ...PAYOUT_STEPS, ['countPayoutTransaction']);
     assert.deepStrictEqual([answers[0], answers[5]], [0, 2]);
     await equal('cloud_broker', 'typedSteps', ...PAYOUT_STEPS, ['countPayoutTransaction']);
+});
+
+const BLOCK = 'INSERT INTO cloud_broker_trial_block (address_key_identifier, create_date) VALUES (?, ?)';
+
+test('listTrialBlock answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps',
+        ['listTrialBlock'],
+        ['insertRow', BLOCK, [key(3), NOW]], ['insertRow', BLOCK, [key(1), NOW]], ['insertRow', BLOCK, [key(2), NOW - 60]],
+        ['listTrialBlock']);
+    assert.deepStrictEqual([answers[0], answers[4].map(row => row.address_key_identifier)], [[], [key(2), key(1), key(3)]]);
+});
+
+test('isTrialBlocked answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps', ['insertRow', BLOCK, [key(1), NOW]], ['isTrialBlocked', key(1)], ['isTrialBlocked', key(2)]);
+    assert.deepStrictEqual(answers.slice(1), [true, false]);
 });
