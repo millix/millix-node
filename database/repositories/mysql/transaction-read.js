@@ -194,27 +194,25 @@ export default Base => class TransactionReadMysql extends Base {
     // the wallet's latest `limit` transactions it spent in (inputs) or was paid
     // in (outputs), each with every output's amount summed, how many of the
     // wallet's rows in it are inputs and how many are double spent, newest
-    // first. The latest rows are SQLite's last inserted; MySQL keeps
-    // no insertion order, so the row's create_date is read in its place. The
-    // two lists joined are cut to `limit` in the order SQLite's UNION gives
-    // them (sorted by its columns). The wallet's latest inputs and outputs are
-    // read newest first from indexes transaction_input_wallet_latest and
-    // transaction_output_wallet_latest (address_key_identifier, create_date,
-    // then the key: the order asked for), stopping at `limit` (FORCE INDEX:
-    // also for a wallet holding most of the rows); each transaction and its
-    // outputs by their keys
+    // first. The latest rows are the last inserted (row_cursor, SQLite's row
+    // order). The two lists joined are cut to `limit` in the order SQLite's
+    // UNION gives them (sorted by its columns). The wallet's latest inputs and
+    // outputs are read newest first from indexes transaction_input_wallet_cursor
+    // and transaction_output_wallet_cursor (address_key_identifier,
+    // row_cursor), stopping at `limit` (FORCE INDEX: also for a wallet holding
+    // most of the rows); each transaction and its outputs by their keys
     getTransactionsByAddressKeyIdentifier(keyIdentifier, limit = 1000) {
         return this.database.query(
             'WITH wallet_row AS (' +
-            '(SELECT * FROM (SELECT ti.transaction_id, ti.is_double_spend, 1 AS withdrawal, t.transaction_date FROM transaction_input ti FORCE INDEX (transaction_input_wallet_latest) ' +
+            '(SELECT * FROM (SELECT ti.transaction_id, ti.is_double_spend, 1 AS withdrawal, t.transaction_date FROM transaction_input ti FORCE INDEX (transaction_input_wallet_cursor) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = ti.transaction_id ' +
             'WHERE ti.address_key_identifier = ? AND ti.status <> 3 ' +
-            'ORDER BY ti.create_date DESC, ti.transaction_id DESC, ti.input_position DESC LIMIT ?) AS spent) ' +
+            'ORDER BY ti.row_cursor DESC LIMIT ?) AS spent) ' +
             'UNION ' +
-            '(SELECT * FROM (SELECT o.transaction_id, o.is_double_spend, 0 AS withdrawal, t.transaction_date FROM transaction_output o FORCE INDEX (transaction_output_wallet_latest) ' +
+            '(SELECT * FROM (SELECT o.transaction_id, o.is_double_spend, 0 AS withdrawal, t.transaction_date FROM transaction_output o FORCE INDEX (transaction_output_wallet_cursor) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address_key_identifier = ? AND o.status <> 3 ' +
-            'ORDER BY o.create_date DESC, o.transaction_id DESC, o.output_position DESC LIMIT ?) AS paid) ' +
+            'ORDER BY o.row_cursor DESC LIMIT ?) AS paid) ' +
             'ORDER BY transaction_id, is_double_spend, withdrawal, transaction_date LIMIT ?' +
             '), ' +
             'wallet_side AS (SELECT transaction_id, SUM(withdrawal) AS withdrawal, COALESCE(SUM(is_double_spend), 0) AS is_double_spend FROM wallet_row GROUP BY transaction_id), ' +
@@ -301,6 +299,27 @@ export default Base => class TransactionReadMysql extends Base {
             'LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id WHERE i.output_transaction_id = ?',
             [transactionID]
         );
+    }
+
+    // the last row of transaction_output_attribute (row_cursor, SQLite's row
+    // order, the API's cursor), from row_cursor's unique index
+    getAttributeCursorMax() {
+        return this.database.query('SELECT MAX(row_cursor) AS cursor_max FROM transaction_output_attribute')
+                   .then(([row]) => amountOf(row.cursor_max) || 0);
+    }
+
+    // the cursor (row_cursor) and transaction of a key's inputs or outputs
+    // after a cursor, in row order: by index transaction_input_wallet_cursor
+    // or transaction_output_wallet_cursor (address_key_identifier, row_cursor),
+    // named (FORCE INDEX) also for a wallet holding most of the rows
+    listWalletRowSince(table, keyIdentifier, cursor) {
+        if (!['transaction_input', 'transaction_output'].includes(table)) {
+            return Promise.reject(new Error(`no table ${table}`));
+        }
+        return this.database.query(
+            `SELECT row_cursor AS \`cursor\`, transaction_id FROM ${table} FORCE INDEX (${table}_wallet_cursor) WHERE address_key_identifier = ? AND row_cursor > ? AND status <> 3 ORDER BY row_cursor`,
+            [keyIdentifier, cursor]
+        ).then(rows => rows.map(row => ({...row, cursor: amountOf(row.cursor)})));
     }
 
     // whom these transactions paid, other than the key (the fee left out): the

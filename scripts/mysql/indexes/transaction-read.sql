@@ -33,9 +33,10 @@ CREATE INDEX transaction_output_unspent_by_address ON transaction_output (is_sta
 CREATE INDEX transaction_input_wallet ON transaction_input (address_key_identifier, status, shard_id);
 
 -- getTransactionsByAddressKeyIdentifier: a wallet's latest inputs and
--- outputs, newest first (create_date, then the key), read until the limit
-CREATE INDEX transaction_input_wallet_latest ON transaction_input (address_key_identifier, create_date);
-CREATE INDEX transaction_output_wallet_latest ON transaction_output (address_key_identifier, create_date);
+-- outputs, newest first (row_cursor), read until the limit;
+-- listWalletRowSince: a wallet's inputs or outputs after a cursor, in order
+CREATE INDEX transaction_input_wallet_cursor ON transaction_input (address_key_identifier, row_cursor);
+CREATE INDEX transaction_output_wallet_cursor ON transaction_output (address_key_identifier, row_cursor);
 
 -- listTransactionParentOf (direction 'parent'): a transaction's parent links,
 -- from the index alone (the key adds transaction_id_parent)

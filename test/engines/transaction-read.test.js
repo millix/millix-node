@@ -301,3 +301,31 @@ test('listTransactionFiltered', async(t) => {
     assert.strictEqual(byNode.length, 20);
     assert.ok(counted[0].transaction_count >= 20);
 });
+
+test('getAttributeCursorMax', async(t) => {
+    const ledger = await equal('transaction', 'getAttributeCursorMax');
+    // the fixture has no attributes: two planted, the same on both engines
+    const {id}    = await sqliteGet(made.sqlite.main, 'SELECT transaction_id AS id FROM `transaction` ORDER BY transaction_id LIMIT 1');
+    const PLANT   = 'INSERT INTO transaction_output_attribute (transaction_id, attribute_type_id, shard_id, value, status, create_date) VALUES (?, ?, ?, ?, 1, 1735689600)';
+    const planted = await equal(SHARD_ZERO, 'selfTestPlantThen', [
+        [PLANT, [id, 'Adl87cz8kC190Nqc', 'shard', '{"file_list":[]}']],
+        [PLANT, [id, 'planted0000000000000', 'shard', '{}']]
+    ], 'getAttributeCursorMax');
+    t.diagnostic(`attribute cursor max: ${ledger} in the ledger's shard, ${planted} in shard zero after two`);
+    assert.strictEqual(ledger, 0);
+    assert.strictEqual(planted, 2);
+});
+
+test('listWalletRowSince', async(t) => {
+    for (const table of ['transaction_output', 'transaction_input']) {
+        // the busy wallet's 50th row in that table, as SQLite orders them
+        const {middle} = await sqliteGet(made.sqlite.main,
+            `SELECT rowid AS middle FROM ${table} WHERE address_key_identifier = ? ORDER BY rowid LIMIT 1 OFFSET 50`,
+            [made.ledger.busyWallet]);
+        const all   = await equal(SHARD_ZERO, 'listWalletRowSince', table, made.ledger.busyWallet, 0);
+        const since = await equal(SHARD_ZERO, 'listWalletRowSince', table, made.ledger.busyWallet, middle);
+        t.diagnostic(`${table}: ${all.length} rows, ${since.length} after cursor ${middle}`);
+        assert.ok(all.length > since.length && since.length > 0);
+    }
+    await assert.rejects(equal(SHARD_ZERO, 'listWalletRowSince', 'address', made.ledger.busyWallet, 0), /no table address/);
+});
