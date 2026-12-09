@@ -5,6 +5,7 @@
 require('../setup');
 const {test, before, after} = require('node:test');
 const {Database}            = require('../../database/database');
+const Job                   = require('../../database/repositories/job').default;
 const {equal, sameAfter, fixture} = require('./equal');
 
 // a new row's id and date the same on both engines, so its rows compare
@@ -20,7 +21,19 @@ before(async() => {
 
 after(() => {
     Database.generateID = generateID;
+    delete Job.prototype.jobTestAnswer;
+    delete Job.prototype.jobTestAfter;
 });
+
+// planted by this test only, on both engines (JobMysql extends Job): what a
+// method answers, a refusal included, so equal() compares a refusal too
+Job.prototype.jobTestAnswer = function(method, ...args) {
+    return this[method](...args).then(answer => ({answer}), err => ({refused: err === undefined ? 'nothing' : String(err.message || err)}));
+};
+// a read after a write on the same copy, so the read meets a row
+Job.prototype.jobTestAfter = function([write, writeArgs], [read, readArgs]) {
+    return this[write](...writeArgs).then(() => this.jobTestAnswer(read, ...readArgs));
+};
 
 // ---- node-099 ----
 
@@ -64,4 +77,20 @@ test('getJobTypeID', async() => {
 
 test('addJobGroup', async() => {
     await sameAfter('job', 'addJobGroup', ['jobtest_group'], ['job_group']);
+});
+
+// ---- node-102 ----
+
+test('getJobGroup', async() => {
+    await equal('job', 'getJobGroup', 'no_such_group');
+    await equal('job', 'jobTestAfter', ['addJobGroup', ['jobtest_group']], ['getJobGroup', ['jobtest_group']]);
+});
+
+test('addJobProcessor', async() => {
+    await sameAfter('job', 'addJobProcessor', ['10.0.0.1', 10000, 'jobtest_user', 'jobtest_password'], ['job_processor']);
+});
+
+test('getJobProcessor', async() => {
+    await equal('job', 'jobTestAnswer', 'getJobProcessor', 'no_such_address');
+    await equal('job', 'jobTestAfter', ['addJobProcessor', ['10.0.0.1', 10000, 'jobtest_user', 'jobtest_password']], ['getJobProcessor', ['10.0.0.1']]);
 });

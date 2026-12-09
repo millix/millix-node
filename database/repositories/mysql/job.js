@@ -73,4 +73,30 @@ export default class JobMysql extends Job {
         return this.database.query('INSERT INTO job_group (job_group_id, job_group_name) VALUES (?,?)', [groupID, group])
                    .then(() => groupID);
     }
+
+    // reads by the unique key job_group_name
+    getJobGroup(group) {
+        return this.database.query('SELECT job_group_id FROM job_group WHERE job_group_name = ?', [group])
+                   .then(rows => rows[0]);
+    }
+
+    addJobProcessor(ipAddress, port, user, password) {
+        const processorID = Database.generateID(20);
+        return this.database.query('INSERT INTO job_processor (processor_id, ip_address, port, rpc_user, rpc_password) VALUES (?,?,?,?,?)',
+            [
+                processorID,
+                ipAddress,
+                port,
+                user,
+                password
+            ])
+                   .then(() => processorID);
+    }
+
+    // reads by the unique key (ip_address, port, rpc_user); refuses, with
+    // nothing, when there is no processor at the address, as on SQLite
+    getJobProcessor(ipAddress) {
+        return this.database.query('SELECT * FROM job_processor WHERE ip_address = ? LIMIT 1', [ipAddress])
+                   .then(rows => rows[0] ? rows[0] : Promise.reject());
+    }
 }
