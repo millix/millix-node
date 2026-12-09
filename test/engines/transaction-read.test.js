@@ -52,3 +52,11 @@ test('getAddressBalance', async(t) => {
     assert.ok(stable > 0);
     assert.strictEqual(await equal(SHARD_ZERO, 'getAddressBalance', 'no-such-address', true), 0);
 });
+
+test('getAllWalletBalance', async(t) => {
+    const stable  = await equal('transaction', 'getAllWalletBalance', true);
+    const pending = await equal('transaction', 'getAllWalletBalance', false);
+    t.diagnostic(`wallets: ${stable.length} stable, ${pending.length} pending`);
+    assert.ok(stable.length > 0);
+    assert.ok(stable.some(row => row.address_key_identifier === made.ledger.busyWallet && row.balance_stable > 0));
+});

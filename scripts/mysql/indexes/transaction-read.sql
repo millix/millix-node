@@ -15,3 +15,7 @@ CREATE INDEX transaction_output_wallet_balance ON transaction_output (address_ke
 -- getAddressBalance: one address's unspent, not double spent outputs, stable
 -- or pending
 CREATE INDEX transaction_output_address_balance ON transaction_output (address, is_stable, is_spent, is_double_spend);
+
+-- getAllWalletBalance: every wallet's unspent, not double spent outputs,
+-- stable or pending, grouped by wallet and summed from the index alone
+CREATE INDEX transaction_output_unspent_by_wallet ON transaction_output (is_stable, is_spent, is_double_spend, address_key_identifier, status, amount);
