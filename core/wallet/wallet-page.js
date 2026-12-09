@@ -133,7 +133,11 @@ const WALLET_TRANSACTION = `WITH wallet AS (
  * @param own    false leaves out the wallet's own moves
  * @param search from parseSearch
  */
-export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
+export function walletTransactionQuery(...args) {
+    return forEngine('walletTransactionQuery', walletTransactionQuerySqlite)(...args);
+}
+
+function walletTransactionQuerySqlite(key, {own = true, search = {}} = {}) {
     const parameters = [key];
     const where      = [];
     if (!own) {
@@ -157,7 +161,7 @@ export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
         where.push(any.length ? `(${any.join(' OR ')})` : '0');
     }
     return {
-        sql: `${forEngine('WALLET_TRANSACTION', WALLET_TRANSACTION)} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
+        sql: `${WALLET_TRANSACTION} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
         parameters
     };
 }

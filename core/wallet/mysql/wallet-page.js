@@ -41,6 +41,46 @@ wallet AS (
 )`;
 
 /**
+ * list_wallet_transaction_page's rows: WALLET_TRANSACTION and its where clause,
+ * optionally only the wallet's transactions with others, and those whose id
+ * starts with a text, whose amount for the wallet is one asked for, or that
+ * the key searched for took part in (an output or an input of its own). Plain
+ * ? in the order they stand: the key once (in k), then the search's.
+ * {columns}, ORDER BY and LIMIT are the page code's.
+ * @param key    the wallet's address key identifier
+ * @param own    false leaves out the wallet's own moves
+ * @param search from parseSearch
+ */
+export function walletTransactionQuery(key, {own = true, search = {}} = {}) {
+    const parameters = [key];
+    const where      = [];
+    if (!own) {
+        where.push('is_own = 0');
+    }
+    const any = [];
+    if (search.transaction_id) {
+        parameters.push(search.transaction_id, `${search.transaction_id}~`);
+        any.push('(transaction_id >= ? AND transaction_id < ?)');
+    }
+    if (search.amount) {
+        parameters.push(search.amount);
+        any.push('ABS(amount_net) = ?');
+    }
+    if (search.key && search.key !== key) {
+        parameters.push(search.key, search.key);
+        any.push(`(EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = wallet_row.transaction_id AND o.address_key_identifier = ?)
+            OR EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = wallet_row.transaction_id AND i.address_key_identifier = ?))`);
+    }
+    if (search.transaction_id || search.amount || search.key) {
+        where.push(any.length ? `(${any.join(' OR ')})` : 'FALSE');
+    }
+    return {
+        sql: `${WALLET_TRANSACTION} SELECT {columns} FROM wallet_row${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`,
+        parameters
+    };
+}
+
+/**
  * list_unspent_output_page: a wallet's unspent outputs, stable, pending or
  * both, optionally only those whose transaction id starts with a text or
  * whose amount is one asked for. The outputs are read by the wallet's index;
