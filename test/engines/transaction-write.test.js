@@ -814,3 +814,10 @@ test('timeoutTransaction sends nothing while switched off, as on develop; transa
     assert.deepStrictEqual([row.is_timeout, row.timeout_date, row.is_stable, row.stable_date], [1, 1767225600, 1, 1767225600]);
     assert.ok(['transaction_signature', 'transaction_input', 'transaction_output'].every(table => rows[table].every(r => r.transaction_id !== transactionID)));
 });
+
+test('transaction_expire_transactions_on_shard runs on a copy of the fixture without an error', async() => {
+    const [{keys}] = await readFixture('SELECT json_group_array(address_key_identifier) AS keys FROM (SELECT DISTINCT address_key_identifier FROM transaction_output ORDER BY address_key_identifier LIMIT 3)');
+    // the procedure alone on MySQL; nothing on SQLite
+    await equal('transaction', 'testCall', 'transaction_expire_transactions_on_shard', [1735700000, keys]);
+    await equal('transaction', 'testCall', 'transaction_expire_transactions_on_shard', [1735700000, '[]']);
+});
