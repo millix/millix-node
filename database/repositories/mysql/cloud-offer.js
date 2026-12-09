@@ -2,6 +2,8 @@
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
 import CloudOffer from '../cloud-offer';
+import {Database} from '../../database';
+import ntp from '../../../core/ntp';
 
 export default class CloudOfferMysql extends CloudOffer {
 
@@ -46,5 +48,42 @@ export default class CloudOfferMysql extends CloudOffer {
     getOfferByID(offerID) {
         return this.database.query('SELECT `offer` FROM cloud_offer WHERE offer_id = ?', [offerID])
                    .then(rows => rows.length > 0 ? JSON.parse(rows[0].offer) : undefined);
+    }
+
+    // by the unique key on address_key_identifier, service
+    getOffer(addressKeyIdentifier, service) {
+        return this.database.query('SELECT `offer` FROM cloud_offer WHERE address_key_identifier = ? AND `service` = ?', [
+            addressKeyIdentifier,
+            service
+        ]).then(rows => rows.length > 0 ? JSON.parse(rows[0].offer) : undefined);
+    }
+
+    /**
+     * lists offers whose end date is still in the future, by
+     * idx_cloud_offer_service_country_end_date (the node lists by service,
+     * its API by service and country) or, with no service, by
+     * idx_cloud_offer_end_date.
+     * @param where {service, country, address_key_identifier}
+     * @param orderBy
+     * @param limit
+     * @return {Promise<Array>} the signed offers
+     */
+    listOffers(where, orderBy, limit) {
+        const now = Math.floor(ntp.now().getTime() / 1000);
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT `offer` FROM cloud_offer', {
+            ...where,
+            end_date_min: now + 1
+        }, orderBy, limit);
+        return this.database.query(sql, parameters)
+                   .then(rows => rows.map(row => JSON.parse(row.offer)));
+    }
+
+    // by idx_cloud_offer_end_date
+    removeExpiredOffers() {
+        const now = Math.floor(ntp.now().getTime() / 1000);
+        return this.database.query('DELETE FROM cloud_offer WHERE end_date <= ?', [now]).then(() => undefined);
     }
 }
