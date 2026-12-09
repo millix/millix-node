@@ -143,16 +143,28 @@ async function describeSqlite(pool) {
     return result;
 }
 
+// the tables develop reads rowid from
+const {ROW_CURSOR_TABLES} = require('./fixture');
+
 async function describeMysql(admin, database) {
     const tables  = (await admin.query('SELECT table_name AS name FROM information_schema.tables WHERE table_schema = ? ORDER BY table_name', [database])).map(row => row.name);
-    const columns = await admin.query('SELECT table_name AS t, column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt, extra FROM information_schema.columns WHERE table_schema = ? ORDER BY ordinal_position', [database]);
+    const columns = await admin.query('SELECT table_name AS t, column_name AS name, data_type AS type, is_nullable AS nullable, column_default AS dflt, extra AS extra FROM information_schema.columns WHERE table_schema = ? ORDER BY ordinal_position', [database]);
     const keys    = await admin.query('SELECT table_name AS t, index_name AS name, non_unique AS non_unique, column_name AS col FROM information_schema.statistics WHERE table_schema = ? ORDER BY table_name, index_name, seq_in_index', [database]);
     const result  = {};
+    const rowCursors = {};
+    Object.defineProperty(result, 'rowCursors', {value: rowCursors});
     for (const table of tables) {
         const byIndex = {};
         keys.filter(k => k.t === table && Number(k.non_unique) === 0).forEach(k => (byIndex[k.name] = byIndex[k.name] || []).push(k.col));
+        // row_cursor stands for SQLite's rowid (the API's cursor): it is
+        // compared on its own, not as a column SQLite lacks
+        const rowCursor = columns.find(c => c.t === table && c.name === 'row_cursor');
+        if (rowCursor) {
+            rowCursors[table] = `${rowCursor.type} ${rowCursor.nullable === 'NO' ? 'not null' : 'null'} ${rowCursor.extra} ${(byIndex.row_cursor || []).join(',') === 'row_cursor' ? 'unique' : 'not unique'}`;
+            delete byIndex.row_cursor;
+        }
         result[table] = {
-            columns   : Object.fromEntries(columns.filter(c => c.t === table).map(c => [
+            columns   : Object.fromEntries(columns.filter(c => c.t === table && c.name !== 'row_cursor').map(c => [
                 c.name, {
                     type    : TYPE_MAP.mysql(c.type),
                     not_null: c.nullable === 'NO',
@@ -263,6 +275,14 @@ for (const name of Object.keys(SCHEMAS)) {
         const {sqlite, mysql} = described[name];
         assert.ok(Object.keys(sqlite).length > 0, 'sqlite has tables');
         assert.deepStrictEqual(differences(sqlite, mysql), []);
+    });
+}
+
+for (const name of Object.keys(SCHEMAS)) {
+    test(`scripts/mysql/schema/${name}.sql gives row_cursor (SQLite's rowid, the API's cursor) to every table the node reads rowid from, and no other`, () => {
+        const {sqlite, mysql} = described[name];
+        const expected        = Object.fromEntries(ROW_CURSOR_TABLES.filter(table => sqlite[table]).map(table => [table, 'bigint not null auto_increment unique']));
+        assert.deepStrictEqual(mysql.rowCursors, expected);
     });
 }
 

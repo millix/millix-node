@@ -10,7 +10,7 @@ const fs                = require('fs');
 const sqlite3           = require('sqlite3');
 const configModule      = require('../../core/config/config');
 const {Pool: MysqlPool} = require('../../database/mysql/pool');
-const {fixture, makeFixture, dropDatabases, LEDGER} = require('./fixture');
+const {fixture, makeFixture, dropDatabases, LEDGER, ROW_CURSOR_TABLES} = require('./fixture');
 
 const config = configModule.default;
 
@@ -29,7 +29,8 @@ function sqliteRows(file) {
             const all    = sql => new Promise((ok, fail) => database.all(sql, (e, rows) => e ? fail(e) : ok(rows)));
             const result = {};
             for (const {name} of await all('SELECT name FROM sqlite_master WHERE type = \'table\' AND name NOT LIKE \'sqlite_%\'')) {
-                result[name] = await all(`SELECT * FROM "${name}"`);
+                // a table whose rowid is the API's cursor: rowid as MySQL's row_cursor
+                result[name] = await all(`SELECT ${ROW_CURSOR_TABLES.includes(name) ? 'rowid AS row_cursor, *' : '*'} FROM "${name}"`);
             }
             database.close(() => resolve(result));
         });
