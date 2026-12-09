@@ -9,12 +9,16 @@
 CREATE INDEX transaction_output_fee_range ON transaction_output (output_position, amount);
 
 -- getWalletBalance: one wallet's unspent, not double spent outputs, stable or
--- pending
-CREATE INDEX transaction_output_wallet_balance ON transaction_output (address_key_identifier, is_stable, is_spent, is_double_spend);
+-- pending; getWalletUnstableTransactions, countWalletUnstableTransactions,
+-- getTransactionByAddressKeyIdentifier: one wallet's outputs and their
+-- transactions (status and shard_id make it enough on its own, also for a
+-- wallet holding a large share of the outputs)
+CREATE INDEX transaction_output_wallet_balance ON transaction_output (address_key_identifier, is_stable, is_spent, is_double_spend, status, shard_id);
 
 -- getAddressBalance: one address's unspent, not double spent outputs, stable
--- or pending
-CREATE INDEX transaction_output_address_balance ON transaction_output (address, is_stable, is_spent, is_double_spend);
+-- or pending; getTransactionByOutputAddress: the transactions paying the
+-- address by their output's create_date, from the index alone
+CREATE INDEX transaction_output_address_balance ON transaction_output (address, is_stable, is_spent, is_double_spend, create_date);
 
 -- getAllWalletBalance: every wallet's unspent, not double spent outputs,
 -- stable or pending, grouped by wallet and summed from the index alone
@@ -23,3 +27,7 @@ CREATE INDEX transaction_output_unspent_by_wallet ON transaction_output (is_stab
 -- getAllAddressBalance: every address's unspent, not double spent outputs,
 -- stable or pending, grouped by address and summed from the index alone
 CREATE INDEX transaction_output_unspent_by_address ON transaction_output (is_stable, is_spent, is_double_spend, address, status, amount);
+
+-- getTransactionByAddressKeyIdentifier, getProxyCandidates: the inputs a
+-- wallet spends, with their shard, from the index alone
+CREATE INDEX transaction_input_wallet ON transaction_input (address_key_identifier, status, shard_id);

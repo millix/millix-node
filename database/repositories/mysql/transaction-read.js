@@ -38,13 +38,14 @@ export default Base => class TransactionReadMysql extends Base {
 
     // summed from the wallet's unspent outputs when read; index
     // transaction_output_wallet_balance (address_key_identifier, is_stable,
-    // is_spent, is_double_spend). STRAIGHT_JOIN: the outputs are read first,
+    // is_spent, is_double_spend, status, shard_id). STRAIGHT_JOIN: the outputs are read first,
     // by the index, and each one's transaction by its key, also for a wallet
     // holding most of the outputs (where the optimizer would read every
-    // transaction)
+    // transaction, or every output: FORCE INDEX keeps the read to the
+    // wallet's own outputs)
     getWalletBalance(keyIdentifier, stable) {
         return this.database.query(
-            'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o ' +
+            'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o FORCE INDEX (transaction_output_wallet_balance) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address_key_identifier = ? AND o.is_stable = ? AND o.is_spent = 0 AND o.is_double_spend = 0 ' +
             `AND t.status <> 3 AND o.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE}`,
@@ -54,10 +55,11 @@ export default Base => class TransactionReadMysql extends Base {
 
     // summed from the address's unspent outputs when read; index
     // transaction_output_address_balance (address, is_stable, is_spent,
-    // is_double_spend); STRAIGHT_JOIN as in getWalletBalance
+    // is_double_spend, create_date); STRAIGHT_JOIN and FORCE INDEX as in
+    // getWalletBalance
     getAddressBalance(address, stable) {
         return this.database.query(
-            'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o ' +
+            'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o FORCE INDEX (transaction_output_address_balance) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address = ? AND o.is_stable = ? AND o.is_spent = 0 AND o.is_double_spend = 0 ' +
             `AND t.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE}`,
@@ -123,6 +125,69 @@ export default Base => class TransactionReadMysql extends Base {
                 'WHERE t.transaction_date > ? ORDER BY o.output_date, t.transaction_id LIMIT 100',
                 [address, dateTime]
             );
+        });
+    }
+
+    // the transactions the wallet spends from (inputs, by index
+    // transaction_input_wallet) or pays (outputs, by index
+    // transaction_output_wallet_balance), each once
+    getTransactionByAddressKeyIdentifier(addressKeyIdentifier, returnValidTransactions = false) {
+        return this.database.query(
+            'SELECT transaction_id, shard_id FROM transaction_input WHERE address_key_identifier = ? AND status <> 3 ' +
+            'UNION ' +
+            'SELECT transaction_id, shard_id FROM transaction_output WHERE address_key_identifier = ? AND status <> 3' +
+            (returnValidTransactions ? ' AND is_stable = 1 AND is_double_spend = 0' : ''),
+            [addressKeyIdentifier, addressKeyIdentifier]
+        );
+    }
+
+    // the n earliest (node, wallet, proxy key) of wallets holding a proxy key
+    // attribute (9MgxVxyXsM2EozHVUZgw) that spent in a transaction of a node
+    // other than excludeNodeID, each once, by its earliest transaction (MySQL
+    // refuses SQLite's DISTINCT ordered by a column it does not select). The
+    // candidates are found from indexes alone: the wallets holding the key by
+    // address_attribute_type (address_attribute_type_id, address_base,
+    // status; main database), their inputs by transaction_input_wallet, each transaction
+    // by its key; a wallet holds one attribute of a type (the key of
+    // address_attribute), so grouping by node and wallet is grouping by its
+    // value too, which is read by key for the n candidates only
+    getProxyCandidates(n, excludeNodeID) {
+        const PROXY_KEY = '9MgxVxyXsM2EozHVUZgw';
+        return this.database.query(
+            'SELECT c.node_id_origin, c.address_key_identifier, a.value FROM (' +
+            'SELECT t.node_id_origin, ti.address_key_identifier, MIN(t.transaction_date) AS first_date FROM address_attribute k ' +
+            'STRAIGHT_JOIN transaction_input ti ON ti.address_key_identifier = k.address_base ' +
+            'STRAIGHT_JOIN `transaction` t ON t.transaction_id = ti.transaction_id ' +
+            'WHERE k.address_attribute_type_id = ? AND k.status <> 3 AND t.node_id_origin <> ? ' +
+            'GROUP BY t.node_id_origin, ti.address_key_identifier ' +
+            'ORDER BY first_date, t.node_id_origin, ti.address_key_identifier LIMIT ?' +
+            ') AS c STRAIGHT_JOIN address_attribute a ON a.address_base = c.address_key_identifier AND a.address_attribute_type_id = ? ' +
+            'ORDER BY c.first_date, c.node_id_origin, c.address_key_identifier',
+            [PROXY_KEY, excludeNodeID, Number(n), PROXY_KEY]
+        );
+    }
+
+    // each listed node's default address and proxy fee, in a random order,
+    // read by node_attribute's key (node_id, attribute_type_id)
+    getPeersAsProxyCandidate(nodeIDList) {
+        if (nodeIDList.length === 0) {
+            return Promise.resolve([]);
+        }
+        const nodes = nodeIDList.map(() => '?').join(', ');
+        return this.database.query(
+            'SELECT ad.node_id, ad.value AS node_address_default, f.value AS transaction_fee FROM node_attribute ad ' +
+            'INNER JOIN node_attribute f ON f.node_id = ad.node_id AND f.attribute_type_id = ? ' +
+            `WHERE ad.node_id IN (${nodes}) AND ad.attribute_type_id = ? ORDER BY RAND()`,
+            [this.normalizationRepository.get('transaction_fee'), ...nodeIDList, this.normalizationRepository.get('address_default')]
+        ).then(rows => {
+            rows.forEach(row => {
+                try {
+                    row.transaction_fee = JSON.parse(row.transaction_fee).transaction_fee_proxy;
+                }
+                catch (e) {
+                }
+            });
+            return rows;
         });
     }
 

@@ -44,17 +44,21 @@ before(async() => {
     recentFrom   = (await sqliteGet(made.sqlite.main,
         'SELECT DISTINCT t.transaction_date FROM transaction_output o JOIN `transaction` t ON t.transaction_id = o.transaction_id WHERE o.address = ? ORDER BY t.transaction_date DESC LIMIT 1 OFFSET 50',
         [busyAddress])).transaction_date;
-    TransactionSqlite.prototype.selfTestUnstableThen = function(method, ...args) {
-        return new Promise((resolve, reject) => this.database.run(MAKE_UNSTABLE, [made.ledger.busyWallet, unstableFrom], err => err ? reject(err) : resolve()))
-            .then(() => this[method](...args));
+    TransactionSqlite.prototype.selfTestPlantThen = async function(plants, method, ...args) {
+        for (const [sql, parameters] of plants) {
+            await new Promise((resolve, reject) => this.database.run(sql, parameters, err => err ? reject(err) : resolve()));
+        }
+        return this[method](...args);
     };
-    // the planted statement is the test's, not the repository's: it is kept
-    // out of the log the explain check reads
-    TransactionMysql.prototype.selfTestUnstableThen  = async function(method, ...args) {
+    // the planted statements are the test's, not the repository's: they are
+    // kept out of the log the explain check reads
+    TransactionMysql.prototype.selfTestPlantThen  = async function(plants, method, ...args) {
         const log = process.env.MILLIX_SQL_LOG;
         delete process.env.MILLIX_SQL_LOG;
         try {
-            await this.database.query(MAKE_UNSTABLE, [made.ledger.busyWallet, unstableFrom]);
+            for (const [sql, parameters] of plants) {
+                await this.database.query(sql, parameters);
+            }
         }
         finally {
             if (log) {
@@ -65,9 +69,14 @@ before(async() => {
     };
 });
 
+// the busy wallet's later outputs made unstable
+function unstable() {
+    return [[MAKE_UNSTABLE, [made.ledger.busyWallet, unstableFrom]]];
+}
+
 after(() => {
-    delete TransactionSqlite.prototype.selfTestUnstableThen;
-    delete TransactionMysql.prototype.selfTestUnstableThen;
+    delete TransactionSqlite.prototype.selfTestPlantThen;
+    delete TransactionMysql.prototype.selfTestPlantThen;
 });
 
 test('getSuggestedNetworkFee', async(t) => {
@@ -110,16 +119,16 @@ test('getAllAddressBalance', async(t) => {
 });
 
 test('getWalletUnstableTransactions', async(t) => {
-    const [first] = await equal(SHARD_ZERO, 'selfTestUnstableThen', 'getWalletUnstableTransactions', made.ledger.busyWallet);
+    const [first] = await equal(SHARD_ZERO, 'selfTestPlantThen', unstable(), 'getWalletUnstableTransactions', made.ledger.busyWallet);
     assert.ok(first && first.transaction_id);
-    const [second] = await equal(SHARD_ZERO, 'selfTestUnstableThen', 'getWalletUnstableTransactions', made.ledger.busyWallet, [first.transaction_id]);
+    const [second] = await equal(SHARD_ZERO, 'selfTestPlantThen', unstable(), 'getWalletUnstableTransactions', made.ledger.busyWallet, [first.transaction_id]);
     assert.ok(second && second.transaction_id !== first.transaction_id);
     t.diagnostic(`first unstable ${first.transaction_id}, next ${second.transaction_id}`);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getWalletUnstableTransactions', made.ledger.busyWallet, []), []);
 });
 
 test('countWalletUnstableTransactions', async(t) => {
-    const count = await equal(SHARD_ZERO, 'selfTestUnstableThen', 'countWalletUnstableTransactions', made.ledger.busyWallet);
+    const count = await equal(SHARD_ZERO, 'selfTestPlantThen', unstable(), 'countWalletUnstableTransactions', made.ledger.busyWallet);
     t.diagnostic(`unstable outputs: ${count}`);
     assert.ok(count > 0);
     assert.strictEqual(await equal(SHARD_ZERO, 'countWalletUnstableTransactions', made.ledger.busyWallet), 0);
@@ -131,4 +140,41 @@ test('getTransactionByOutputAddress', async(t) => {
     t.diagnostic(`transactions paying the address: ${all.length} from the start, ${later.length} recent`);
     assert.strictEqual(all.length, 100);
     assert.strictEqual(later.length, 50);
+});
+
+test('getTransactionByAddressKeyIdentifier', async(t) => {
+    const all   = await equal(SHARD_ZERO, 'getTransactionByAddressKeyIdentifier', made.ledger.busyWallet);
+    const valid = await equal(SHARD_ZERO, 'selfTestPlantThen', unstable(), 'getTransactionByAddressKeyIdentifier', made.ledger.busyWallet, true);
+    t.diagnostic(`busy wallet's transactions: ${all.length}, ${valid.length} once its later outputs are unstable`);
+    assert.ok(all.length > valid.length && valid.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionByAddressKeyIdentifier', 'no-such-wallet'), []);
+});
+
+test('getProxyCandidates', async(t) => {
+    const all  = await equal(SHARD_ZERO, 'getProxyCandidates', 1000, 'no-such-node');
+    const five = await equal(SHARD_ZERO, 'getProxyCandidates', 5, 'no-such-node');
+    t.diagnostic(`proxy candidates: ${all.length}, first five ${five.map(row => row.address_key_identifier).join(' ')}`);
+    assert.ok(all.length > 5);
+    assert.strictEqual(five.length, 5);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getProxyCandidates', 1000, all[0].node_id_origin), []);
+});
+
+test('getPeersAsProxyCandidate', async(t) => {
+    // node_attribute of three nodes, by the node's normalized attribute types
+    const plants = [];
+    const types  = {};
+    await equal(SHARD_ZERO, 'selfTestPlantThen', [], 'getPeersAsProxyCandidate', []);
+    for (const name of ['address_default', 'transaction_fee']) {
+        types[name] = (await sqliteGet(made.sqlite.main, 'SELECT normalization_id FROM normalization WHERE normalization_name = ?', [name])).normalization_id;
+    }
+    const PLANT = 'INSERT INTO node_attribute (node_id, attribute_type_id, value, status, create_date) VALUES (?, ?, ?, 1, 1735689600)';
+    plants.push([PLANT, ['nodeA', types.address_default, 'nodeA.example:30000']]);
+    plants.push([PLANT, ['nodeA', types.transaction_fee, JSON.stringify({transaction_fee_proxy: 1000})]]);
+    plants.push([PLANT, ['nodeB', types.address_default, 'nodeB.example:30000']]);
+    plants.push([PLANT, ['nodeB', types.transaction_fee, 'not json']]);
+    plants.push([PLANT, ['nodeC', types.address_default, 'nodeC.example:30000']]);
+    const peers = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getPeersAsProxyCandidate', ['nodeA', 'nodeB', 'nodeC', 'nodeD']);
+    t.diagnostic(`peers: ${JSON.stringify(peers)}`);
+    assert.strictEqual(peers.length, 2);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getPeersAsProxyCandidate', []), []);
 });
