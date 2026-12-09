@@ -531,3 +531,28 @@ test('listTransactionSpendingOutput', async(t) => {
     assert.ok(rows.length > 0 && rows.every(row => row.transaction_date instanceof Date));
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionSpendingOutput', 'no-such-transaction', 0), []);
 });
+
+test('getSpendTransactions', async(t) => {
+    const [transactionID] = await spentIn();
+    const input    = await sqliteGet(made.sqlite.main, 'SELECT output_transaction_id FROM transaction_input WHERE transaction_id = ? AND input_position = 0', [transactionID]);
+    const spenders = await equal(SHARD_ZERO, 'getSpendTransactions', input.output_transaction_id);
+    t.diagnostic(`spenders of ${input.output_transaction_id}'s outputs: ${spenders.length}`);
+    assert.ok(spenders.some(row => row.transaction_id === transactionID));
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getSpendTransactions', 'no-such-transaction'), []);
+});
+
+test('getOutputSpendDate', async(t) => {
+    const [transactionID] = await spentIn();
+    const input = await sqliteGet(made.sqlite.main, 'SELECT output_transaction_id, output_position FROM transaction_input WHERE transaction_id = ? AND input_position = 0', [transactionID]);
+    const date  = await equal(SHARD_ZERO, 'getOutputSpendDate', input.output_transaction_id, input.output_position);
+    t.diagnostic(`${input.output_transaction_id}:${input.output_position} spent on ${date}`);
+    assert.ok(date > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getOutputSpendDate', 'no-such-transaction', 0), null);
+});
+
+test('getFreeOutput', async(t) => {
+    const free = await equal(SHARD_ZERO, 'getFreeOutput', made.ledger.busyWallet);
+    t.diagnostic(`busy wallet's free outputs: ${free.length}`);
+    assert.ok(free.length > 0 && free.every(row => !('row_cursor' in row)));
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getFreeOutput', 'no-such-wallet'), []);
+});

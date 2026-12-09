@@ -754,6 +754,44 @@ export default Base => class TransactionReadMysql extends Base {
         });
     }
 
+    // the transactions spending any output of a transaction, without an
+    // unbound signer; by transaction_input_spent_output and the keys
+    getSpendTransactions(transactionID) {
+        return this.database.query(
+            'SELECT i.transaction_id FROM transaction_input i INNER JOIN `transaction` t ON i.transaction_id = t.transaction_id ' +
+            'WHERE i.output_transaction_id = ? AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id AND s.status = ?)',
+            [transactionID, UNBOUND_SIGNER_STATUS]
+        );
+    }
+
+    // the earliest date a valid transaction without an unbound signer spent
+    // an output; by transaction_input_spent_output and the keys
+    getOutputSpendDate(transactionID, outputPosition) {
+        return this.database.query(
+            'SELECT MIN(t.transaction_date) AS transaction_date FROM `transaction` t ' +
+            'INNER JOIN transaction_input i ON i.transaction_id = t.transaction_id ' +
+            'INNER JOIN transaction_output o ON i.transaction_id = o.transaction_id ' +
+            'WHERE i.output_transaction_id = ? AND i.output_position = ? AND o.status <> 3 AND o.is_double_spend = 0 ' +
+            'AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id AND s.status = ?)',
+            [transactionID, outputPosition, UNBOUND_SIGNER_STATUS]
+        ).then(([row]) => amountOf(row.transaction_date));
+    }
+
+    // a wallet's stable, unspent, valid outputs of transactions dated before
+    // now, but NFT and bridge addresses', with the transaction's date; an
+    // error answers nothing, as on SQLite; by transaction_output_wallet_balance
+    // and the transaction's key
+    getFreeOutput(addressKeyIdentifier) {
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date FROM transaction_output ` +
+            'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
+            'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
+            'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
+            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE}`,
+            [addressKeyIdentifier, Math.floor(ntp.now().getTime() / 1000), ...addressExclusions()]
+        ).catch(() => undefined);
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
