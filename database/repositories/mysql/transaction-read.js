@@ -965,6 +965,38 @@ export default Base => class TransactionReadMysql extends Base {
         });
     }
 
+    // the transactions a wallet spent in or was paid by, matching a where
+    // (whereOf; the wallet is added to it, as on SQLite), each side in an
+    // order to a limit, then the two together in the order to the limit from
+    // an offset, the date as a Date; each side by the wallet's index
+    // (transaction_input_wallet, transaction_output_wallet_balance), each
+    // transaction by its key
+    listTransactionsWithKeyIdentifier(keyIdentifier, where, orderBy, limit, shardID, offset) {
+        if (!keyIdentifier) {
+            return Promise.resolve([]);
+        }
+        where['address_key_identifier'] = keyIdentifier;
+        const filter = whereOf(where);
+        const order  = orderBy ? ` ORDER BY ${orderBy}` : '';
+        const side   = table => `SELECT DISTINCT \`transaction\`.* FROM ${table} LEFT JOIN \`transaction\` USING (transaction_id)` +
+                                filter.sql + order + (limit ? ' LIMIT ?' : '');
+        const page   = limit ? [...filter.parameters, Number(limit)] : filter.parameters;
+        const parameters = [...page, ...page];
+        let sql      = `SELECT * FROM (${side('transaction_input')}) AS spent UNION SELECT * FROM (${side('transaction_output')}) AS paid` + order;
+        if (limit) {
+            sql += ' LIMIT ?';
+            parameters.push(Number(limit));
+        }
+        if (offset) {
+            sql += ' OFFSET ?';
+            parameters.push(Number(offset));
+        }
+        return this.database.query(sql, parameters).then(rows => {
+            rows.forEach(row => row.transaction_date = new Date(row.transaction_date * 1000));
+            return rows;
+        });
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

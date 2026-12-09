@@ -690,3 +690,20 @@ test('listTransactions', async(t) => {
     t.diagnostic(`from ${recentFrom}: ${page.length}; newest ${newest[0].transaction_id}; listed ${listed.length}; in shard from 5: ${inShard.length}`);
     assert.ok(page.length > 0 && newest.length === 1 && listed.length === 10 && inShard.length === 10);
 });
+
+test('listTransactionsWithKeyIdentifier', async(t) => {
+    // as the API reads them: a wallet's transactions in a date range, stable,
+    // newest first to a limit
+    const where = () => ({
+        transaction_date_begin           : unstableFrom,
+        transaction_date_end             : undefined,
+        '`transaction`.is_stable'        : 1,
+        '`transaction`.shard_id'         : undefined
+    });
+    const all    = await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', made.ledger.busyWallet, where(), 'transaction_date desc', 1000);
+    const latest = await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', made.ledger.busyWallet, where(), 'transaction_date desc', 20);
+    t.diagnostic(`busy wallet's transactions from ${unstableFrom}: ${all.length}; newest 20: ${latest.length}`);
+    assert.ok(all.length > 20 && latest.length === 20);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', 'no-such-wallet', where(), 'transaction_date desc', 1000), []);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', undefined, where()), []);
+});
