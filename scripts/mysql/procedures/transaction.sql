@@ -527,4 +527,58 @@ BEGIN
     COMMIT;
 END$$
 
+-- setPathAsStableFrom: every transaction reached from the transaction through
+-- its inputs, by an input of status 1 (the transaction itself included), made
+-- stable and not double spent, with its outputs' spent marks read again from
+-- their spenders, in one transaction. The chain is one WITH RECURSIVE read once
+-- (SQLite's temporary table, per connection on MySQL, so no lock); a spender in
+-- the chain counts as not double spent, as it is once the statement is done
+CREATE PROCEDURE transaction_set_path_as_stable_from(IN p_transaction_id VARCHAR(50), IN p_now BIGINT)
+BEGIN
+    DECLARE v_chain JSON;
+    DECLARE v_depth BIGINT DEFAULT @@SESSION.cte_max_recursion_depth;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SET SESSION cte_max_recursion_depth = v_depth; ROLLBACK; RESIGNAL; END;
+    -- the chain runs as deep as the ledger (SQLite has no limit)
+    SET SESSION cte_max_recursion_depth = 4294967295;
+    START TRANSACTION;
+    SELECT COALESCE(JSON_ARRAYAGG(chain.transaction_id), JSON_ARRAY()) INTO v_chain
+    FROM (
+        WITH RECURSIVE transaction_input_chain (transaction_id, status) AS (
+            SELECT CAST(p_transaction_id AS CHAR(50)) COLLATE utf8mb4_0900_bin, 1
+            UNION
+            SELECT i.output_transaction_id, i.status
+            FROM transaction_input i
+            INNER JOIN transaction_input_chain c ON i.transaction_id = c.transaction_id
+        )
+        SELECT DISTINCT transaction_id FROM transaction_input_chain WHERE status = 1
+    ) chain;
+    SET SESSION cte_max_recursion_depth = v_depth;
+    UPDATE `transaction` t
+    INNER JOIN JSON_TABLE(v_chain, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS c ON c.transaction_id = t.transaction_id
+    SET t.is_stable = 1, t.stable_date = p_now;
+    UPDATE transaction_input i
+    INNER JOIN JSON_TABLE(v_chain, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS c ON c.transaction_id = i.transaction_id
+    SET i.is_double_spend = 0, i.double_spend_date = NULL;
+    UPDATE transaction_output o
+    INNER JOIN JSON_TABLE(v_chain, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS c ON c.transaction_id = o.transaction_id
+    LEFT JOIN (
+        -- the earliest transaction spending each output, of those spending it
+        -- with an output not unbound (3) nor double spent (SQLite takes its
+        -- first row)
+        SELECT i.output_transaction_id, i.output_position, MIN(t.transaction_date) AS spent_date
+        FROM JSON_TABLE(v_chain, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS source
+        INNER JOIN transaction_input i ON i.output_transaction_id = source.transaction_id
+        LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id
+        WHERE EXISTS (
+            SELECT 1 FROM transaction_output o2
+            WHERE o2.transaction_id = i.transaction_id AND o2.status <> 3
+              AND (o2.is_double_spend = 0 OR o2.transaction_id IN (SELECT transaction_id FROM JSON_TABLE(v_chain, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS spender))
+        )
+        GROUP BY i.output_transaction_id, i.output_position
+    ) s ON s.output_transaction_id = o.transaction_id AND s.output_position = o.output_position
+    SET o.is_double_spend = 0, o.double_spend_date = NULL, o.is_stable = 1, o.stable_date = p_now,
+        o.is_spent = s.output_transaction_id IS NOT NULL, o.spent_date = s.spent_date;
+    COMMIT;
+END$$
+
 DELIMITER ;

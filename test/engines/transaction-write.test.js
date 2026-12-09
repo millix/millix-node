@@ -704,3 +704,19 @@ test('updateTransactionAsStable sends one CALL and leaves the same rows as on SQ
     // a transaction not stored: nothing written
     await equalCalls([['updateTransactionAsStable', ['testNotStored']]], tables, [stable]);
 });
+
+test('setPathAsStableFrom sends one CALL and leaves the same rows as on SQLite', async(t) => {
+    const transactionID = await fixtureTransaction();
+    const [{chain}]     = await readFixture(`WITH RECURSIVE c (transaction_id, status) AS (SELECT ?, 1 UNION SELECT i.output_transaction_id, i.status FROM transaction_input i INNER JOIN c ON i.transaction_id = c.transaction_id)
+                                             SELECT COUNT(DISTINCT transaction_id) AS chain FROM c WHERE status = 1`, [transactionID]);
+    const tables        = ['transaction', 'transaction_input', 'transaction_output'];
+    const call          = ['CALL `transaction_set_path_as_stable_from`(?, ?)'];
+    // the fixture's stable dates are in 2025, so a date of now is the call's own
+    let rows            = await equalCalls([['setPathAsStableFrom', [transactionID]]], tables, call);
+    const stable        = rows.transaction.filter(row => row.stable_date === 'now');
+    t.diagnostic(`path from ${transactionID}: ${chain} transactions in the fixture's chain, ${stable.length} made stable now; equal on both engines`);
+    assert.strictEqual(stable.length, chain);
+    assert.ok(rows.transaction_output.filter(row => row.stable_date === 'now').length > 0);
+    // a transaction not stored: only itself in the chain, nothing written
+    await equalCalls([['setPathAsStableFrom', ['testNotStored']]], tables, call);
+});

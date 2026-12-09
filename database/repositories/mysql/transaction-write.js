@@ -504,4 +504,8 @@ export default Base => class TransactionWriteMysql extends Base {
     async updateTransactionAsStable(transactionID) {
         await this.database.call('transaction_update_transaction_as_stable', [transactionID, Math.floor(Date.now() / 1000)]);
     }
+
+    async setPathAsStableFrom(transactionID) {
+        await this.database.call('transaction_set_path_as_stable_from', [transactionID, Math.floor(Date.now() / 1000)]);
+    }
 };
