@@ -258,3 +258,10 @@ test('listTransactionSpender', async(t) => {
     assert.ok(spenders.length > 0);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionSpender', 'no-such-transaction'), []);
 });
+
+test('listCounterpartyPaid', async(t) => {
+    const transactionIDList = await spentIn();
+    const paid = await equal(SHARD_ZERO, 'listCounterpartyPaid', transactionIDList, made.ledger.busyWallet);
+    t.diagnostic(`counterparties paid in ${transactionIDList.length} transactions: ${paid.length}`);
+    assert.ok(paid.length > 0 && paid.every(row => row.address_key_identifier !== made.ledger.busyWallet));
+});
