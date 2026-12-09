@@ -25,7 +25,7 @@ const {equal, fixture}      = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -252,6 +252,34 @@ async function emptyLedger(shardZero, run) {
     await run(`DELETE FROM ${shardZero}.address`, []);
 }
 
+// the shard objects a copy case stores, read on SQLite (whose side runs first)
+// and stored as they are on both engines
+let copies = null;
+
+/**
+ * the copies of a case: into: 'zero' a transaction of the shard copied into
+ * shard zero, which lacks it; 'again' the same copied into its own shard twice
+ * with other values (double spent input and output, an output no longer
+ * spent, another status, an output attribute that changes, no parent date)
+ */
+function copiesOf(object, into) {
+    if (into === 'zero') {
+        return [object];
+    }
+    const date    = Math.floor(object.transaction_date.getTime() / 1000);
+    const changed = fee => {
+        const copy                        = _.cloneDeep(object);
+        copy.status                       = 2;
+        copy.parent_date                  = null;
+        copy.transaction_input_list[0].double_spend_date  = date + 100;
+        copy.transaction_output_list[0].double_spend_date = date + 100;
+        copy.transaction_output_list[1].spent_date        = null;
+        copy.transaction_output_attribute = {transaction_fee: [{node_id_proxy: object.node_id_proxy, fee_type: fee, output_position: -1}]};
+        return copy;
+    };
+    return [changed('transaction_fee_default'), changed('transaction_fee_proxy')];
+}
+
 function sqlLogLength() {
     return SQL_LOG && fs.existsSync(SQL_LOG) ? fs.readFileSync(SQL_LOG, 'utf8').split('\n').filter(Boolean).length : 0;
 }
@@ -275,7 +303,7 @@ before(async() => {
             await forgetReceiver(transaction, this.shardZero, mysqlRun(this));
         }
         const ledgerDatabases = [this.addressRepository.database.databaseName, this.database.databaseName];
-        await this.database.call('transaction_store', [JSON.stringify(storeJson(transaction, this.normalizationRepository, ledgerDatabases))]);
+        await this.database.call('transaction_store', [JSON.stringify(storeJson(transaction, this.normalizationRepository, ledgerDatabases)), 0]);
         return storedRows(sql => this.database.query(sql), this.shardZero);
     };
     // the fixture's stream stored again on an empty ledger, each transaction
@@ -290,6 +318,29 @@ before(async() => {
             }
         });
         return storedRows(sqliteAll(this), 'shard_zero');
+    };
+    // a transaction of the shard (its newest) copied as the node copies one
+    // between shards (pruneShardZero), by addTransactionFromShardObject
+    TransactionSqlite.prototype.testCopyTransaction = async function(into) {
+        const zero = shardZeroOf(this);
+        const [{transaction_id: transactionID}] = await sqliteAll(this)('SELECT transaction_id FROM `transaction` ORDER BY transaction_date DESC LIMIT 1');
+        const object = await this.getTransactionObjectFromDB(transactionID);
+        copies       = copiesOf(object, into);
+        await withShards(this, zero, async() => {
+            for (const copy of _.cloneDeep(copies)) {
+                await (into === 'zero' ? zero : this).addTransactionFromShardObject(copy, false);
+            }
+        });
+        return storedRows(sqliteAll(this), 'shard_zero');
+    };
+    TransactionMysql.prototype.testCopyTransaction = async function(into) {
+        const zero = shardZeroOf(this);
+        await withShards(this, zero, async() => {
+            for (const copy of _.cloneDeep(copies)) {
+                await (into === 'zero' ? zero : this).addTransactionFromShardObject(copy, false);
+            }
+        });
+        return storedRows(sql => this.database.query(sql), this.shardZero);
     };
     TransactionMysql.prototype.testStoreStream = async function() {
         const zero = shardZeroOf(this);
@@ -373,4 +424,28 @@ test('addTransactionFromObject stores the fixture\'s stream with one CALL transa
     t.diagnostic(`MySQL statements while storing: ${stores.length} CALL transaction_store, ${other.length} other ledger statements`);
     assert.strictEqual(stores.length, LEDGER.transactions);
     assert.deepStrictEqual(other, []);
+});
+
+test('addTransactionFromShardObject stores a transaction copied between shards with one CALL transaction_store, as SQLite does', async(t) => {
+    for (const into of ['zero', 'again']) {
+        const logged     = sqlLogLength();
+        const rows       = await equal('transaction', 'testCopyTransaction', into);
+        const id         = copies[0].transaction_id;
+        const where      = into === 'zero' ? 'zero.' : '';
+        const stored     = rows[`${where}transaction`].filter(row => row.transaction_id === id);
+        const attributes = rows[`${where}transaction_output_attribute`].filter(row => row.transaction_id === id);
+        t.diagnostic(`copied ${id} into ${into === 'zero' ? 'shard zero' : 'its own shard twice'}: status ${stored[0].status}, ${rows[`${where}transaction_input`].filter(row => row.transaction_id === id && row.is_double_spend === 1).length} double spent inputs, attribute ${attributes.map(row => row.value).join(',') || 'none'}; equal on both engines`);
+        assert.strictEqual(stored.length, 1);
+        if (into === 'again') {
+            assert.strictEqual(stored[0].status, 2);
+            assert.strictEqual(stored[0].is_parent, 0);
+            assert.ok(attributes.length === 1 && /transaction_fee_proxy/.test(attributes[0].value));
+        }
+        if (SQL_LOG) {
+            const statements = fs.readFileSync(SQL_LOG, 'utf8').split('\n').filter(Boolean).slice(logged).map(line => JSON.parse(line).sql);
+            const other      = statements.filter(sql => !/^CALL `transaction_store`\(/.test(sql) && !/^SELECT \* FROM /.test(sql));
+            assert.strictEqual(statements.filter(sql => /^CALL `transaction_store`\(/.test(sql)).length, copies.length);
+            assert.deepStrictEqual(other, []);
+        }
+    }
 });

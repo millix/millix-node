@@ -36,6 +36,41 @@ export default Base => class TransactionWriteMysql extends Base {
     }
 
     /**
+     * the ledger lock of a store, asked for at once so stores start in the
+     * order they came: the transaction held alone, and its parents (a
+     * parent's parent date is its last stored child's, as develop's one at a
+     * time gives); the ledger and the transactions it spends from shared
+     */
+    _lockStore(transaction) {
+        const parents = _.uniq(transaction.transaction_parent_list);
+        const spent   = _.uniq(transaction.transaction_input_list.map(input => input.output_transaction_id))
+                         .filter(transactionID => transactionID && transactionID !== transaction.transaction_id);
+        return ledgerLock.acquire({
+            exclusive: ['transaction:' + transaction.transaction_id, ...parents.map(transactionID => 'transaction:' + transactionID)],
+            shared   : [LEDGER_KEY, ...spent.map(transactionID => 'transaction:' + transactionID)]
+        });
+    }
+
+    /**
+     * one CALL transaction_store, sent again when the server ended it for a
+     * deadlock or a lock wait
+     */
+    async _callStore(stored, copied) {
+        stored.ledger_databases = await this._getLedgerDatabaseNames();
+        const json              = JSON.stringify(stored);
+        for (let tries = 1; ; tries++) {
+            try {
+                return await this.database.call('transaction_store', [json, copied ? 1 : 0]);
+            }
+            catch (err) {
+                if (tries >= STORE_TRIES || !RETRIED.has(err && err.code)) {
+                    throw err;
+                }
+            }
+        }
+    }
+
+    /**
      * stores a transaction the node received or made, as develop's
      * addTransactionFromObject does on SQLite, with one CALL of the procedure
      * transaction_store (scripts/mysql/procedures/transaction.sql), in one
@@ -47,14 +82,7 @@ export default Base => class TransactionWriteMysql extends Base {
      * develop).
      */
     async addTransactionFromObject(transaction, isWalletTransaction) {
-        const parents = _.uniq(transaction.transaction_parent_list).sort();
-        const spent   = _.uniq(transaction.transaction_input_list.map(input => input.output_transaction_id))
-                         .filter(transactionID => transactionID && transactionID !== transaction.transaction_id);
-        // asked for before anything else, so stores start in the order they came
-        const locked  = ledgerLock.acquire({
-            exclusive: ['transaction:' + transaction.transaction_id, ...parents.map(transactionID => 'transaction:' + transactionID)],
-            shared   : [LEDGER_KEY, ...spent.map(transactionID => 'transaction:' + transactionID)]
-        });
+        const locked = this._lockStore(transaction);
 
         const cachedTransaction   = _.cloneDeep(transaction);
         const unboundSigners      = new Set(transaction.transaction_signature_list.filter(signer => !walletUtils.isValidTransactionSignerKey(signer)));
@@ -84,7 +112,7 @@ export default Base => class TransactionWriteMysql extends Base {
             timeout_date                     : null,
             status,
             create_date                      : Math.floor(ntp.now().getTime() / 1000),
-            transaction_parent_list          : parents,
+            transaction_parent_list          : _.uniq(transaction.transaction_parent_list).sort(),
             // the rows other stores write too, named in one order by all of them
             transaction_input_list           : _.sortBy(transaction.transaction_input_list.map((input, idx) => {
                 cachedTransaction.transaction_input_list[idx].address = addressOf(input);
@@ -153,19 +181,7 @@ export default Base => class TransactionWriteMysql extends Base {
 
         const release = await locked;
         try {
-            stored.ledger_databases = await this._getLedgerDatabaseNames();
-            const json              = JSON.stringify(stored);
-            for (let tries = 1; ; tries++) {
-                try {
-                    await this.database.call('transaction_store', [json]);
-                    break;
-                }
-                catch (err) {
-                    if (tries >= STORE_TRIES || !RETRIED.has(err && err.code)) {
-                        throw err;
-                    }
-                }
-            }
+            await this._callStore(stored, false);
             // the signers' keys: the address repository checks a key before it
             // replaces one it holds (address.js saveVerifiedAddressPublicKey)
             for (const [signerAddress, publicKey] of signerKeys) {
@@ -190,6 +206,95 @@ export default Base => class TransactionWriteMysql extends Base {
             output.is_double_spend = 0;
         });
         cachedTransaction.status = status;
+        this.updateTransactionObjectCache(cachedTransaction);
+        return transaction;
+    }
+
+    /**
+     * stores a transaction copied from another shard, as develop's
+     * addTransactionFromShardObject does on SQLite, with one CALL of
+     * transaction_store (copied): the rows this shard holds already take the
+     * copy's values, its dates are the copy's and no address is written. The
+     * outputs it spends are marked spent with its own date.
+     */
+    async addTransactionFromShardObject(transaction, isWalletTransaction) {
+        const locked              = this._lockStore(transaction);
+        const cachedTransaction   = transaction;
+        transaction               = _.cloneDeep(cachedTransaction);
+        const hasInvalidSignerKey = walletUtils.hasUnboundTransactionSigner(transaction);
+        const transactionDate     = Math.floor(transaction.transaction_date.getTime() / 1000);
+        const stableDate          = transaction.stable_date || transaction.transaction_output_list[0].stable_date;
+        // develop: the copy's status once it is stable, else 1 (isWalletTransaction
+        // decides nothing there)
+        const status              = stableDate ? transaction.status : 1;
+        const stored              = {
+            transaction_id                   : transaction.transaction_id,
+            shard_id                         : transaction.shard_id,
+            payload_hash                     : transaction.payload_hash,
+            version                          : transaction.version,
+            node_id_origin                   : transaction.node_id_origin,
+            node_id_proxy                    : transaction.node_id_proxy,
+            transaction_date                 : transactionDate,
+            parent_date                      : transaction.parent_date,
+            stable_date                      : stableDate,
+            timeout_date                     : transaction.timeout_date,
+            status,
+            create_date                      : transaction.create_date,
+            transaction_parent_list          : _.uniq(transaction.transaction_parent_list).sort(),
+            transaction_input_list           : _.sortBy(transaction.transaction_input_list.map(input => ({
+                input_position         : input.input_position,
+                address                : input.address,
+                address_key_identifier : input.address_key_identifier,
+                output_transaction_id  : input.output_transaction_id,
+                output_position        : input.output_position,
+                output_transaction_date: number(input.output_transaction_date),
+                output_shard_id        : input.output_shard_id,
+                double_spend_date      : input.double_spend_date,
+                status,
+                create_date            : input.create_date
+            })), ['output_transaction_id', 'output_position']),
+            transaction_output_list          : transaction.transaction_output_list.map(output => ({
+                output_position       : output.output_position,
+                address               : output.address,
+                address_key_identifier: output.address_key_identifier,
+                amount                : output.amount,
+                spent_date            : output.spent_date,
+                stable_date           : stableDate,
+                double_spend_date     : output.double_spend_date,
+                status,
+                create_date           : output.create_date
+            })),
+            transaction_output_attribute_list: _.keys(transaction.transaction_output_attribute || {}).map(attributeType => ({
+                attribute_type_id: this.normalizationRepository.get(attributeType),
+                value            : JSON.stringify(transaction.transaction_output_attribute[attributeType])
+            })),
+            transaction_signature_list       : transaction.transaction_signature_list.map(signature => ({
+                address_base: signature.address_base,
+                signature   : signature.signature,
+                status      : signature.status,
+                create_date : signature.create_date,
+                signer_data : signature.signer_data
+            })),
+            ledger_mark                      : hasInvalidSignerKey ? 0 : 1,
+            output_spent_date                : transactionDate
+        };
+
+        const release = await locked;
+        try {
+            await this._callStore(stored, true);
+        }
+        catch (err) {
+            console.error(err);
+            release();
+            throw err;
+        }
+        release();
+        cachedTransaction.is_stable = stableDate ? 1 : 0;
+        cachedTransaction.status    = status;
+        cachedTransaction.transaction_output_list.forEach(output => {
+            output.is_stable = cachedTransaction.is_stable;
+            output.status    = status;
+        });
         this.updateTransactionObjectCache(cachedTransaction);
         return transaction;
     }

@@ -5,47 +5,6 @@
 
 DELIMITER $$
 
--- transaction_store(transaction): stores a transaction's own rows in one transaction, as
--- addTransactionFromObject stores them on SQLite: its transaction row (addTransaction), its parents
--- (addTransactionParent) and its signatures (addTransactionSignature) (ticket node-020); its inputs
--- (addTransactionInput) and the spent mark of the outputs they spend in this database (updateTransactionOutput
--- with a spent date) (ticket node-021); its outputs (addTransactionOutput), their attributes
--- (addTransactionOutputAttribute) and the addresses of its inputs and outputs the node does not hold yet
--- (addressRepository.addAddress, in shard zero's database) (ticket node-022).
---
--- transaction is the transaction as the node holds it, with the values its caller decides:
---   transaction_id, shard_id, payload_hash, version, node_id_origin, node_id_proxy,
---   transaction_date (seconds), stable_date, timeout_date (seconds or null),
---   parent_date (seconds; null: the earliest date of a child the ledger already holds),
---   status (null: 1), create_date (seconds; null: now),
---   transaction_parent_list: [transaction id, ...],
---   transaction_input_list: [{input_position, address, address_base, address_version, address_key_identifier,
---                             output_transaction_id, output_position, output_transaction_date, output_shard_id,
---                             double_spend_date (seconds or null), status (null: 1), create_date (null: now)}, ...],
---   transaction_output_list: [{output_position, address, address_base, address_version, address_key_identifier,
---                              amount, stable_date, double_spend_date (seconds or null),
---                              spent_date (seconds; null: the earliest date of an input the ledger already holds
---                                          that spends it),
---                              status (null: 1), create_date (null: now)}, ...],
---   transaction_output_attribute_list: [{attribute_type_id, value (text)}, ...],
---   ledger_databases: the node's ledger databases, shard zero's (the main one) first (null: this one only),
---   ledger_mark: 1: the parents' parent date and the spent mark of the outputs the inputs spend are written in
---                the ledger; 0: they are not (develop writes neither for a transaction with an unbound signer),
---   output_spent_date: the date (seconds) the outputs the inputs spend are marked spent with,
---   transaction_signature_list: [{address_base, signature, status (null: 1), create_date (null: now),
---                                 signer_data (text or null)}, ...]
---
--- What the store reads and writes in the rest of the ledger, as develop does it across the shards (ticket
--- node-023), each ledger database's part done by its own transaction_store_ledger, called by name in each:
--- every parent's parent date in the first database that holds it, shard zero's first; the spent mark of the
--- outputs the inputs spend wherever they are; the earliest child and the earliest spender already stored.
---
--- A transaction or a parent already stored is kept as it is (SQLite's insert fails and the node goes on). A
--- signature already stored is kept, unless the same signature comes again marked unbound (status 3) or with
--- signer data it lacks: then it takes that mark and that data (SQLite's ON CONFLICT ... DO UPDATE ... WHERE).
--- An input, output, output attribute or address already stored is kept as it is. The public keys of the
--- signers (address_attribute key_public) are not written here: develop checks a stored key before it
--- replaces it (saveVerifiedAddressPublicKey), which only the node's code can.
 -- transaction_store_ledger(transaction, parents, found, parent date, spent): this database's part of storing
 -- a transaction in the ledger, for transaction_store (here or in another of the node's ledger databases).
 --   parents: the transaction's parents not found in a database before this one (a JSON array of ids)
@@ -109,7 +68,54 @@ BEGIN
           GROUP BY i.output_position) AS x;
 END$$
 
-CREATE PROCEDURE transaction_store(IN p_transaction JSON)
+-- transaction_store(transaction, copied): stores a transaction's own rows in one transaction, as
+-- addTransactionFromObject stores them on SQLite: its transaction row (addTransaction), its parents
+-- (addTransactionParent) and its signatures (addTransactionSignature) (ticket node-020); its inputs
+-- (addTransactionInput) and the spent mark of the outputs they spend in this database (updateTransactionOutput
+-- with a spent date) (ticket node-021); its outputs (addTransactionOutput), their attributes
+-- (addTransactionOutputAttribute) and the addresses of its inputs and outputs the node does not hold yet
+-- (addressRepository.addAddress, in shard zero's database) (ticket node-022).
+--
+-- copied 1: the transaction is a copy of one another shard holds, stored as addTransactionFromShardObject
+-- stores it (ticket node-024): its rows already stored take the copy's values (updateTransaction,
+-- updateTransactionInput, updateTransactionOutput, updateTransactionOutputAttribute), its parent date and its
+-- outputs' spent dates are the copy's (nothing read from the ledger), and no address is written.
+--
+-- transaction is the transaction as the node holds it, with the values its caller decides:
+--   transaction_id, shard_id, payload_hash, version, node_id_origin, node_id_proxy,
+--   transaction_date (seconds), stable_date, timeout_date (seconds or null),
+--   parent_date (seconds; null: the earliest date of a child the ledger already holds),
+--   status (null: 1), create_date (seconds; null: now),
+--   transaction_parent_list: [transaction id, ...],
+--   transaction_input_list: [{input_position, address, address_base, address_version, address_key_identifier,
+--                             output_transaction_id, output_position, output_transaction_date, output_shard_id,
+--                             double_spend_date (seconds or null), status (null: 1), create_date (null: now)}, ...],
+--   transaction_output_list: [{output_position, address, address_base, address_version, address_key_identifier,
+--                              amount, stable_date, double_spend_date (seconds or null),
+--                              spent_date (seconds; null: the earliest date of an input the ledger already holds
+--                                          that spends it),
+--                              status (null: 1), create_date (null: now)}, ...],
+--   transaction_output_attribute_list: [{attribute_type_id, value (text)}, ...],
+--   ledger_databases: the node's ledger databases, shard zero's (the main one) first (null: this one only),
+--   ledger_mark: 1: the parents' parent date and the spent mark of the outputs the inputs spend are written in
+--                the ledger; 0: they are not (develop writes neither for a transaction with an unbound signer),
+--   output_spent_date: the date (seconds) the outputs the inputs spend are marked spent with,
+--   transaction_signature_list: [{address_base, signature, status (null: 1), create_date (null: now),
+--                                 signer_data (text or null)}, ...]
+--
+-- What the store reads and writes in the rest of the ledger, as develop does it across the shards (ticket
+-- node-023), each ledger database's part done by its own transaction_store_ledger, called by name in each:
+-- every parent's parent date in the first database that holds it, shard zero's first; the spent mark of the
+-- outputs the inputs spend wherever they are; the earliest child and the earliest spender already stored.
+--
+-- Not copied: a transaction or a parent already stored is kept as it is (SQLite's insert fails and the node
+-- goes on). A
+-- signature already stored is kept, unless the same signature comes again marked unbound (status 3) or with
+-- signer data it lacks: then it takes that mark and that data (SQLite's ON CONFLICT ... DO UPDATE ... WHERE).
+-- An input, output, output attribute or address already stored is kept as it is. The public keys of the
+-- signers (address_attribute key_public) are not written here: develop checks a stored key before it
+-- replaces it (saveVerifiedAddressPublicKey), which only the node's code can.
+CREATE PROCEDURE transaction_store(IN p_transaction JSON, IN p_copied TINYINT)
 BEGIN
     DECLARE v_transaction_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.transaction_id');
     DECLARE v_shard_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.shard_id');
@@ -165,6 +171,7 @@ BEGIN
         END IF;
         SET v_index = v_index + 1;
     END WHILE;
+    SET @transaction_store_transaction = NULL, @transaction_store_parents = NULL;
 
     INSERT IGNORE INTO `transaction` (transaction_id, `version`, shard_id, payload_hash, transaction_date,
                                       node_id_origin, node_id_proxy, parent_date, is_parent, stable_date,
@@ -176,8 +183,8 @@ BEGIN
            t.transaction_date,
            t.node_id_origin,
            t.node_id_proxy,
-           COALESCE(t.parent_date, v_parent_date),
-           IF(COALESCE(t.parent_date, v_parent_date, 0) <> 0, 1, 0),
+           IF(p_copied = 1, t.parent_date, COALESCE(t.parent_date, v_parent_date)),
+           IF(COALESCE(t.parent_date, IF(p_copied = 1, NULL, v_parent_date), 0) <> 0, 1, 0),
            t.stable_date,
            IF(COALESCE(t.stable_date, 0) <> 0, 1, 0),
            t.timeout_date,
@@ -196,6 +203,38 @@ BEGIN
         `status` INT PATH '$.status',
         create_date BIGINT PATH '$.create_date'
         )) AS t;
+
+    IF p_copied = 1 THEN
+        -- updateTransaction: each value the copy has, the flags from the copy's dates
+        UPDATE `transaction` AS kept
+            JOIN JSON_TABLE(p_transaction, '$' COLUMNS (
+                `version` VARCHAR(4) PATH '$.version',
+                payload_hash VARCHAR(50) PATH '$.payload_hash',
+                transaction_date BIGINT PATH '$.transaction_date',
+                node_id_origin VARCHAR(34) PATH '$.node_id_origin',
+                node_id_proxy VARCHAR(34) PATH '$.node_id_proxy',
+                parent_date BIGINT PATH '$.parent_date',
+                stable_date BIGINT PATH '$.stable_date',
+                timeout_date BIGINT PATH '$.timeout_date',
+                `status` INT PATH '$.status',
+                create_date BIGINT PATH '$.create_date'
+                )) AS t
+        SET kept.version          = COALESCE(t.version, kept.version),
+            kept.shard_id         = COALESCE(v_shard_id, kept.shard_id),
+            kept.payload_hash     = COALESCE(t.payload_hash, kept.payload_hash),
+            kept.transaction_date = COALESCE(t.transaction_date, kept.transaction_date),
+            kept.node_id_origin   = COALESCE(t.node_id_origin, kept.node_id_origin),
+            kept.node_id_proxy    = COALESCE(t.node_id_proxy, kept.node_id_proxy),
+            kept.parent_date      = COALESCE(t.parent_date, kept.parent_date),
+            kept.is_parent        = IF(COALESCE(t.parent_date, 0) <> 0, 1, 0),
+            kept.stable_date      = COALESCE(t.stable_date, kept.stable_date),
+            kept.is_stable        = IF(COALESCE(t.stable_date, 0) <> 0, 1, 0),
+            kept.timeout_date     = COALESCE(t.timeout_date, kept.timeout_date),
+            kept.is_timeout       = IF(COALESCE(t.timeout_date, 0) <> 0, 1, 0),
+            kept.status           = COALESCE(t.status, 1),
+            kept.create_date      = COALESCE(t.create_date, kept.create_date)
+        WHERE kept.transaction_id = v_transaction_id;
+    END IF;
 
     INSERT IGNORE INTO transaction_parent (transaction_id_child, transaction_id_parent, shard_id)
     SELECT v_transaction_id, p.transaction_id_parent, v_shard_id
@@ -232,6 +271,19 @@ BEGIN
         create_date BIGINT PATH '$.create_date'
         )) AS i;
 
+    IF p_copied = 1 THEN
+        -- updateTransactionInput: the copy's double spend date and status
+        UPDATE transaction_input AS kept
+            JOIN JSON_TABLE(p_transaction, '$.transaction_input_list[*]' COLUMNS (
+                input_position INT PATH '$.input_position',
+                double_spend_date BIGINT PATH '$.double_spend_date',
+                `status` INT PATH '$.status'
+                )) AS i ON kept.transaction_id = v_transaction_id AND kept.input_position = i.input_position
+        SET kept.double_spend_date = NULLIF(i.double_spend_date, 0),
+            kept.is_double_spend   = IF(COALESCE(i.double_spend_date, 0) <> 0, 1, 0),
+            kept.status            = COALESCE(i.status, kept.status);
+    END IF;
+
     INSERT IGNORE INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier,
                                            amount, spent_date, is_spent, stable_date, is_stable, double_spend_date,
                                            is_double_spend, `status`, create_date)
@@ -241,8 +293,8 @@ BEGIN
            o.address,
            o.address_key_identifier,
            o.amount,
-           COALESCE(o.spent_date, spender.spent_date),
-           IF(COALESCE(o.spent_date, spender.spent_date, 0) <> 0, 1, 0),
+           IF(p_copied = 1, o.spent_date, COALESCE(o.spent_date, spender.spent_date)),
+           IF(COALESCE(o.spent_date, IF(p_copied = 1, NULL, spender.spent_date), 0) <> 0, 1, 0),
            o.stable_date,
            IF(COALESCE(o.stable_date, 0) <> 0, 1, 0),
            o.double_spend_date,
@@ -267,6 +319,25 @@ BEGIN
                        )) AS x
                    GROUP BY x.output_position) AS spender ON spender.output_position = o.output_position;
 
+    IF p_copied = 1 THEN
+        -- updateTransactionOutput: the copy's spent, stable and double spend dates and status
+        UPDATE transaction_output AS kept
+            JOIN JSON_TABLE(p_transaction, '$.transaction_output_list[*]' COLUMNS (
+                output_position INT PATH '$.output_position',
+                spent_date BIGINT PATH '$.spent_date',
+                stable_date BIGINT PATH '$.stable_date',
+                double_spend_date BIGINT PATH '$.double_spend_date',
+                `status` INT PATH '$.status'
+                )) AS o ON kept.transaction_id = v_transaction_id AND kept.output_position = o.output_position
+        SET kept.spent_date        = NULLIF(o.spent_date, 0),
+            kept.is_spent          = IF(COALESCE(o.spent_date, 0) <> 0, 1, 0),
+            kept.stable_date       = NULLIF(o.stable_date, 0),
+            kept.is_stable         = IF(COALESCE(o.stable_date, 0) <> 0, 1, 0),
+            kept.double_spend_date = NULLIF(o.double_spend_date, 0),
+            kept.is_double_spend   = IF(COALESCE(o.double_spend_date, 0) <> 0, 1, 0),
+            kept.status            = COALESCE(o.status, kept.status);
+    END IF;
+
     INSERT IGNORE INTO transaction_output_attribute (transaction_id, shard_id, attribute_type_id, `value`)
     SELECT v_transaction_id, v_shard_id, a.attribute_type_id, a.value
     FROM JSON_TABLE(p_transaction, '$.transaction_output_attribute_list[*]' COLUMNS (
@@ -274,25 +345,38 @@ BEGIN
         `value` MEDIUMTEXT PATH '$.value'
         )) AS a;
 
-    -- the inputs' and outputs' addresses the node does not hold yet, in shard zero's database (named at run
-    -- time, so the one statement here not compiled with the procedure)
-    SET @transaction_store_transaction = p_transaction;
-    SET @transaction_store_address = CONCAT(
-        'INSERT IGNORE INTO `', REPLACE(v_shard_zero, '`', '``'), '`.address ',
-        '(address, address_base, address_version, address_key_identifier) ',
-        'SELECT a.address, a.address_base, a.address_version, a.address_key_identifier ',
-        'FROM JSON_TABLE(?, ''$.transaction_input_list[*]'' COLUMNS (',
-        'address VARCHAR(72) PATH ''$.address'', address_base VARCHAR(34) PATH ''$.address_base'', ',
-        'address_version VARCHAR(4) PATH ''$.address_version'', address_key_identifier VARCHAR(34) PATH ''$.address_key_identifier'')) AS a ',
-        'UNION ',
-        'SELECT a.address, a.address_base, a.address_version, a.address_key_identifier ',
-        'FROM JSON_TABLE(?, ''$.transaction_output_list[*]'' COLUMNS (',
-        'address VARCHAR(72) PATH ''$.address'', address_base VARCHAR(34) PATH ''$.address_base'', ',
-        'address_version VARCHAR(4) PATH ''$.address_version'', address_key_identifier VARCHAR(34) PATH ''$.address_key_identifier'')) AS a');
-    PREPARE transaction_store_address FROM @transaction_store_address;
-    EXECUTE transaction_store_address USING @transaction_store_transaction, @transaction_store_transaction;
-    DEALLOCATE PREPARE transaction_store_address;
-    SET @transaction_store_transaction = NULL, @transaction_store_parents = NULL;
+    IF p_copied = 1 THEN
+        -- updateTransactionOutputAttribute
+        UPDATE transaction_output_attribute AS kept
+            JOIN JSON_TABLE(p_transaction, '$.transaction_output_attribute_list[*]' COLUMNS (
+                attribute_type_id VARCHAR(20) COLLATE utf8mb4_0900_bin PATH '$.attribute_type_id',
+                `value` MEDIUMTEXT PATH '$.value'
+                )) AS a ON kept.transaction_id = v_transaction_id AND kept.attribute_type_id = a.attribute_type_id
+        SET kept.shard_id = v_shard_id,
+            kept.value    = a.value;
+    END IF;
+
+    IF p_copied = 0 THEN
+        -- the inputs' and outputs' addresses the node does not hold yet, in shard zero's database (named at run
+        -- time, so the one statement here not compiled with the procedure)
+        SET @transaction_store_transaction = p_transaction;
+        SET @transaction_store_address = CONCAT(
+            'INSERT IGNORE INTO `', REPLACE(v_shard_zero, '`', '``'), '`.address ',
+            '(address, address_base, address_version, address_key_identifier) ',
+            'SELECT a.address, a.address_base, a.address_version, a.address_key_identifier ',
+            'FROM JSON_TABLE(?, ''$.transaction_input_list[*]'' COLUMNS (',
+            'address VARCHAR(72) PATH ''$.address'', address_base VARCHAR(34) PATH ''$.address_base'', ',
+            'address_version VARCHAR(4) PATH ''$.address_version'', address_key_identifier VARCHAR(34) PATH ''$.address_key_identifier'')) AS a ',
+            'UNION ',
+            'SELECT a.address, a.address_base, a.address_version, a.address_key_identifier ',
+            'FROM JSON_TABLE(?, ''$.transaction_output_list[*]'' COLUMNS (',
+            'address VARCHAR(72) PATH ''$.address'', address_base VARCHAR(34) PATH ''$.address_base'', ',
+            'address_version VARCHAR(4) PATH ''$.address_version'', address_key_identifier VARCHAR(34) PATH ''$.address_key_identifier'')) AS a');
+        PREPARE transaction_store_address FROM @transaction_store_address;
+        EXECUTE transaction_store_address USING @transaction_store_transaction, @transaction_store_transaction;
+        DEALLOCATE PREPARE transaction_store_address;
+        SET @transaction_store_transaction = NULL;
+    END IF;
 
     INSERT IGNORE INTO transaction_signature (transaction_id, shard_id, address_base, `signature`, `status`,
                                               create_date, signer_data)
