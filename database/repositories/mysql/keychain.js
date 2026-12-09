@@ -74,4 +74,14 @@ export default class KeychainMysql extends Keychain {
         return this.database.query(`${ADDRESS_ROWS} WHERE ka.address_base IN (${placeholders(addressBaseList)})`, addressBaseList)
                    .then(rows => this._processAddressList(rows));
     }
+
+    getAddress(address) {
+        return this.database.query(`SELECT ka.address, ka.address_base, ka.address_version, ka.address_key_identifier, k.wallet_id, k.address_position, k.is_change, ka.status, ka.create_date,
+                                           atp.attribute_type, at.value AS attribute_value, at.status AS attribute_status
+                                    FROM keychain AS k INNER JOIN keychain_address AS ka ON k.address_base = ka.address_base
+                                    LEFT JOIN address_attribute AS at ON at.address_base = k.address_base
+                                    LEFT JOIN address_attribute_type AS atp ON atp.address_attribute_type_id = at.address_attribute_type_id
+                                    WHERE ka.address = ?`, [address])
+                   .then(rows => this._processAddress(rows));
+    }
 }

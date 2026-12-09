@@ -201,3 +201,16 @@ test('getAddressesByAddressBase reads addresses with their attributes, an unboun
     const second_ = answers[2].find(address => address.address_base === second.base);
     assert.ok(!second_.address_attribute);
 });
+
+test('getAddress reads an address with every attribute, and none for an address not there', async() => {
+    const answers = await equal('keychain', 'selfTestRun', {
+        address_attribute: [{address_base: second.base, address_attribute_type_id: KEY_TYPE, value: second.key, status: 3}]
+    }, [
+        ['addAddress', addArgs(second, 4, {}, 1)],
+        ['getAddress', [`${second.base}0a0${second.base}`]],
+        ['getAddress', ['noSuchAddress']]
+    ]);
+    // getAddress names an unbound key too
+    assert.deepStrictEqual(answers[1].address_attribute, {key_public: second.key});
+    assert.strictEqual(answers[2], undefined);
+});
