@@ -453,3 +453,15 @@ test('listWalletLeafTransactions', async(t) => {
     assert.ok(leaves.length > 0);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listWalletLeafTransactions', 'no-such-wallet'), []);
 });
+
+test('listWalletTransactionOutputNotSpent', async(t) => {
+    // a shard's statement (it reaches shard zero by name): on the ledger's
+    // shard, for its wallet holding the most outputs there
+    const wallet = await sqliteGet(made.sqlite.shards[made.ledger.shardID],
+        'SELECT address_key_identifier, COUNT(*) AS outputs FROM transaction_output GROUP BY address_key_identifier ORDER BY outputs DESC, address_key_identifier LIMIT 1');
+    const key    = wallet ? wallet.address_key_identifier : made.ledger.busyWallet;
+    const rows   = await equal('transaction', 'listWalletTransactionOutputNotSpent', key);
+    t.diagnostic(`wallet's outputs in the ledger's shard: ${wallet ? wallet.outputs : 0}, of transactions with none spent: ${rows.length}`);
+    assert.ok(rows.every(row => !('row_cursor' in row)));
+    assert.deepStrictEqual(await equal('transaction', 'listWalletTransactionOutputNotSpent', 'no-such-wallet'), []);
+});

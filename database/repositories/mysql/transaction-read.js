@@ -642,6 +642,28 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // the wallet's outputs in this shard (the columns SQLite's * gives) of
+    // transactions none of whose wallet outputs, here or in shard zero, is
+    // spent by an input (here or in shard zero) of a transaction with a valid
+    // output (not double spent, status not 3) in the input's database. The
+    // wallet's outputs by transaction_output_wallet_cursor, the inputs
+    // spending them by transaction_input_spent_output, the spender's outputs
+    // by transaction_output's key
+    listWalletTransactionOutputNotSpent(addressKeyIdentifier) {
+        // '' is this database, this.shardZero + '.' the main one
+        const spent = (outputs, inputs) => `SELECT o.transaction_id FROM ${outputs}transaction_output o ` +
+                                           `INNER JOIN ${inputs}transaction_input i ON o.transaction_id = i.output_transaction_id AND o.output_position = i.output_position ` +
+                                           `INNER JOIN ${inputs}transaction_output o2 ON o2.transaction_id = i.transaction_id AND o2.is_double_spend = 0 AND o2.status <> 3 ` +
+                                           'WHERE o.address_key_identifier = ?';
+        const main  = `${this.shardZero}.`;
+        const pairs = [['', ''], ['', main], [main, ''], [main, main]];
+        const sql   = pairs.map(([outputs, inputs]) => spent(outputs, inputs)).join(' UNION ');
+        return this.database.query(
+            `SELECT ${OUTPUT_COLUMNS.join(', ')} FROM transaction_output WHERE address_key_identifier = ? AND transaction_id NOT IN (${sql})`,
+            [addressKeyIdentifier, ...pairs.map(() => addressKeyIdentifier)]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
