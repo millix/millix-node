@@ -880,3 +880,42 @@ test('getWalletSpendQueuePage', async(t) => {
     assert.strictEqual(pages.reduce((sum, size) => sum + size, 0), total);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getWalletSpendQueuePage', undefined, undefined, end, 25), []);
 });
+
+test('_allRows: the wallet reads sent by query', async(t) => {
+    // the statements core/wallet/wallet-page.js and ledger-read.js build for
+    // each engine, sent by the MySQL repository's own _allRows (not
+    // SQLite's, which calls the pool's all). WALLET_SUMMARY is chosen once,
+    // when ledger-read.js loads (on SQLite here): each engine is given the
+    // one a node started on it would load, then it is put back
+    assert.notStrictEqual(TransactionMysql.prototype._allRows, TransactionSqlite.prototype._allRows);
+    const ledgerRead      = require('../../core/wallet/ledger-read');
+    const ledgerReadMysql = require('../../core/wallet/mysql/ledger-read');
+    const config          = require('../../core/config/config').default;
+    const summarySqlite   = ledgerRead.WALLET_SUMMARY;
+    const summaryExport   = Object.getOwnPropertyDescriptor(ledgerRead, 'WALLET_SUMMARY');
+    Object.defineProperty(ledgerRead, 'WALLET_SUMMARY', {
+        configurable: true,
+        enumerable  : true,
+        get         : () => config.DATABASE_ENGINE === 'mysql' ? ledgerReadMysql.WALLET_SUMMARY : summarySqlite
+    });
+    let summary;
+    try {
+        summary = await equal(SHARD_ZERO, 'getWalletSummary', made.ledger.busyWallet);
+    }
+    finally {
+        Object.defineProperty(ledgerRead, 'WALLET_SUMMARY', summaryExport);
+    }
+    const {parseOrder}               = require('../../core/wallet/wallet-page');
+    const {PAID_ORDER, parseListOrder} = ledgerRead;
+    const key       = made.ledger.busyWallet;
+    const moves     = await equal(SHARD_ZERO, 'countWalletTransactionPage', key, {});
+    const page      = await equal(SHARD_ZERO, 'listWalletTransactionPage', key, {}, parseOrder('transaction', 'amount desc'), 20);
+    const unspent   = await equal(SHARD_ZERO, 'countUnspentOutputPage', key, {});
+    const outputs   = await equal(SHARD_ZERO, 'listUnspentOutputPage', key, {}, parseOrder('unspent', 'transaction_date desc'), 20);
+    const paid      = await equal(SHARD_ZERO, 'countOutputPaid', {key});
+    const paidPage  = await equal(SHARD_ZERO, 'listOutputPaid', {key}, parseListOrder(PAID_ORDER.columns, PAID_ORDER.tail, 'create_date asc'), 20);
+    const nodes     = await equal(SHARD_ZERO, 'listNodeTransactionCount', {dateBegin: 0});
+    const inRange   = await equal(SHARD_ZERO, 'countTransactionInRange', {dateBegin: 0});
+    t.diagnostic(`busy wallet: ${moves} transactions (${page.length} paged), ${unspent} unspent (${outputs.length} paged), ${paid} paid (${paidPage.length} paged); ${nodes.length} nodes, ${inRange} transactions in range; summary ${JSON.stringify(summary)}`);
+    assert.ok(summary && Number(moves) > 20 && page.length === 20 && outputs.length === 20 && paidPage.length === 20 && nodes.length > 0 && Number(inRange) > 0);
+});
