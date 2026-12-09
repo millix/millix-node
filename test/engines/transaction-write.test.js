@@ -20,7 +20,7 @@ const {UNBOUND_SIGNER_STATUS} = require('../../core/wallet/wallet-utils');
 const TransactionSqlite     = require('../../database/repositories/transaction').default;
 const TransactionMysql      = require('../../database/repositories/mysql/transaction').default;
 const {Ledger}              = require('../../benchmark/ledger-benchmark');
-const {LEDGER}              = require('./fixture');
+const {LEDGER, ROW_CURSOR_TABLES} = require('./fixture');
 const {equal, sameAfter, fixture} = require('./equal');
 
 // the tables a store writes: the ledger's in the shard's database and in shard
@@ -160,6 +160,26 @@ function storedRows(rowsOf, shardZero) {
 }
 
 /**
+ * the rows of a ledger stored again after it was emptied, each with a cursor
+ * of its own: SQLite's rowid starts over from 1 on an emptied table and
+ * MySQL's row_cursor (AUTO_INCREMENT) keeps counting, with gaps where 8
+ * stores run at once, so a stored row's cursor is checked to be its own (a
+ * positive number no other row of its table has) and then shown as "stored"
+ */
+function storedCursors(result) {
+    for (const [name, rows] of Object.entries(result)) {
+        if (!ROW_CURSOR_TABLES.includes(name.replace(/^zero\./, ''))) {
+            continue;
+        }
+        const cursors = rows.map(row => Number(row.row_cursor));
+        assert.ok(cursors.every(cursor => cursor > 0), `${name}: every stored row has a cursor`);
+        assert.strictEqual(new Set(cursors).size, cursors.length, `${name}: no two stored rows share a cursor`);
+        rows.forEach(row => (row.row_cursor = 'stored'));
+    }
+    return result;
+}
+
+/**
  * resolves once the SQLite pool has no job queued or running: develop's
  * resetTransaction and deleteTransactions send their statements to different
  * workers (pool.serialize does nothing) and resolve on the last one, so a
@@ -200,7 +220,13 @@ async function unlogged(fn) {
     }
 }
 
-const sqliteAll = own => sql => new Promise((resolve, reject) => own.database.all(sql, [], (err, rows) => err ? reject(err) : resolve(rows)));
+// a whole table read on SQLite: a table whose rowid is the API's cursor
+// answers it as MySQL's row_cursor, so the cursor is compared too
+function withRowCursor(sql) {
+    const match = /^SELECT \* FROM ((?:[\w`]+\.)?`?(\w+)`?)$/.exec(sql);
+    return match && ROW_CURSOR_TABLES.includes(match[2]) ? `SELECT rowid AS row_cursor, * FROM ${match[1]}` : sql;
+}
+const sqliteAll = own => sql => new Promise((resolve, reject) => own.database.all(withRowCursor(sql), [], (err, rows) => err ? reject(err) : resolve(rows)));
 const sqliteRun = own => (sql, parameters) => new Promise((resolve, reject) => own.database.run(sql, parameters, err => err ? reject(err) : resolve()));
 const mysqlRun  = own => (sql, parameters) => own.database.query(sql, parameters);
 
@@ -368,7 +394,7 @@ before(async() => {
                 await (shardZero ? zero : this).addTransactionFromObject(transaction, false);
             }
         });
-        return storedRows(sqliteAll(this), 'shard_zero');
+        return storedCursors(await storedRows(sqliteAll(this), 'shard_zero'));
     };
     // a transaction of the shard (its newest) copied as the node copies one
     // between shards (pruneShardZero), by addTransactionFromShardObject
@@ -490,7 +516,7 @@ before(async() => {
                 await (shardZero ? zero : this).addTransactionFromObject(transaction, false);
             }
         })));
-        return storedRows(sql => this.database.query(sql), this.shardZero);
+        return storedCursors(await storedRows(sql => this.database.query(sql), this.shardZero));
     };
 });
 

@@ -41,6 +41,21 @@ function addArgs(key, position, attributes, isChange = 0) {
 
 const withoutDate = rows => rows.map(({create_date, ...row}) => row);
 
+// an answer's dates the store took from the clock (each engine's own, which
+// can be a second apart) shown as "now"
+const NOW_SECONDS = 60;
+function nowDates(value) {
+    if (Array.isArray(value)) {
+        return value.map(nowDates);
+    }
+    if (value && typeof value === 'object' && !Buffer.isBuffer(value)) {
+        const now = Math.floor(Date.now() / 1000);
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+            key.endsWith('_date') && item !== null && Math.abs(Number(item) - now) <= NOW_SECONDS ? 'now' : nowDates(item)]));
+    }
+    return value;
+}
+
 before(async() => {
     await fixture();
     // rows planted first ({table: [row]}), each carrying the ledger's first day
@@ -83,7 +98,7 @@ before(async() => {
             rows[table] = withoutDate(await this.selfTestRows(table, addressBaseList));
         }
         return {
-            answers: answers.map(answer => answer && answer.failed ? {failed: true} : answer),
+            answers: answers.map(answer => answer && answer.failed ? {failed: true} : nowDates(answer)),
             rows
         };
     };
