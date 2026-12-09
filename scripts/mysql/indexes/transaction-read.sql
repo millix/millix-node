@@ -67,3 +67,7 @@ CREATE INDEX transaction_shard_date ON `transaction` (shard_id, transaction_date
 -- getSpendQueueEnd, _readOutputSpendQueuePage (a wallet's page): a wallet's
 -- outputs by create_date, then row_cursor
 CREATE INDEX transaction_output_wallet_date ON transaction_output (address_key_identifier, create_date, row_cursor);
+
+-- pruneShardZero: the oldest transactions, by date then row_cursor (SQLite's
+-- row order), to the prune count
+CREATE INDEX transaction_date_cursor ON `transaction` (transaction_date, row_cursor);

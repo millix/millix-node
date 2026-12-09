@@ -7,6 +7,8 @@ import mutex from '../../../core/mutex';
 import console from '../../../core/console';
 import ntp from '../../../core/ntp';
 import cache from '../../../core/cache';
+import wallet from '../../../core/wallet/wallet';
+import database from '../../database';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
@@ -1119,6 +1121,55 @@ export default Base => class TransactionReadMysql extends Base {
             });
         }
         return transactions;
+    }
+
+    // shard zero: up to TRANSACTION_PRUNE_COUNT transactions dated more
+    // than TRANSACTION_PRUNE_AGE_MIN minutes ago, in the order SQLite reads
+    // them (date, then row_cursor) by transaction_date_cursor, each moved
+    // to its shard when this node holds it (and deleted here once the copy
+    // reads the same), else deleted unless it touches the wallet's keys; a
+    // transaction whose object cannot be read whole is kept. One after
+    // another, a failure logged and passed, as on SQLite
+    async pruneShardZero(keyIdentifierSet) {
+        const before          = Math.floor((Date.now() - config.TRANSACTION_PRUNE_AGE_MIN * 60 * 1000) / 1000);
+        const transactionList = await this.database.query(
+            `SELECT ${TRANSACTION_LIST} FROM \`transaction\` FORCE INDEX (transaction_date_cursor) WHERE transaction_date < ? ORDER BY transaction_date, row_cursor LIMIT ?`,
+            [before, Number(config.TRANSACTION_PRUNE_COUNT)]
+        );
+        for (const data of transactionList) {
+            if (data.shard_id === 'AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M') { /* do not prune this special shard id, as on SQLite */
+                continue;
+            }
+            let preserveTransaction = false;
+            const deferDeletion     = () => preserveTransaction = true;
+            const readOptions       = {onMissingSignatures: deferDeletion, onReadError: deferDeletion};
+            try {
+                const transaction = await this.getTransactionObject(data.transaction_id, readOptions);
+                if (!transaction) {
+                    if (!preserveTransaction) {
+                        await this.deleteTransaction(data.transaction_id);
+                    }
+                }
+                else if (database.getShard(transaction.shard_id)) {
+                    const transactionRepository = database.getRepository('transaction', transaction.shard_id);
+                    await transactionRepository.addTransactionFromShardObject(transaction, wallet.transactionHasKeyIdentifier(transaction, keyIdentifierSet));
+                    const transactionCopy = await transactionRepository.getTransactionObject(transaction.transaction_id, readOptions);
+                    if (!preserveTransaction) {
+                        if (!transactionCopy || !this.isSameTransactionObject(transaction, transactionCopy)) {
+                            await transactionRepository.deleteTransaction(transaction.transaction_id);
+                            throw undefined;
+                        }
+                        await this.deleteTransaction(transaction.transaction_id);
+                    }
+                }
+                else if (!wallet.transactionHasKeyIdentifier(transaction, keyIdentifierSet)) {
+                    await this.deleteTransaction(transaction.transaction_id);
+                }
+            }
+            catch (err) {
+                console.error(err);
+            }
+        }
     }
 
     // index transaction_output_unspent_by_wallet

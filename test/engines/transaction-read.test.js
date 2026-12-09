@@ -10,7 +10,7 @@ const sqlite3        = require('sqlite3');
 require('../../database/database');
 const TransactionSqlite = require('../../database/repositories/transaction').default;
 const TransactionMysql  = require('../../database/repositories/mysql/transaction').default;
-const {equal, fixture} = require('./equal');
+const {equal, sameAfter, fixture} = require('./equal');
 const cache = require('../../core/cache').default;
 
 // every output of the fixture is stable: to read unstable ones, a case first
@@ -834,4 +834,29 @@ test('getTransactionByOffset', async(t) => {
     const tenth = await equal(SHARD_ZERO, 'getTransactionByOffset', 9);
     t.diagnostic(`at 0: ${first.transaction_id}, at 9: ${tenth.transaction_id}`);
     assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionByOffset', 100000), undefined);
+});
+
+test('pruneShardZero', async(t) => {
+    // every fixture transaction is older than the prune age: shard zero's are
+    // moved to the ledger's shard (held by this node) or deleted. The
+    // transaction objects are kept in a cache both engines share by name:
+    // each engine reads them fresh
+    const fresh = async function(keys) {
+        Object.keys(cache.cache).filter(store => store.startsWith('transaction_')).forEach(store => delete cache.cache[store]);
+        return this.pruneShardZero(new Set(keys));
+    };
+    TransactionSqlite.prototype.selfTestFresh = fresh;
+    TransactionMysql.prototype.selfTestFresh  = fresh;
+    try {
+        const before = await equal(SHARD_ZERO, 'getTransactionCount');
+        const rows   = await sameAfter(SHARD_ZERO, 'selfTestFresh', [[made.ledger.busyWallet]],
+            ['transaction', 'transaction_input', 'transaction_output', 'transaction_signature', 'transaction_parent', 'transaction_output_attribute']);
+        const others = await sameAfter(SHARD_ZERO, 'selfTestFresh', [['no-such-wallet']], ['transaction', 'transaction_input', 'transaction_output']);
+        t.diagnostic(`shard zero's transactions: ${before} before, ${rows.transaction.length} after keeping the busy wallet's, ${others.transaction.length} after keeping none`);
+        assert.ok(rows.transaction.length < before && others.transaction.length <= rows.transaction.length);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestFresh;
+        delete TransactionMysql.prototype.selfTestFresh;
+    }
 });
