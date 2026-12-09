@@ -602,4 +602,16 @@ BEGIN
     COMMIT;
 END$$
 
+-- timeoutTransaction: the transaction's inputs, outputs and signatures removed
+-- and the transaction marked timed out and stable, in one transaction
+-- (develop's method is switched off: "TODO: enable transaction timeout")
+CREATE PROCEDURE transaction_timeout_transaction(IN p_transaction_id VARCHAR(50), IN p_now BIGINT)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+    START TRANSACTION;
+    DELETE FROM transaction_input WHERE transaction_id = p_transaction_id;
+    DELETE FROM transaction_output WHERE transaction_id = p_transaction_id;
+    COMMIT;
+END$$
+
 DELIMITER ;

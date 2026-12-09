@@ -762,3 +762,9 @@ test('deleteTransaction leaves the same rows as on SQLite', async() => {
     rows = await sameAfter('transaction', 'deleteTransaction', ['testNotStored', {strict: true}], tables);
     assert.ok(rows.transaction.some(row => row.transaction_id === transactionID));
 });
+
+test('transaction_timeout_transaction runs on a copy of the fixture without an error', async() => {
+    const transactionID = await fixtureTransaction();
+    // the procedure alone on MySQL; nothing on SQLite
+    await equal('transaction', 'testCall', 'transaction_timeout_transaction', [transactionID, 1767225600]);
+});
