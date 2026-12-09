@@ -1082,6 +1082,36 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // a page of a wallet's outputs after a cursor up to the queue's end
+    // (getSpendQueueEnd), by create_date then row_cursor: first the rest of
+    // the cursor's own second, then the later seconds; by
+    // transaction_output_wallet_date
+    async getWalletSpendQueuePage(walletKey, after, end, limit) {
+        if (!walletKey) {
+            return [];
+        }
+        const index     = 'FORCE INDEX (transaction_output_wallet_date)';
+        const keyFilter = 'o.address_key_identifier = ?';
+        let rows        = [];
+        if (after) {
+            // within the cursor's second first, so its earlier rows are not
+            // read again when many outputs were made in the same second
+            rows = await this._readOutputSpendQueuePage(index,
+                `${keyFilter} AND o.create_date = ? AND o.row_cursor > ? AND o.row_cursor <= ?`,
+                'o.row_cursor', [walletKey, after.cursor_date, after.cursor,
+                    after.cursor_date === end.cursor_date ? end.cursor : end.max_cursor], limit, true);
+            if (rows.length === limit || after.cursor_date === end.cursor_date) {
+                return rows;
+            }
+        }
+        const lowerBound = after ? ' AND o.create_date > ?' : '';
+        const later      = await this._readOutputSpendQueuePage(index,
+            `${keyFilter}${lowerBound} AND o.create_date <= ? AND o.row_cursor <= ? AND (o.create_date < ? OR o.row_cursor <= ?)`,
+            'o.create_date, o.row_cursor', [walletKey, ...(after ? [after.cursor_date] : []),
+                end.cursor_date, end.max_cursor, end.cursor_date, end.cursor], limit - rows.length, true);
+        return rows.concat(later);
+    }
+
     // a page of the spend queue after a cursor up to its end: outputs by
     // _readOutputSpendQueuePage; inputs with the source transaction they
     // name when it is not held; in row_cursor order, by row_cursor's own

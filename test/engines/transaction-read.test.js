@@ -860,3 +860,23 @@ test('pruneShardZero', async(t) => {
         delete TransactionMysql.prototype.selfTestFresh;
     }
 });
+
+test('getWalletSpendQueuePage', async(t) => {
+    // as wallet-sync reads it: the busy wallet's queue page by page to its
+    // end, each page after the last row of the one before
+    const end   = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'wallet', made.ledger.busyWallet);
+    const pages = [];
+    let after;
+    for (let page = 0; page < 20; page++) {
+        const rows = await equal(SHARD_ZERO, 'getWalletSpendQueuePage', made.ledger.busyWallet, after, end, 25);
+        pages.push(rows.length);
+        if (rows.length === 0) {
+            break;
+        }
+        after = rows[rows.length - 1];
+    }
+    const total = await equal(SHARD_ZERO, 'countTransactionOutputs', {address_key_identifier: made.ledger.busyWallet});
+    t.diagnostic(`busy wallet's queue pages: ${pages.join(', ')} of ${total} outputs`);
+    assert.strictEqual(pages.reduce((sum, size) => sum + size, 0), total);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getWalletSpendQueuePage', undefined, undefined, end, 25), []);
+});
