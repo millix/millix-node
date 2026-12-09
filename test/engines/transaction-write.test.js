@@ -25,7 +25,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -400,6 +400,22 @@ before(async() => {
         }
         return {answer, rows};
     };
+    // methods called one after the other on the real clock (SQLite takes its
+    // dates from its own); answers every row of the tables, a date within
+    // NOW_SECONDS of the clock shown as "now"
+    const calls = rowsOf => async function(list, tables) {
+        for (const [method, args] of list) {
+            await this[method](...args);
+        }
+        const now  = Math.floor(Date.now() / 1000);
+        const rows = {};
+        for (const table of tables) {
+            rows[table] = (await unlogged(() => rowsOf(this)(`SELECT * FROM \`${table}\``))).map(row => _.mapValues(row, (value, column) => column.endsWith('_date') && value !== null && Math.abs(Number(value) - now) <= NOW_SECONDS ? 'now' : value));
+        }
+        return rows;
+    };
+    TransactionSqlite.prototype.testCalls = calls(sqliteAll);
+    TransactionMysql.prototype.testCalls  = calls(own => sql => own.database.query(sql));
     TransactionSqlite.prototype.testAtNow = atNow(sqliteAll);
     TransactionMysql.prototype.testAtNow  = atNow(own => sql => own.database.query(sql));
     TransactionMysql.prototype.testStoreStream = async function() {
@@ -652,4 +668,39 @@ test('resetTransaction sends one CALL and leaves the same rows as on SQLite', as
     // a transaction not stored: nothing written
     result = await equalAtNow('resetTransaction', ['testNotStored'], tables, call);
     assert.strictEqual(result.answer, undefined);
+});
+
+/**
+ * calls the methods one after the other on both engines and fails unless the
+ * rows of the tables are equal, and the MySQL side sent only the statements
+ * expected (MILLIX_SQL_LOG); resolves the SQLite side's rows
+ */
+async function equalCalls(list, tables, expected) {
+    const logged = sqlLogLength();
+    const rows   = await equal('transaction', 'testCalls', list, tables);
+    if (SQL_LOG) {
+        const statements = fs.readFileSync(SQL_LOG, 'utf8').split('\n').filter(Boolean).slice(logged).map(line => JSON.parse(line).sql);
+        assert.deepStrictEqual(statements, expected);
+    }
+    return rows;
+}
+
+test('updateTransactionAsStable sends one CALL and leaves the same rows as on SQLite', async(t) => {
+    const transactionID = await fixtureTransaction();
+    const sources       = (await readFixture('SELECT DISTINCT output_transaction_id FROM transaction_input WHERE transaction_id = ?', [transactionID])).map(row => row.output_transaction_id);
+    const tables        = ['transaction', 'transaction_input', 'transaction_output'];
+    const stable        = 'CALL `transaction_update_transaction_as_stable`(?, ?)';
+    const doubleSpend   = 'CALL `transaction_update_transaction_as_double_spend`(?, ?, ?, ?, ?)';
+    let rows            = await equalCalls([['updateTransactionAsStable', [transactionID]]], tables, [stable]);
+    const of            = (table, ids) => rows[table].filter(row => ids.includes(row.transaction_id));
+    t.diagnostic(`stable ${transactionID} and the ${sources.length} it spends from: ${of('transaction_output', [transactionID, ...sources]).filter(row => row.is_spent === 1).length} of ${of('transaction_output', [transactionID, ...sources]).length} outputs spent; equal on both engines`);
+    assert.ok(of('transaction', [transactionID, ...sources]).every(row => row.is_stable === 1 && row.stable_date === 'now'));
+    assert.ok(of('transaction_output', [transactionID, ...sources]).every(row => row.is_stable === 1 && row.stable_date === 'now' && row.is_double_spend === 0));
+    // after a double spend: the marks come off again
+    const [input] = await readFixture('SELECT output_transaction_id, output_shard_id, output_position FROM transaction_input WHERE transaction_id = ? ORDER BY input_position LIMIT 1', [transactionID]);
+    rows          = await equalCalls([['updateTransactionAsDoubleSpend', [transactionID, input]], ['updateTransactionAsStable', [transactionID]]], tables, [doubleSpend, stable]);
+    assert.ok(of('transaction_input', [transactionID]).every(row => row.is_double_spend === 0 && row.double_spend_date === null));
+    assert.ok(of('transaction_output', [transactionID]).every(row => row.is_double_spend === 0 && row.is_spent === 0 === (row.spent_date === null)));
+    // a transaction not stored: nothing written
+    await equalCalls([['updateTransactionAsStable', ['testNotStored']]], tables, [stable]);
 });

@@ -500,4 +500,8 @@ export default Base => class TransactionWriteMysql extends Base {
             console.log('[Database] reset transaction. [message] ', err);
         }
     }
+
+    async updateTransactionAsStable(transactionID) {
+        await this.database.call('transaction_update_transaction_as_stable', [transactionID, Math.floor(Date.now() / 1000)]);
+    }
 };

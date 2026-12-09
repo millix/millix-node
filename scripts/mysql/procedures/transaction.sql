@@ -482,4 +482,49 @@ BEGIN
     COMMIT;
 END$$
 
+-- updateTransactionAsStable: the transaction stable and not double spent, its
+-- outputs stable with their spent marks read again from their spenders, and the
+-- same for the transactions its inputs spend from, in one transaction
+CREATE PROCEDURE transaction_update_transaction_as_stable(IN p_transaction_id VARCHAR(50), IN p_now BIGINT)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+    START TRANSACTION;
+    UPDATE `transaction` SET is_stable = 1, stable_date = p_now WHERE transaction_id = p_transaction_id;
+    UPDATE transaction_input SET is_double_spend = 0, double_spend_date = NULL WHERE transaction_id = p_transaction_id;
+    UPDATE transaction_output o
+    LEFT JOIN (
+        -- the earliest transaction spending each output, of those spending it
+        -- with an output not unbound (3) nor double spent (SQLite takes its
+        -- first row)
+        SELECT i.output_transaction_id, i.output_position, MIN(t.transaction_date) AS spent_date
+        FROM transaction_input i
+        LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id
+        WHERE i.output_transaction_id = p_transaction_id
+          AND EXISTS (SELECT 1 FROM transaction_output o2 WHERE o2.transaction_id = i.transaction_id AND o2.status <> 3 AND o2.is_double_spend = 0)
+        GROUP BY i.output_transaction_id, i.output_position
+    ) s ON s.output_transaction_id = o.transaction_id AND s.output_position = o.output_position
+    SET o.is_double_spend = 0, o.double_spend_date = NULL, o.is_stable = 1, o.stable_date = p_now,
+        o.is_spent = s.output_transaction_id IS NOT NULL, o.spent_date = s.spent_date
+    WHERE o.transaction_id = p_transaction_id;
+    UPDATE transaction_output o
+    LEFT JOIN (
+        -- the earliest transaction spending each output, of those spending it
+        -- with an output not unbound (3) nor double spent (SQLite takes its
+        -- first row)
+        SELECT i.output_transaction_id, i.output_position, MIN(t.transaction_date) AS spent_date
+        FROM (SELECT DISTINCT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id) source
+        INNER JOIN transaction_input i ON i.output_transaction_id = source.output_transaction_id
+        LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id
+        WHERE TRUE
+          AND EXISTS (SELECT 1 FROM transaction_output o2 WHERE o2.transaction_id = i.transaction_id AND o2.status <> 3 AND o2.is_double_spend = 0)
+        GROUP BY i.output_transaction_id, i.output_position
+    ) s ON s.output_transaction_id = o.transaction_id AND s.output_position = o.output_position
+    SET o.is_double_spend = 0, o.double_spend_date = NULL, o.is_stable = 1, o.stable_date = p_now,
+        o.is_spent = s.output_transaction_id IS NOT NULL, o.spent_date = s.spent_date
+    WHERE o.transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id);
+    UPDATE `transaction` SET is_stable = 1, stable_date = p_now
+    WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id);
+    COMMIT;
+END$$
+
 DELIMITER ;
