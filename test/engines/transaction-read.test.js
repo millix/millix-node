@@ -508,8 +508,11 @@ test('findUnstableTransaction', async(t) => {
 });
 
 test('isDoubleSpendTransaction', async(t) => {
+    // develop answers false always, a double spent output too: kept
     const [transactionID] = await spentIn();
+    const plants = [['UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?', [transactionID]]];
     assert.strictEqual(await equal(SHARD_ZERO, 'isDoubleSpendTransaction', transactionID), false);
+    assert.strictEqual(await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'isDoubleSpendTransaction', transactionID), false);
     assert.strictEqual(await equal(SHARD_ZERO, 'isDoubleSpendTransaction', 'no-such-transaction'), false);
 });
 
@@ -792,4 +795,12 @@ test('getSpendQueuePage', async(t) => {
     t.diagnostic(`inputs: ${inputs.length} then ${later.length} (${inputs.concat(later).filter(row => row.missing_transaction_id).length} naming a missing source); outputs: ${outputs.length} then ${after.length}`);
     assert.ok(inputs.length === 50 && later.length > 0 && outputs.length === 50 && after.length > 0);
     assert.ok(later[0].cursor > inputs[49].cursor && after[0].cursor > outputs[49].cursor);
+});
+
+test('getTransactionSignatures', async(t) => {
+    const [transactionID] = await spentIn();
+    const signers = await equal(SHARD_ZERO, 'getTransactionSignatures', transactionID);
+    t.diagnostic(`signers of ${transactionID}: ${signers.length}, key ${signers[0] && signers[0].address_attribute.key_public}`);
+    assert.ok(signers.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionSignatures', 'no-such-transaction'), []);
 });
