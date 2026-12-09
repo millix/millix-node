@@ -397,3 +397,45 @@ test('getTransactionOutputs', async(t) => {
     t.diagnostic(`outputs of ${id}: ${outputs.length}`);
     assert.ok(outputs.length > 0 && outputs.every(row => !('row_cursor' in row)));
 });
+
+test('getTransactionInputs', async(t) => {
+    const [id]   = await spentIn();
+    const inputs = await equal(SHARD_ZERO, 'getTransactionInputs', id);
+    t.diagnostic(`inputs of ${id}: ${inputs.length}`);
+    assert.ok(inputs.length > 0 && inputs.every(row => !('row_cursor' in row)));
+});
+
+// the where forms the node's callers give (api, wallet, consensus)
+test('listTransactionInput', async(t) => {
+    const [id]          = await spentIn();
+    const {source}      = await sqliteGet(made.sqlite.main, 'SELECT output_transaction_id AS source FROM transaction_input WHERE transaction_id = ?', [id]);
+    const byTransaction = await equal(SHARD_ZERO, 'listTransactionInput', {'transaction_input.transaction_id': id});
+    const spenders      = await equal(SHARD_ZERO, 'listTransactionInput', {'+`transaction`.status!': 3, '+`transaction`.is_stable': 1, output_transaction_id: source});
+    const wallet        = await equal(SHARD_ZERO, 'listTransactionInput', {
+        '`transaction`.transaction_date_begin': unstableFrom,
+        '`transaction`.transaction_date_end'  : undefined,
+        address_key_identifier                : made.ledger.busyWallet,
+        input_position                        : 0
+    }, 'transaction_date desc, transaction_id', 1000);
+    t.diagnostic(`inputs: ${byTransaction.length} of a transaction, ${spenders.length} spending its source, ${wallet.length} of the busy wallet's later`);
+    assert.ok(byTransaction.length > 0 && spenders.length > 0 && wallet.length > 0);
+    assert.ok(byTransaction.every(row => !('row_cursor' in row)));
+});
+
+test('listTransactionOutput', async(t) => {
+    const [id]          = await spentIn();
+    const byTransaction = await equal(SHARD_ZERO, 'listTransactionOutput', {'transaction_output.transaction_id': id, 'output_position!': -1});
+    const unspent       = await equal(SHARD_ZERO, 'listTransactionOutput', {
+        address_key_identifier               : made.ledger.busyWallet,
+        is_spent                             : 0,
+        is_double_spend                      : 0,
+        'transaction_output.is_stable'       : 1,
+        'transaction_output.status!'         : 3,
+        'transaction_output.address_not-like': ['%0c0%', '%0d0%']
+    }, 'amount, transaction_output.transaction_id, output_position', 128);
+    const toAddress     = await equal(SHARD_ZERO, 'listTransactionOutput', {'transaction_output.address': busyAddress, is_spent: 0, is_double_spend: 0});
+    const like          = await equal(SHARD_ZERO, 'listTransactionOutput', {'`transaction`.transaction_id': id, address_like: '%0A0%', is_spent: 0});
+    t.diagnostic(`outputs: ${byTransaction.length} of a transaction, ${unspent.length} unspent of the wallet, ${toAddress.length} to its address, ${like.length} by a pattern`);
+    assert.ok(byTransaction.length > 0 && unspent.length > 0 && toAddress.length > 0 && like.length > 0);
+    assert.ok(unspent.every(row => !('row_cursor' in row)));
+});

@@ -21,6 +21,74 @@ function amountOf(value) {
     return value === null || value === undefined ? value : Number(value);
 }
 
+// the columns SQLite's * gives for these tables (row_cursor, SQLite's row
+// order, is not one)
+const INPUT_COLUMNS  = ['transaction_id', 'shard_id', 'input_position', 'output_transaction_id', 'output_position', 'output_shard_id',
+    'output_transaction_date', 'double_spend_date', 'is_double_spend', 'address', 'address_key_identifier', 'status', 'create_date'];
+const OUTPUT_COLUMNS = ['transaction_id', 'shard_id', 'output_position', 'address', 'address_key_identifier', 'amount', 'stable_date',
+    'is_stable', 'spent_date', 'is_spent', 'double_spend_date', 'is_double_spend', 'status', 'create_date'];
+const columnsOf      = (table, columns) => columns.map(column => `${table}.${column}`).join(', ');
+
+/**
+ * a where object as Database.buildQuery reads it, written for MySQL: a key
+ * names a column (a table may name it); <column>_begin/_min and _end/_max a
+ * range, _in a list, _like and _not-like (one or a list) a pattern, a
+ * trailing ! not equal; undefined values, and empty ranges and patterns, are
+ * left out. A leading + (SQLite's way to keep an index from a condition) is
+ * dropped. LIKE ignores the case of ASCII letters as SQLite's does.
+ */
+function whereOf(where, shardID) {
+    const conditions = [];
+    const parameters = [];
+    for (const key of Object.keys(where || {})) {
+        const value  = where[key];
+        const suffix = /_(begin|min|end|max|in|like|not-like)$/.exec(key);
+        const kind   = suffix && suffix[1];
+        if (value === undefined || (kind && !['in'].includes(kind) && !value) || (kind === 'in' && !Array.isArray(value))) {
+            continue;
+        }
+        const column = (kind ? key.substring(0, key.lastIndexOf('_')) : key).replace(/^\+/, '');
+        if (kind === 'begin' || kind === 'min') {
+            conditions.push(`${column} >= ?`);
+            parameters.push(value);
+        }
+        else if (kind === 'end' || kind === 'max') {
+            conditions.push(`${column} <= ?`);
+            parameters.push(value);
+        }
+        else if (kind === 'in') {
+            conditions.push(`${column} IN (${value.map(() => '?').join(', ')})`);
+            parameters.push(...value);
+        }
+        else if (kind === 'like') {
+            conditions.push(`${column} LIKE ? COLLATE utf8mb4_0900_ai_ci`);
+            parameters.push(value);
+        }
+        else if (kind === 'not-like') {
+            for (const pattern of Array.isArray(value) ? value : [value]) {
+                conditions.push(`${column} NOT LIKE ? COLLATE utf8mb4_0900_ai_ci`);
+                parameters.push(pattern);
+            }
+        }
+        else if (column.endsWith('!')) {
+            conditions.push(`${column.slice(0, -1)} <> ?`);
+            parameters.push(value);
+        }
+        else {
+            conditions.push(`${column} = ?`);
+            parameters.push(value);
+        }
+    }
+    if (shardID) {
+        conditions.push('shard_id = ?');
+        parameters.push(shardID);
+    }
+    return {
+        sql: conditions.length ? ` WHERE ${conditions.join(' AND ')}` : '',
+        parameters
+    };
+}
+
 export default Base => class TransactionReadMysql extends Base {
 
     // index transaction_output_fee_range (output_position, amount): MIN and
@@ -512,6 +580,42 @@ export default Base => class TransactionReadMysql extends Base {
             'SELECT transaction_id, shard_id, output_position, address, address_key_identifier, amount, stable_date, is_stable, ' +
             'spent_date, is_spent, double_spend_date, is_double_spend, status, create_date FROM transaction_output WHERE transaction_id = ?',
             [transactionID]
+        );
+    }
+
+    // a transaction's inputs, the columns SQLite's * gives, by the key
+    getTransactionInputs(transactionID) {
+        return this.database.query(
+            `SELECT ${INPUT_COLUMNS.join(', ')} FROM transaction_input WHERE transaction_id = ?`,
+            [transactionID]
+        );
+    }
+
+    // inputs with their transaction's date and create_date, by a where
+    // (whereOf); read by the index of the filter given (the key,
+    // transaction_input_spent_output, transaction_input_wallet), each
+    // transaction by its key
+    listTransactionInput(where, orderBy, limit, shardID) {
+        const filter = whereOf(where, shardID);
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_input', INPUT_COLUMNS)}, \`transaction\`.transaction_date, \`transaction\`.create_date AS transaction_create_date ` +
+            'FROM transaction_input INNER JOIN `transaction` ON transaction_input.transaction_id = `transaction`.transaction_id' +
+            filter.sql + (orderBy ? ` ORDER BY ${orderBy}` : '') + (limit ? ' LIMIT ?' : ''),
+            limit ? [...filter.parameters, Number(limit)] : filter.parameters
+        );
+    }
+
+    // outputs with their transaction's date, create_date and status, by a
+    // where (whereOf); read by the index of the filter given (the key,
+    // transaction_output_wallet_balance, transaction_output_address_balance),
+    // each transaction by its key
+    listTransactionOutput(where, orderBy, limit) {
+        const filter = whereOf(where);
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date, \`transaction\`.create_date AS transaction_create_date, \`transaction\`.status AS transaction_status ` +
+            'FROM transaction_output INNER JOIN `transaction` ON transaction_output.transaction_id = `transaction`.transaction_id' +
+            filter.sql + (orderBy ? ` ORDER BY ${orderBy}` : '') + (limit ? ' LIMIT ?' : ''),
+            limit ? [...filter.parameters, Number(limit)] : filter.parameters
         );
     }
 
