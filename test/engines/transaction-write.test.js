@@ -720,3 +720,12 @@ test('setPathAsStableFrom sends one CALL and leaves the same rows as on SQLite',
     // a transaction not stored: only itself in the chain, nothing written
     await equalCalls([['setPathAsStableFrom', ['testNotStored']]], tables, call);
 });
+
+test('setTransactionAsStable leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    // the clock's date on both engines (UNIX_TIMESTAMP(), strftime): compared as now
+    const rows          = await equalCalls([['setTransactionAsStable', [transactionID]]], ['transaction'], ['UPDATE `transaction` SET stable_date = UNIX_TIMESTAMP(), is_stable = 1 WHERE transaction_id = ?']);
+    const row           = rows.transaction.find(row => row.transaction_id === transactionID);
+    assert.strictEqual(row.is_stable, 1);
+    assert.strictEqual(row.stable_date, 'now');
+});

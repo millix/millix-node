@@ -508,4 +508,13 @@ export default Base => class TransactionWriteMysql extends Base {
     async setPathAsStableFrom(transactionID) {
         await this.database.call('transaction_set_path_as_stable_from', [transactionID, Math.floor(Date.now() / 1000)]);
     }
+
+    setTransactionAsStable(transactionID) {
+        return this.database.query('UPDATE `transaction` SET stable_date = UNIX_TIMESTAMP(), is_stable = 1 WHERE transaction_id = ?', [transactionID])
+                   .then(() => undefined)
+                   .catch(err => {
+                       console.log(err);
+                       throw err;
+                   });
+    }
 };
