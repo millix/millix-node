@@ -413,4 +413,61 @@ BEGIN
     COMMIT;
 END$$
 
+
+-- transaction_update_transaction_as_double_spend(transaction, output transaction, output shard, output
+-- position, now): updateTransactionAsDoubleSpend (ticket node-028), its 3 statements in one transaction: a
+-- transaction whose outputs are stored made stable; its inputs double spent where they spend the output named
+-- (the others not); its outputs spent, double spent and stable. Answers one row, updated: how many transaction
+-- rows the first statement matched (develop: the changes SQLite counts).
+CREATE PROCEDURE transaction_update_transaction_as_double_spend(IN p_transaction_id VARCHAR(50),
+                                                                IN p_output_transaction_id VARCHAR(50),
+                                                                IN p_output_shard_id VARCHAR(50),
+                                                                IN p_output_position INT, IN p_now BIGINT)
+BEGIN
+    DECLARE v_updated INT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    -- counted, not ROW_COUNT(): that counts the rows changed, or found, as the connection asks
+    SELECT COUNT(*)
+    INTO v_updated
+    FROM `transaction`
+    WHERE transaction_id = p_transaction_id
+      AND EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id);
+
+    UPDATE `transaction`
+    SET is_stable   = 1,
+        stable_date = p_now
+    WHERE transaction_id = p_transaction_id
+      AND EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id);
+
+    UPDATE transaction_input
+    SET is_double_spend   = CASE WHEN output_transaction_id = p_output_transaction_id AND output_shard_id = p_output_shard_id
+                                      AND output_position = p_output_position THEN 1 ELSE 0 END,
+        double_spend_date = CASE WHEN output_transaction_id = p_output_transaction_id AND output_shard_id = p_output_shard_id
+                                      AND output_position = p_output_position THEN p_now END
+    WHERE transaction_id = p_transaction_id
+      AND EXISTS (SELECT 1 FROM `transaction` WHERE transaction_id = p_transaction_id)
+      AND EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id);
+
+    UPDATE transaction_output
+    SET is_spent          = 1,
+        spent_date        = p_now,
+        is_double_spend   = 1,
+        double_spend_date = p_now,
+        is_stable         = 1,
+        stable_date       = p_now
+    WHERE transaction_id = p_transaction_id
+      AND EXISTS (SELECT 1 FROM `transaction` WHERE transaction_id = p_transaction_id);
+
+    COMMIT;
+
+    SELECT v_updated AS updated;
+END$$
+
 DELIMITER ;

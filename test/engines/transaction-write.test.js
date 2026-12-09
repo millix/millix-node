@@ -25,7 +25,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -382,6 +382,26 @@ before(async() => {
         await unlogged(() => mysqlRun(this)(ATTRIBUTE, [transactionID, made.ledger.shardID, typeID, '[]']));
         return this.updateTransactionOutputAttribute(transactionID, 'other_shard', typeID, value);
     };
+    // a method called while the clock reads now (both engines then write the
+    // same dates); answers its answer and every row of the tables
+    const atNow = rowsOf => async function(now, method, args, tables) {
+        const clock = Date.now;
+        Date.now    = () => now * 1000;
+        let answer;
+        try {
+            answer = await this[method](...args);
+        }
+        finally {
+            Date.now = clock;
+        }
+        const rows = {};
+        for (const table of tables) {
+            rows[table] = await unlogged(() => rowsOf(this)(`SELECT * FROM \`${table}\``));
+        }
+        return {answer, rows};
+    };
+    TransactionSqlite.prototype.testAtNow = atNow(sqliteAll);
+    TransactionMysql.prototype.testAtNow  = atNow(own => sql => own.database.query(sql));
     TransactionMysql.prototype.testStoreStream = async function() {
         const zero = shardZeroOf(this);
         await emptyLedger(this.shardZero, mysqlRun(this));
@@ -574,4 +594,46 @@ test('updateTransaction leaves the same rows as on SQLite', async() => {
     const rows          = await sameAfter('transaction', 'updateTransaction', [transactionID, null, 'payloadChanged', undefined, null, 'proxyChanged', undefined, null, 1767225720, undefined, 3, null], ['transaction']);
     const updated       = rows.transaction.find(row => row.transaction_id === transactionID);
     assert.ok(updated.payload_hash === 'payloadChanged' && updated.node_id_proxy === 'proxyChanged' && updated.stable_date === 1767225720 && updated.is_parent === 0 && updated.parent_date !== null && updated.status === 3);
+});
+
+// the fixture's SQLite shard, read only
+function readFixture(sql, parameters = []) {
+    const sqlite3  = require('sqlite3');
+    const ledgerDB = new sqlite3.Database(made.sqlite.shards[made.ledger.shardID], sqlite3.OPEN_READONLY);
+    return new Promise((resolve, reject) => ledgerDB.all(sql, parameters, (err, rows) => ledgerDB.close(() => err ? reject(err) : resolve(rows))));
+}
+
+/**
+ * calls a method with the clock at now on both engines and fails unless the
+ * answers and the rows of the tables are equal, and the MySQL side sent only
+ * the statements expected (MILLIX_SQL_LOG); resolves the SQLite side's
+ */
+async function equalAtNow(method, args, tables, expected) {
+    const logged = sqlLogLength();
+    const result = await equal('transaction', 'testAtNow', 1767225600, method, args, tables);
+    if (SQL_LOG) {
+        const statements = fs.readFileSync(SQL_LOG, 'utf8').split('\n').filter(Boolean).slice(logged).map(line => JSON.parse(line).sql);
+        assert.deepStrictEqual(statements, expected);
+    }
+    return result;
+}
+
+test('updateTransactionAsDoubleSpend sends one CALL and leaves the same rows as on SQLite', async(t) => {
+    const transactionID = await fixtureTransaction();
+    const [input]       = await readFixture('SELECT output_transaction_id, output_shard_id, output_position FROM transaction_input WHERE transaction_id = ? ORDER BY input_position LIMIT 1', [transactionID]);
+    const tables        = ['transaction', 'transaction_input', 'transaction_output'];
+    const call          = ['CALL `transaction_update_transaction_as_double_spend`(?, ?, ?, ?, ?)'];
+    // the input that spends the output named double spent
+    let result          = await equalAtNow('updateTransactionAsDoubleSpend', [transactionID, input], tables, call);
+    const inputs        = result.rows.transaction_input.filter(row => row.transaction_id === transactionID);
+    t.diagnostic(`double spent ${transactionID}: answered ${result.answer}, ${inputs.filter(row => row.is_double_spend === 1).length} of ${inputs.length} inputs double spent; equal on both engines`);
+    assert.strictEqual(result.answer, true);
+    assert.strictEqual(inputs.filter(row => row.is_double_spend === 1).length, 1);
+    assert.ok(result.rows.transaction_output.filter(row => row.transaction_id === transactionID).every(row => row.is_double_spend === 1 && row.double_spend_date === 1767225600));
+    // no input named: none double spent
+    result = await equalAtNow('updateTransactionAsDoubleSpend', [transactionID, undefined], tables, call);
+    assert.ok(result.rows.transaction_input.filter(row => row.transaction_id === transactionID).every(row => row.is_double_spend === 0 && row.double_spend_date === null));
+    // a transaction not stored: nothing written, false
+    result = await equalAtNow('updateTransactionAsDoubleSpend', ['testNotStored', input], tables, call);
+    assert.strictEqual(result.answer, false);
 });

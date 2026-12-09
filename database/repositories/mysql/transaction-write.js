@@ -469,4 +469,25 @@ export default Base => class TransactionWriteMysql extends Base {
             transactionID
         ]).then(() => console.log('[transaction] transaction updated ' + transactionID));
     }
+
+    /**
+     * a transaction double spent: stable, its input that spends the output
+     * named double spent (its other inputs not), its outputs spent, double
+     * spent and stable, now; one CALL of
+     * transaction_update_transaction_as_double_spend. Answers whether the
+     * transaction (with its outputs) was found.
+     */
+    async updateTransactionAsDoubleSpend(transactionID, doubleSpendInput) {
+        if (!transactionID) {
+            return false;
+        }
+        const [[{updated}]] = await this.database.call('transaction_update_transaction_as_double_spend', [
+            transactionID,
+            doubleSpendInput?.output_transaction_id ?? null,
+            doubleSpendInput?.output_shard_id ?? null,
+            doubleSpendInput?.output_position ?? null,
+            Math.floor(Date.now() / 1000)
+        ]);
+        return updated > 0;
+    }
 };
