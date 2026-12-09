@@ -6,6 +6,7 @@ import config from '../../../core/config/config';
 import mutex from '../../../core/mutex';
 import console from '../../../core/console';
 import ntp from '../../../core/ntp';
+import cache from '../../../core/cache';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
@@ -978,7 +979,7 @@ export default Base => class TransactionReadMysql extends Base {
         where['address_key_identifier'] = keyIdentifier;
         const filter = whereOf(where);
         const order  = orderBy ? ` ORDER BY ${orderBy}` : '';
-        const side   = table => `SELECT DISTINCT \`transaction\`.* FROM ${table} LEFT JOIN \`transaction\` USING (transaction_id)` +
+        const side   = table => `SELECT /*+ JOIN_PREFIX(${table}) */ DISTINCT \`transaction\`.* FROM ${table} LEFT JOIN \`transaction\` USING (transaction_id)` +
                                 filter.sql + order + (limit ? ' LIMIT ?' : '');
         const page   = limit ? [...filter.parameters, Number(limit)] : filter.parameters;
         const parameters = [...page, ...page];
@@ -995,6 +996,22 @@ export default Base => class TransactionReadMysql extends Base {
             rows.forEach(row => row.transaction_date = new Date(row.transaction_date * 1000));
             return rows;
         });
+    }
+
+    // output attributes by a where (whereOf), the columns SQLite's * gives;
+    // by transaction_output_attribute's key
+    listTransactionOutputAttributes(where) {
+        const filter = whereOf(where);
+        return this.database.query(
+            `SELECT transaction_id, attribute_type_id, shard_id, value, status, create_date FROM transaction_output_attribute${filter.sql}`,
+            filter.parameters
+        );
+    }
+
+    // whether a transaction is held, kept in the cache as on SQLite; by its key
+    hasTransaction(transactionID) {
+        return cache.getCachedIfPresent(this._getCacheStoreName(), 'transaction_exists_' + transactionID,
+            () => this.database.query('SELECT 1 FROM `transaction` WHERE transaction_id = ? LIMIT 1', [transactionID]).then(rows => rows.length > 0));
     }
 
     // index transaction_output_unspent_by_wallet

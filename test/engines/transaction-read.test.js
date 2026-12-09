@@ -11,6 +11,7 @@ require('../../database/database');
 const TransactionSqlite = require('../../database/repositories/transaction').default;
 const TransactionMysql  = require('../../database/repositories/mysql/transaction').default;
 const {equal, fixture} = require('./equal');
+const cache = require('../../core/cache').default;
 
 // every output of the fixture is stable: to read unstable ones, a case first
 // makes the busy wallet's later outputs unstable, by the same statement on
@@ -706,4 +707,36 @@ test('listTransactionsWithKeyIdentifier', async(t) => {
     assert.ok(all.length > 20 && latest.length === 20);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', 'no-such-wallet', where(), 'transaction_date desc', 1000), []);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionsWithKeyIdentifier', undefined, where()), []);
+});
+
+test('listTransactionOutputAttributes', async(t) => {
+    // the fixture holds no output attributes: two planted on a transaction
+    const [id]   = await spentIn();
+    const PLANT  = 'INSERT INTO transaction_output_attribute (transaction_id, attribute_type_id, shard_id, value, status, create_date) VALUES (?, ?, ?, ?, 1, 1735689600)';
+    const plants = [[PLANT, [id, 'Adl87cz8kC190Nqc', 'shard', '{"file_list":[]}']], [PLANT, [id, 'planted0000000000000', 'shard', '{}']]];
+    const all    = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'listTransactionOutputAttributes', {transaction_id: id});
+    const typed  = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'listTransactionOutputAttributes', {transaction_id: id, attribute_type_id: 'Adl87cz8kC190Nqc'});
+    t.diagnostic(`attributes of ${id}: ${all.length}, of one type ${typed.length}`);
+    assert.ok(all.length === 2 && typed.length === 1 && all.every(row => !('row_cursor' in row)));
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionOutputAttributes', {transaction_id: id}), []);
+});
+
+test('hasTransaction', async(t) => {
+    // the answer is kept in a cache both engines share by name: each engine
+    // reads it fresh
+    const uncached = async function(transactionID) {
+        cache.removeCacheItem(this._getCacheStoreName(), 'transaction_exists_' + transactionID);
+        return this.hasTransaction(transactionID);
+    };
+    TransactionSqlite.prototype.selfTestUncached = uncached;
+    TransactionMysql.prototype.selfTestUncached  = uncached;
+    try {
+        const [transactionID] = await spentIn();
+        assert.strictEqual(await equal(SHARD_ZERO, 'selfTestUncached', transactionID), true);
+        assert.strictEqual(await equal(SHARD_ZERO, 'selfTestUncached', 'no-such-transaction'), false);
+    }
+    finally {
+        delete TransactionSqlite.prototype.selfTestUncached;
+        delete TransactionMysql.prototype.selfTestUncached;
+    }
 });
