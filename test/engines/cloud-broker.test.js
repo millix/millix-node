@@ -144,3 +144,13 @@ test('upsertHost leaves the same rows', async() => {
         [key(1), payout(3), NOW + 20], [key(2), payout(2), NOW + 10]
     ]);
 });
+
+test('listHost answers the same', async() => {
+    const payout  = n => `1Pay${String(n).padStart(30, '0')}0a01Pay${String(n).padStart(30, '0')}`;
+    const answers = await equal('cloud_broker', 'seededSteps',
+        ['upsertHost', key(1), payout(1), NOW],
+        ['upsertHost', key(2), payout(2), NOW + 10],
+        ['listHost'],
+        ['listHost', {address_key_identifier: key(2)}]);
+    assert.deepStrictEqual([answers[2].length, answers[3].map(row => row.payout_address)], [2, [payout(2)]]);
+});

@@ -121,4 +121,13 @@ export default class CloudBrokerMysql extends CloudBroker {
             now
         ]).then(() => undefined);
     }
+
+    // the broker lists every exit node it pays, so every row is read
+    listHost(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM cloud_broker_host', where, orderBy, limit);
+        return this.database.query(sql, parameters);
+    }
 }
