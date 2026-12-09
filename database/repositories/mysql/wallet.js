@@ -4,4 +4,22 @@
 import Wallet from '../wallet';
 
 export default class WalletMysql extends Wallet {
+    addWallet(walletID, account) {
+        // a wallet already there is kept as it is
+        return this.database.query('INSERT INTO wallet (wallet_id, account) VALUES (?, ?)', [walletID, account])
+                   .catch(() => undefined)
+                   .then(() => {
+                       console.log('addWallet done ' + walletID);
+                   });
+    }
+
+    walletExists(walletID) {
+        return this.database.query('SELECT 1 FROM wallet WHERE wallet_id = ?', [walletID])
+                   .then(rows => rows.length > 0, () => false);
+    }
+
+    hasWallets() {
+        return this.database.query('SELECT 1 FROM wallet LIMIT 1')
+                   .then(rows => rows.length > 0, () => false);
+    }
 }
