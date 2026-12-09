@@ -115,10 +115,52 @@ async function sqliteDatabase(folder, fileName, initScript, migrationDir) {
     return pool;
 }
 
+// ---- CHECKs: every one of SQLite's, carried as MySQL runs it ----
+
+// the CHECK expressions of a CREATE TABLE statement
+function sqliteChecks(sql) {
+    const found   = [];
+    const pattern = /\bCHECK\s*\(/gi;
+    let match;
+    while ((match = pattern.exec(sql)) !== null) {
+        let depth = 1, i = match.index + match[0].length, quoted = false;
+        const start = i;
+        for (; depth > 0; i++) {
+            const c = sql[i];
+            if (c === '\'') {
+                quoted = !quoted;
+            }
+            else if (!quoted && c === '(') {
+                depth++;
+            }
+            else if (!quoted && c === ')') {
+                depth--;
+            }
+        }
+        found.push(sql.substring(start, i - 1));
+    }
+    return found;
+}
+
+// one form for a CHECK on both engines: lower case, no quotes of names, no
+// character set, no spaces or brackets
+function checkKey(text) {
+    return text.toLowerCase().replace(/[`\\]/g, '').replace(/_utf8mb4'/g, '\'').replace(/[\s()]/g, '');
+}
+
+// a SQLite CHECK as MySQL runs it: length is CHAR_LENGTH, and a TYPEOF test
+// is the column's MySQL type (always true there); null when nothing is left
+function sqliteCheckAsMysql(text) {
+    const key = checkKey(text.replace(/\btypeof\s*\(\s*\w+\s*\)\s*(=\s*'[^']*'|in\s*\([^)]*\))/gi, 'TRUE').replace(/\blength\s*\(/gi, 'char_length(')).replace(/andtrue/g, '');
+    return key === 'true' || key.endsWith('ortrue') || key.startsWith('trueor') ? null : key;
+}
+
 async function describeSqlite(pool) {
     const all    = (sql) => promise(cb => pool.all(sql, cb));
     const tables = (await all('SELECT name FROM sqlite_master WHERE type = \'table\' AND name NOT LIKE \'sqlite_%\' ORDER BY name')).map(row => row.name);
     const result = {};
+    const checks = {};
+    Object.defineProperty(result, 'checks', {value: checks});
     for (const table of tables) {
         const columns    = await all(`PRAGMA table_info("${table}")`);
         const primaryKey = columns.filter(c => c.pk > 0).sort((a, b) => a.pk - b.pk).map(c => c.name);
@@ -128,6 +170,8 @@ async function describeSqlite(pool) {
                 unique.push((await all(`PRAGMA index_info("${index.name}")`)).sort((a, b) => a.seqno - b.seqno).map(c => c.name).join(','));
             }
         }
+        const [{sql}] = await all(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '${table}'`);
+        checks[table] = sqliteChecks(sql).map(sqliteCheckAsMysql).filter(Boolean).sort();
         result[table] = {
             columns   : Object.fromEntries(columns.map(c => [
                 c.name, {
@@ -153,6 +197,12 @@ async function describeMysql(admin, database) {
     const result  = {};
     const rowCursors = {};
     Object.defineProperty(result, 'rowCursors', {value: rowCursors});
+    const checks     = {};
+    Object.defineProperty(result, 'checks', {value: checks});
+    const clauses    = await admin.query('SELECT t.table_name AS t, c.check_clause AS clause FROM information_schema.table_constraints t JOIN information_schema.check_constraints c ON c.constraint_schema = t.constraint_schema AND c.constraint_name = t.constraint_name WHERE t.constraint_schema = ? AND t.constraint_type = \'CHECK\'', [database]);
+    for (const table of tables) {
+        checks[table] = clauses.filter(c => c.t === table).map(c => checkKey(c.clause)).sort();
+    }
     for (const table of tables) {
         const byIndex = {};
         keys.filter(k => k.t === table && Number(k.non_unique) === 0).forEach(k => (byIndex[k.name] = byIndex[k.name] || []).push(k.col));
@@ -285,6 +335,28 @@ for (const name of Object.keys(SCHEMAS)) {
         assert.deepStrictEqual(mysql.rowCursors, expected);
     });
 }
+
+for (const name of Object.keys(SCHEMAS)) {
+    test(`scripts/mysql/schema/${name}.sql carries every CHECK of SQLite's, as MySQL runs it`, (t) => {
+        const {sqlite, mysql} = described[name];
+        const count           = Object.values(sqlite.checks).reduce((sum, list) => sum + list.length, 0);
+        t.diagnostic(`${count} CHECKs carried`);
+        assert.deepStrictEqual(mysql.checks, sqlite.checks);
+    });
+}
+
+test('a row failing a CHECK is refused by INSERT and skipped by INSERT IGNORE, as SQLite\'s OR IGNORE skips it', async() => {
+    const database = PREFIX + 'main';
+    const columns  = (await admin.query('SELECT column_name AS name, is_nullable AS nullable, column_default AS dflt, data_type AS type, extra AS extra FROM information_schema.columns WHERE table_schema = ? AND table_name = \'escrow\' ORDER BY ordinal_position', [database]))
+        .filter(c => c.nullable === 'NO' && c.dflt === null && !/auto_increment/.test(c.extra));
+    const values   = role => columns.map(c => c.name === 'role' ? role : /int/.test(c.type) ? 1 : 'chk');
+    const insert   = verb => `${verb} INTO \`${database}\`.escrow (${columns.map(c => `\`${c.name}\``).join(', ')}) VALUES (?)`;
+    await assert.rejects(admin.query(insert('INSERT'), [values('thief')]), /Check constraint/);
+    const skipped = await admin.query(insert('INSERT IGNORE'), [values('thief')]);
+    assert.strictEqual(skipped.affectedRows, 0);
+    const kept = await admin.query(insert('INSERT IGNORE'), [values('payer')]);
+    assert.strictEqual(kept.affectedRows, 1);
+});
 
 test('a column planted in one schema file only is found', async() => {
     const text    = fs.readFileSync(path.join(SCHEMA_DIR, 'shard.sql'), 'utf8')
