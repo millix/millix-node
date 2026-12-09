@@ -525,3 +525,32 @@ test('updateTransactionOutput leaves the same rows as on SQLite', async() => {
     output = rows.transaction_output.find(row => row.transaction_id === transactionID && row.output_position === 1);
     assert.ok(output.is_spent === 0 && output.is_double_spend === 1 && output.stable_date === 1767225600);
 });
+
+test('updateAllTransactionInput leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    let rows            = await sameAfter('transaction', 'updateAllTransactionInput', [transactionID, new Date(1767225600 * 1000)], ['transaction_input']);
+    assert.ok(rows.transaction_input.filter(row => row.transaction_id === transactionID).every(row => row.is_double_spend === 1 && row.double_spend_date === 1767225600));
+    rows = await sameAfter('transaction', 'updateAllTransactionInput', [transactionID, null], ['transaction_input']);
+    assert.ok(rows.transaction_input.filter(row => row.transaction_id === transactionID).every(row => row.double_spend_date === null));
+});
+
+test('updateTransactionInput leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    let rows            = await sameAfter('transaction', 'updateTransactionInput', [transactionID, 0, new Date(1767225600 * 1000), 3], ['transaction_input']);
+    let input           = rows.transaction_input.find(row => row.transaction_id === transactionID && row.input_position === 0);
+    assert.ok(input.is_double_spend === 1 && input.double_spend_date === 1767225600 && input.status === 3);
+    rows  = await sameAfter('transaction', 'updateTransactionInput', [transactionID, 0, null, 2], ['transaction_input']);
+    input = rows.transaction_input.find(row => row.transaction_id === transactionID && row.input_position === 0);
+    assert.ok(input.is_double_spend === 0 && input.double_spend_date === null && input.status === 2);
+});
+
+test('updateAllTransactionOutput leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    const date          = new Date(1767225600 * 1000);
+    // spent and double spent set, stable left
+    let rows            = await sameAfter('transaction', 'updateAllTransactionOutput', [transactionID, date, undefined, date], ['transaction_output']);
+    assert.ok(rows.transaction_output.filter(row => row.transaction_id === transactionID).every(row => row.is_spent === 1 && row.is_double_spend === 1 && row.is_stable === 1));
+    // all three cleared
+    rows = await sameAfter('transaction', 'updateAllTransactionOutput', [transactionID, null, null, null], ['transaction_output']);
+    assert.ok(rows.transaction_output.filter(row => row.transaction_id === transactionID).every(row => row.is_spent === 0 && row.is_double_spend === 0 && row.is_stable === 0));
+});

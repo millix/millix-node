@@ -350,4 +350,69 @@ export default Base => class TransactionWriteMysql extends Base {
         return this.database.query(`UPDATE transaction_output SET ${set.join(', ')} WHERE transaction_id = ? AND output_position = ?`, parameters)
                    .then(() => undefined);
     }
+
+    /**
+     * every input of a transaction double spent at a date, or not (null: the
+     * date and the mark cleared, as develop: is_double_spend NULL)
+     */
+    updateAllTransactionInput(transactionID, doubleSpendDate) {
+        const set        = [];
+        const parameters = [];
+        if (doubleSpendDate === null) {
+            set.push('double_spend_date = NULL', 'is_double_spend = NULL');
+        }
+        else if (doubleSpendDate) {
+            set.push('double_spend_date = ?', 'is_double_spend = 1');
+            parameters.push(Math.floor(doubleSpendDate.getTime() / 1000));
+        }
+        parameters.push(transactionID);
+        return this.database.query(`UPDATE transaction_input SET ${set.join(', ')} WHERE transaction_id = ?`, parameters)
+                   .then(() => undefined);
+    }
+
+    /**
+     * one input double spent at a date, or not (null), and its status
+     */
+    updateTransactionInput(transactionID, inputPosition, doubleSpendDate, status) {
+        const set        = [];
+        const parameters = [];
+        if (doubleSpendDate === null) {
+            set.push('double_spend_date = NULL', 'is_double_spend = 0');
+        }
+        else if (doubleSpendDate) {
+            set.push('double_spend_date = ?', 'is_double_spend = 1');
+            parameters.push(Math.floor(doubleSpendDate.getTime() / 1000));
+        }
+        if (status !== undefined) {
+            set.push('`status` = ?');
+            parameters.push(status);
+        }
+        parameters.push(transactionID, inputPosition);
+        return this.database.query(`UPDATE transaction_input SET ${set.join(', ')} WHERE transaction_id = ? AND input_position = ?`, parameters)
+                   .then(() => undefined);
+    }
+
+    /**
+     * every output of a transaction: its spent, double spend and stable dates
+     * (a Date sets one, null clears it, undefined leaves it)
+     */
+    updateAllTransactionOutput(transactionID, spentDate, stableDate, doubleSpendDate) {
+        const set        = [];
+        const parameters = [];
+        const date       = (column, flag, value) => {
+            if (value === null) {
+                set.push(`${column} = NULL`, `${flag} = 0`);
+            }
+            else if (value) {
+                set.push(`${column} = ?`, `${flag} = 1`);
+                parameters.push(Math.floor(value.getTime() / 1000));
+            }
+        };
+        date('spent_date', 'is_spent', spentDate);
+        date('double_spend_date', 'is_double_spend', doubleSpendDate);
+        date('stable_date', 'is_stable', stableDate);
+        parameters.push(transactionID);
+        return this.database.query(`UPDATE transaction_output SET ${set.join(', ')} WHERE transaction_id = ?`, parameters)
+                   .then(() => undefined);
+    }
 };
