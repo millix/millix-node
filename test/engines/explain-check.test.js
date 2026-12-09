@@ -111,3 +111,23 @@ test('the branch\'s index files are loaded first: the scan its index covers pass
         await connection.end();
     }
 });
+
+test('a page under a LIMIT passes when its scan examines no more rows than the LIMIT', (t) => {
+    const run = runCheck('limited-page', [{sql: 'SELECT transaction_id, output_position, amount FROM transaction_output ORDER BY transaction_id DESC, output_position DESC LIMIT ?', values: [50]}]);
+    t.diagnostic(run.stdout.trim().replace(/\n/g, ' | '));
+    assert.strictEqual(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /PASS limited-page: transaction_output read under LIMIT 50: 50 of \d+ rows examined/);
+});
+
+test('a LIMIT whose scan examines more rows than the LIMIT still fails', (t) => {
+    const run = runCheck('limited-scan', [
+        // no row matches: the scan reads every row looking for 50
+        {sql: 'SELECT transaction_id FROM transaction_output WHERE amount + 0 = ? LIMIT ?', values: [-1, 50]},
+        // sorted by an expression: every row is read before the first 50
+        {sql: 'SELECT transaction_id FROM transaction_output ORDER BY amount + 0 DESC LIMIT ?', values: [50]}
+    ]);
+    t.diagnostic(run.stdout.trim().replace(/\n/g, ' | '));
+    assert.strictEqual(run.status, 1, run.stdout + run.stderr);
+    assert.doesNotMatch(run.stdout, /read under LIMIT/);
+    assert.match(run.stdout, /2 statements, 2 failing/);
+});

@@ -11,7 +11,11 @@
 // the small tables (config, api, schema_information, the *_type tables) pass
 // as they are, and so does a whole-table aggregate read (COUNT, SUM, MIN, MAX
 // or AVG with no WHERE, ON or GROUP BY condition on that table, such as
-// address getAddressesCount), printed as "whole table: counted by design".
+// address getAddressesCount), printed as "whole table: counted by design",
+// and so does a SELECT with a LIMIT whose table read (access type index or
+// ALL) examines, by EXPLAIN ANALYZE with its logged values, no more rows than
+// the LIMIT (such as a newest-first page read by a reverse index scan),
+// printed as "read under LIMIT".
 // Each failing statement is printed with its table and the columns of its
 // WHERE and JOIN.
 //
@@ -45,6 +49,8 @@ const SHARD_INDEXES    = ['transaction-write.sql', 'transaction-read.sql', 'wall
 const JOB_INDEXES      = ['job.sql'];
 const INDEX_STATEMENT  = /^\s*(CREATE\s+(UNIQUE\s+)?INDEX\b|ALTER\s+TABLE\s+\S+\s+ADD\s+(UNIQUE\s+)?(INDEX|KEY)\b)/i;
 const ER_DUP_KEYNAME   = 1061;
+const SELECT_STATEMENT = /^\s*(\(\s*)*(SELECT|WITH)\b/i;
+const LIMIT            = /\bLIMIT\b/i;
 const AGGREGATE        = /\b(COUNT|SUM|MIN|MAX|AVG)\s*\(/i;
 const GROUP_BY         = /\bGROUP\s+BY\b/i;
 
@@ -164,6 +170,27 @@ async function loadIndexes(connection, databases, dir = INDEX_DIR) {
         }
         console.log(`indexes: ${database}: ${added} added from ${indexFiles(database, dir).join(', ') || 'no index file'}`);
     }
+}
+
+/**
+ * for a SELECT with a LIMIT: runs it under EXPLAIN ANALYZE (a SELECT only:
+ * EXPLAIN ANALYZE runs the statement) and answers the LIMIT and the rows its
+ * scan of this table (by alias) examined, or null when it has no LIMIT or
+ * no such scan
+ */
+async function examinedUnderLimit(connection, statement, alias) {
+    if (!SELECT_STATEMENT.test(statement.sql) || !LIMIT.test(statement.sql) || /\bFOR\s+UPDATE\b/i.test(statement.sql)) {
+        return null;
+    }
+    const [[row]] = await connection.query(`EXPLAIN ANALYZE ${statement.sql}`, statement.values);
+    const text    = row.EXPLAIN || Object.values(row)[0];
+    const limits  = [...text.matchAll(/->\s*Limit(?:\/Offset)?:\s*(\d+)(?:\/(\d+))?\s+row/g)].map(match => Number(match[1]));
+    const scan    = new RegExp(`->\\s*(?:Table scan|Covering index scan|Index scan|Full index scan)\\s+on\\s+\`?${alias}\`?\\b[^\\n]*?\\(actual time=[^)]*?rows=([\\d.e+]+)\\s+loops=(\\d+)\\)`, 'g');
+    const scans   = [...text.matchAll(scan)].map(match => parseFloat(match[1]) * Number(match[2]));
+    if (limits.length === 0 || scans.length === 0) {
+        return null;
+    }
+    return {limit: Math.max(...limits), examined: Math.round(scans.reduce((sum, rows) => sum + rows, 0))};
 }
 
 // the tables a statement names, by the name or alias it reads them by
@@ -296,10 +323,22 @@ async function check({repository, log, rows: rowsFile, indexes = INDEX_DIR}) {
                     passes.push({statement, table, reason: `${table} whole table: counted by design (${counted} rows)`});
                     continue;
                 }
+                // a page under a LIMIT: passes when its scan stops within the LIMIT
+                let underLimit = null;
+                try {
+                    underLimit = await examinedUnderLimit(connection, statement, access.table_name);
+                }
+                catch (err) {
+                    underLimit = null;
+                }
+                if (underLimit && underLimit.examined <= underLimit.limit) {
+                    passes.push({statement, table, reason: `${table} read under LIMIT ${underLimit.limit}: ${underLimit.examined} of ${counted} rows examined (access type ${access.access_type})`});
+                    continue;
+                }
                 failures.push({
                     statement,
                     table,
-                    reason : `reads ${table} whole (access type ${access.access_type}, ${counted} rows)`,
+                    reason : `reads ${table} whole (access type ${access.access_type}, ${counted} rows${underLimit ? `, ${underLimit.examined} examined under LIMIT ${underLimit.limit}` : ''})`,
                     columns
                 });
             }
