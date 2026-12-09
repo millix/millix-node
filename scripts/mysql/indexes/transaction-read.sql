@@ -39,18 +39,18 @@ CREATE INDEX transaction_input_wallet_cursor ON transaction_input (address_key_i
 CREATE INDEX transaction_output_wallet_cursor ON transaction_output (address_key_identifier, row_cursor);
 
 -- listTransactionParentOf (direction 'parent'): a transaction's parent links,
--- from the index alone (the key adds transaction_id_parent)
-CREATE INDEX transaction_parent_child ON transaction_parent (transaction_id_child);
+-- from the index alone (the key adds transaction_id_parent), by
+-- transaction_parent_child, made in transaction-write.sql
 
--- listTransactionSpender: the inputs spending a transaction's outputs (the
--- same index, by the same name and columns, as transaction-write.sql's)
-CREATE INDEX transaction_input_spent_output ON transaction_input (output_transaction_id, output_position);
+-- listTransactionSpender: the inputs spending a transaction's outputs, by
+-- transaction_input_spent_output, made in transaction-write.sql
 
 -- listTransactionFiltered: the transactions by their date or create_date
 -- (a range, or the newest first to the limit), and a node's: made by it or
 -- proxied by it
 CREATE INDEX transaction_create_date ON `transaction` (create_date);
-CREATE INDEX transaction_date ON `transaction` (transaction_date);
+-- by transaction_date: transaction_node_range (transaction_date,
+-- node_id_origin, node_id_proxy), made in wallet-reads.sql, whose left part it is
 CREATE INDEX transaction_node_origin ON `transaction` (node_id_origin);
 CREATE INDEX transaction_node_proxy ON `transaction` (node_id_proxy);
 
