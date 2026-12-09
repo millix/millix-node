@@ -2,6 +2,7 @@
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
 import CloudNotice from '../cloud-notice';
+import {Database} from '../../database';
 
 export default class CloudNoticeMysql extends CloudNotice {
 
@@ -34,5 +35,38 @@ export default class CloudNoticeMysql extends CloudNotice {
             anchorDate,
             noticeID
         ]).then(() => undefined);
+    }
+
+    /**
+     * the node lists by status, oldest first (idx_cloud_notice_status_create_date);
+     * its API by subject and status (idx_cloud_notice_subject_status_end_date)
+     */
+    listNotice(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM cloud_notice', where, orderBy, limit);
+        return this.database.query(sql, parameters)
+                   .then(rows => rows.map(row => this._parse(row)));
+    }
+
+    /**
+     * the anchored notices about a subject that have not expired, with the
+     * date this node first saw a host offer from each reporter: the notices
+     * by idx_cloud_notice_subject_status_end_date, each host by its primary
+     * key
+     */
+    listNoticeWithHost(subject, now) {
+        return this.database.query('SELECT cloud_notice.notice_id, cloud_notice.address_key_identifier, cloud_notice.anchor_date, cloud_host.first_offer_date ' +
+                                   'FROM cloud_notice LEFT JOIN cloud_host ON cloud_host.address_key_identifier = cloud_notice.address_key_identifier ' +
+                                   'WHERE cloud_notice.`subject` = ? AND cloud_notice.`status` = 1 AND cloud_notice.end_date > ?', [
+            subject,
+            now
+        ]);
+    }
+
+    // by the primary key
+    removeNotice(noticeID) {
+        return this.database.query('DELETE FROM cloud_notice WHERE notice_id = ?', [noticeID]).then(() => undefined);
     }
 }

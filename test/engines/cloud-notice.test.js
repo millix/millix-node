@@ -27,8 +27,12 @@ const notice = (n, reporter, endDate) => ({
 const NOTICES = [
     [notice(1, 1, NOW + DAY), 'domain:a.example'],
     [notice(2, 2, NOW + DAY), 'domain:a.example'],
-    [notice(3, 1, NOW - DAY), 'domain:b.example']
+    [notice(3, 1, NOW - DAY), 'domain:b.example'],
+    [notice(5, 3, NOW - DAY), 'domain:a.example']
 ];
+// what cloud_host holds when a notice is listed with its host, as the
+// node's own recordHost leaves it (wallets 1 and 3 seen, wallet 2 never)
+const HOSTS = [[key(1), NOW - 30 * DAY, NOW], [key(3), NOW - DAY, NOW - DAY]];
 
 before(() => {
     // the notices added by the engine's own _insertNotice, then each
@@ -36,6 +40,10 @@ before(() => {
     CloudNotice.prototype.seededSteps = async function(...steps) {
         for (const [stored, subject] of NOTICES) {
             await this._insertNotice(stored, subject);
+        }
+        for (const host of HOSTS) {
+            await (this.database.query ? this.database.query('INSERT INTO cloud_host (address_key_identifier, first_offer_date, last_offer_date) VALUES (?, ?, ?)', host)
+                                       : new Promise((resolve, reject) => this.database.run('INSERT INTO cloud_host (address_key_identifier, first_offer_date, last_offer_date) VALUES (?, ?, ?)', host, err => err ? reject(err) : resolve())));
         }
         const answers = [];
         for (const [method, ...args] of steps) {
@@ -71,4 +79,29 @@ test('setNoticeAnchored leaves the same rows', async() => {
     const rows = await sameAfter('cloud_notice', 'seededSteps', [['setNoticeAnchored', id(1), NOW + 60], ['setNoticeAnchored', id(9), NOW]], ['cloud_notice']);
     const row  = rows.cloud_notice.find(stored => stored.notice_id === id(1));
     assert.deepStrictEqual([row.status, row.anchor_date], [1, NOW + 60]);
+});
+
+test('listNotice answers the same', async() => {
+    const [pending, anchored, bySubject, all] = await equal('cloud_notice', 'seededSteps',
+        ['listNotice', {status: 0}, 'create_date asc', 1000],
+        ['setNoticeAnchored', id(2), NOW], ['listNotice', {status: 1}, 'create_date asc', 1000],
+        ['listNotice', {notice_type: 'domain', subject: 'domain:a.example', status: 1}, 'create_date desc', 1000],
+        ['listNotice', {}, 'create_date desc', 1000]
+    ).then(answers => answers.filter((answer, index) => index !== 1));
+    assert.deepStrictEqual([pending.length, anchored.length, bySubject.length, all.length], [4, 1, 1, 4]);
+});
+
+test('listNoticeWithHost answers the same', async() => {
+    const answers = await equal('cloud_notice', 'seededSteps',
+        ['setNoticeAnchored', id(1), NOW], ['setNoticeAnchored', id(2), NOW + 60], ['setNoticeAnchored', id(5), NOW], ['setNoticeAnchored', id(3), NOW],
+        ['listNoticeWithHost', 'domain:a.example', NOW],
+        ['listNoticeWithHost', 'domain:b.example', NOW]);
+    const [withHost, expired] = answers.slice(4);
+    assert.deepStrictEqual(withHost.map(row => [row.notice_id, row.first_offer_date]).sort(), [[id(1), NOW - 30 * DAY], [id(2), null]]);
+    assert.deepStrictEqual(expired, []);
+});
+
+test('removeNotice leaves the same rows', async() => {
+    const rows = await sameAfter('cloud_notice', 'seededSteps', [['removeNotice', id(2)], ['removeNotice', id(9)]], ['cloud_notice']);
+    assert.deepStrictEqual(rows.cloud_notice.map(row => row.notice_id).sort(), [id(1), id(3), id(5)]);
 });
