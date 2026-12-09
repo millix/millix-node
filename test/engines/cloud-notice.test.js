@@ -105,3 +105,22 @@ test('removeNotice leaves the same rows', async() => {
     const rows = await sameAfter('cloud_notice', 'seededSteps', [['removeNotice', id(2)], ['removeNotice', id(9)]], ['cloud_notice']);
     assert.deepStrictEqual(rows.cloud_notice.map(row => row.notice_id).sort(), [id(1), id(3), id(5)]);
 });
+
+test('removeExpiredNotice leaves the same rows', async() => {
+    const rows = await sameAfter('cloud_notice', 'seededSteps', [['removeExpiredNotice', NOW]], ['cloud_notice']);
+    assert.deepStrictEqual(rows.cloud_notice.map(row => row.notice_id).sort(), [id(1), id(2)]);
+});
+
+test('recordHost leaves the same rows', async() => {
+    const rows = await sameAfter('cloud_notice', 'seededSteps', [
+        ['recordHost', key(2), NOW],
+        ['recordHost', key(1), NOW + DAY],
+        ['recordHost', key(3), NOW - 2 * DAY],
+        ['recordHost', key(2), NOW + 60]
+    ], ['cloud_host']);
+    assert.deepStrictEqual(rows.cloud_host.map(row => [row.address_key_identifier, row.first_offer_date, row.last_offer_date]).sort(), [
+        [key(1), NOW - 30 * DAY, NOW + DAY],
+        [key(2), NOW, NOW + 60],
+        [key(3), NOW - DAY, NOW - DAY]
+    ]);
+});

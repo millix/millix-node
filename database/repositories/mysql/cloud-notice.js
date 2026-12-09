@@ -69,4 +69,23 @@ export default class CloudNoticeMysql extends CloudNotice {
     removeNotice(noticeID) {
         return this.database.query('DELETE FROM cloud_notice WHERE notice_id = ?', [noticeID]).then(() => undefined);
     }
+
+    // by idx_cloud_notice_end_date
+    removeExpiredNotice(now) {
+        return this.database.query('DELETE FROM cloud_notice WHERE end_date <= ?', [now]).then(() => undefined);
+    }
+
+    /**
+     * the first and last time this node saw a host offer from a wallet: a
+     * wallet seen before keeps its first date and moves its last date
+     * forward only (by the primary key)
+     */
+    recordHost(addressKeyIdentifier, now) {
+        return this.database.query('INSERT INTO cloud_host (address_key_identifier, first_offer_date, last_offer_date) VALUES (?, ?, ?) AS seen ' +
+                                   'ON DUPLICATE KEY UPDATE last_offer_date = GREATEST(cloud_host.last_offer_date, seen.last_offer_date)', [
+            addressKeyIdentifier,
+            now,
+            now
+        ]).then(() => undefined);
+    }
 }

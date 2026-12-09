@@ -6,3 +6,5 @@
 CREATE INDEX idx_cloud_notice_subject_status_end_date ON cloud_notice (`subject`, `status`, end_date);
 -- listNotice as the node calls it: WHERE status = ? ORDER BY create_date
 CREATE INDEX idx_cloud_notice_status_create_date ON cloud_notice (`status`, create_date);
+-- removeExpiredNotice: WHERE end_date <= ?
+CREATE INDEX idx_cloud_notice_end_date ON cloud_notice (end_date);
