@@ -329,3 +329,32 @@ test('listWalletRowSince', async(t) => {
     }
     await assert.rejects(equal(SHARD_ZERO, 'listWalletRowSince', 'address', made.ledger.busyWallet, 0), /no table address/);
 });
+
+test('getTransactionOutputAttributes', async(t) => {
+    const [id]    = await spentIn();
+    const PLANT   = 'INSERT INTO transaction_output_attribute (transaction_id, attribute_type_id, shard_id, value, status, create_date) VALUES (?, ?, ?, ?, 1, 1735689600)';
+    const planted = await equal(SHARD_ZERO, 'selfTestPlantThen', [
+        [PLANT, [id, 'Adl87cz8kC190Nqc', 'shard', '{"file_list":[]}']],
+        [PLANT, [id, 'planted0000000000000', 'shard', '{}']]
+    ], 'getTransactionOutputAttributes', id);
+    t.diagnostic(`attributes of ${id}: ${JSON.stringify(planted.map(row => [row.attribute_type_id, row.attribute_type]))}`);
+    assert.strictEqual(planted.length, 2);
+    assert.ok(planted.every(row => !('row_cursor' in row)));
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionOutputAttributes', id), []);
+});
+
+// a transaction with no signature is deleted by deleteTransaction (the write
+// lane's): here the cases that delete nothing
+test('_deleteTransactionWithoutSignatures', async() => {
+    const [id] = await spentIn();
+    assert.strictEqual(await equal(SHARD_ZERO, '_deleteTransactionWithoutSignatures', id), false);
+    assert.strictEqual(await equal(SHARD_ZERO, '_deleteTransactionWithoutSignatures', 'no-such-transaction'), false);
+});
+
+test('getTransactionParents', async(t) => {
+    const [id]    = await spentIn();
+    const parents = await equal(SHARD_ZERO, 'getTransactionParents', id);
+    t.diagnostic(`parents of ${id}: ${parents.length}`);
+    assert.ok(parents.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionParents', 'no-such-transaction'), []);
+});

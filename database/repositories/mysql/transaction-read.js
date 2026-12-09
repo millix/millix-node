@@ -3,6 +3,8 @@
 // repository, so each method written here takes the place of the one it
 // inherits.
 import config from '../../../core/config/config';
+import mutex from '../../../core/mutex';
+import console from '../../../core/console';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
 // (utf8mb4_0900_bin) would not, so the address filters name one that does
@@ -428,6 +430,50 @@ export default Base => class TransactionReadMysql extends Base {
             });
             return rows;
         });
+    }
+
+    // a transaction's output attributes with their type, by
+    // transaction_output_attribute's key (transaction_id first); the columns
+    // SQLite's * gives (row_cursor, SQLite's row order, is not one)
+    getTransactionOutputAttributes(transactionID) {
+        return this.database.query(
+            'SELECT transaction_id, attribute_type_id, shard_id, value, status, create_date FROM transaction_output_attribute WHERE transaction_id = ?',
+            [transactionID]
+        ).then(rows => {
+            rows.forEach(row => row['attribute_type'] = this.normalizationRepository.getType(row.attribute_type_id));
+            return rows;
+        }, err => Promise.reject(err.message));
+    }
+
+    // deletes the transaction when it has no signature (deleteTransaction);
+    // the transaction by its key, its signatures by transaction_signature's
+    // key (transaction_id first)
+    _deleteTransactionWithoutSignatures(transactionID) {
+        return new Promise((resolve, reject) => {
+            mutex.lock(this._getTransactionLockKeys(), unlock => {
+                this.database.query(
+                    'SELECT t.transaction_id FROM `transaction` t WHERE t.transaction_id = ? ' +
+                    'AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id)',
+                    [transactionID]
+                ).then(async([row]) => {
+                    if (!row) {
+                        this.clearTransactionObjectCache(transactionID);
+                        return false;
+                    }
+                    await this.deleteTransaction(transactionID, {strict: true});
+                    console.log('[transaction-object] deleted transaction with missing signatures', transactionID, this.database.shardID);
+                    return true;
+                }).finally(unlock).then(resolve, reject);
+            });
+        });
+    }
+
+    // by index transaction_parent_child
+    getTransactionParents(transactionID) {
+        return this.database.query(
+            'SELECT transaction_id_parent FROM transaction_parent WHERE transaction_id_child = ?',
+            [transactionID]
+        ).then(rows => rows.map(r => r.transaction_id_parent));
     }
 
     // index transaction_output_unspent_by_wallet
