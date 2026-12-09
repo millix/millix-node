@@ -476,6 +476,45 @@ export default Base => class TransactionReadMysql extends Base {
         ).then(rows => rows.map(r => r.transaction_id_parent));
     }
 
+    // by transaction_parent's key (transaction_id_parent first)
+    getTransactionChildren(transactionID) {
+        return this.database.query(
+            'SELECT transaction_id_child FROM transaction_parent WHERE transaction_id_parent = ?',
+            [transactionID]
+        ).then(rows => rows.map(r => r.transaction_id_child));
+    }
+
+    // the first input (in the order given) whose source transaction, or
+    // source output (or any output of that transaction, with
+    // includeSiblingOutputs), is invalid (status 3): the inputs as a VALUES
+    // table, each source by its key
+    findInvalidInputSource(inputs, includeSiblingOutputs = false) {
+        if (inputs.length === 0) {
+            return Promise.resolve();
+        }
+        const rows       = inputs.map(() => 'ROW(?, ?, ?)').join(', ');
+        const parameters = inputs.flatMap((input, position) => [input.output_transaction_id, input.output_position, position]);
+        return this.database.query(
+            `WITH source (output_transaction_id, output_position, input_order) AS (VALUES ${rows}) ` +
+            'SELECT source.output_transaction_id, source.output_position FROM source ' +
+            'WHERE EXISTS (SELECT 1 FROM `transaction` t WHERE t.transaction_id = source.output_transaction_id AND t.status = 3) ' +
+            'OR EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = source.output_transaction_id AND o.status = 3' +
+            (includeSiblingOutputs ? '' : ' AND o.output_position = source.output_position') + ') ' +
+            'ORDER BY source.input_order LIMIT 1',
+            parameters
+        ).then(([row]) => row);
+    }
+
+    // the columns SQLite's * gives (row_cursor, SQLite's row order, is not
+    // one), by transaction_output's key (transaction_id first)
+    getTransactionOutputs(transactionID) {
+        return this.database.query(
+            'SELECT transaction_id, shard_id, output_position, address, address_key_identifier, amount, stable_date, is_stable, ' +
+            'spent_date, is_spent, double_spend_date, is_double_spend, status, create_date FROM transaction_output WHERE transaction_id = ?',
+            [transactionID]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

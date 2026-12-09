@@ -358,3 +358,42 @@ test('getTransactionParents', async(t) => {
     assert.ok(parents.length > 0);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionParents', 'no-such-transaction'), []);
 });
+
+test('getTransactionChildren', async(t) => {
+    const {id}     = await sqliteGet(made.sqlite.main, 'SELECT transaction_id_parent AS id FROM transaction_parent ORDER BY transaction_id_parent LIMIT 1');
+    const children = await equal(SHARD_ZERO, 'getTransactionChildren', id);
+    t.diagnostic(`children of ${id}: ${children.length}`);
+    assert.ok(children.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'getTransactionChildren', 'no-such-transaction'), []);
+});
+
+test('findInvalidInputSource', async(t) => {
+    // the busy wallet's inputs, as their sources
+    const inputs = await sqliteAll(made.sqlite.main,
+        'SELECT output_transaction_id, output_position FROM transaction_input WHERE address_key_identifier = ? ORDER BY transaction_id LIMIT 5',
+        [made.ledger.busyWallet]);
+    const [, second, third] = inputs;
+    assert.strictEqual(await equal(SHARD_ZERO, 'findInvalidInputSource', inputs), undefined);
+    assert.strictEqual(await equal(SHARD_ZERO, 'findInvalidInputSource', []), undefined);
+    // the third's output invalid, then the second's transaction too
+    const outputInvalid = [['UPDATE transaction_output SET status = 3 WHERE transaction_id = ? AND output_position = ?', [third.output_transaction_id, third.output_position]]];
+    const both          = [...outputInvalid, ['UPDATE `transaction` SET status = 3 WHERE transaction_id = ?', [second.output_transaction_id]]];
+    const found         = await equal(SHARD_ZERO, 'selfTestPlantThen', outputInvalid, 'findInvalidInputSource', inputs);
+    const first         = await equal(SHARD_ZERO, 'selfTestPlantThen', both, 'findInvalidInputSource', inputs);
+    // a sibling output of the first source invalid: found only with includeSiblingOutputs
+    const sibling       = [['UPDATE transaction_output SET status = 3 WHERE transaction_id = ? AND output_position <> ?', [inputs[0].output_transaction_id, inputs[0].output_position]]];
+    const exact         = await equal(SHARD_ZERO, 'selfTestPlantThen', sibling, 'findInvalidInputSource', inputs);
+    const withSiblings  = await equal(SHARD_ZERO, 'selfTestPlantThen', sibling, 'findInvalidInputSource', inputs, true);
+    t.diagnostic(`found ${JSON.stringify(found)}, first of two ${JSON.stringify(first)}, sibling ${JSON.stringify(exact)} / ${JSON.stringify(withSiblings)}`);
+    assert.strictEqual(found.output_transaction_id, third.output_transaction_id);
+    assert.strictEqual(first.output_transaction_id, second.output_transaction_id);
+    assert.strictEqual(exact, undefined);
+    assert.strictEqual(withSiblings.output_transaction_id, inputs[0].output_transaction_id);
+});
+
+test('getTransactionOutputs', async(t) => {
+    const [id]    = await spentIn();
+    const outputs = await equal(SHARD_ZERO, 'getTransactionOutputs', id);
+    t.diagnostic(`outputs of ${id}: ${outputs.length}`);
+    assert.ok(outputs.length > 0 && outputs.every(row => !('row_cursor' in row)));
+});
