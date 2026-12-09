@@ -232,3 +232,29 @@ test('listTransactionInputOf', async(t) => {
     assert.ok(own.length > 0 && inputs.length >= own.length);
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionInputOf', transactionIDList, 'no-such-wallet'), []);
 });
+
+test('listTransactionHeaderOf', async(t) => {
+    const transactionIDList = await spentIn();
+    const headers = await equal(SHARD_ZERO, 'listTransactionHeaderOf', transactionIDList);
+    t.diagnostic(`headers: ${headers.length}`);
+    assert.strictEqual(headers.length, transactionIDList.length);
+});
+
+test('listTransactionParentOf', async(t) => {
+    const transactionIDList = await spentIn();
+    const parents  = await equal(SHARD_ZERO, 'listTransactionParentOf', transactionIDList, 'parent');
+    const children = await equal(SHARD_ZERO, 'listTransactionParentOf', transactionIDList, 'child');
+    t.diagnostic(`parent links: ${parents.length}, child links: ${children.length}`);
+    assert.ok(parents.length > 0 && children.length > 0);
+});
+
+test('listTransactionSpender', async(t) => {
+    // a transaction whose outputs were spent
+    const spent    = (await sqliteGet(made.sqlite.main,
+        'SELECT output_transaction_id FROM transaction_input WHERE address_key_identifier = ? ORDER BY output_transaction_id LIMIT 1',
+        [made.ledger.busyWallet])).output_transaction_id;
+    const spenders = await equal(SHARD_ZERO, 'listTransactionSpender', spent);
+    t.diagnostic(`spenders of ${spent}: ${spenders.length}`);
+    assert.ok(spenders.length > 0);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionSpender', 'no-such-transaction'), []);
+});

@@ -36,3 +36,11 @@ CREATE INDEX transaction_input_wallet ON transaction_input (address_key_identifi
 -- outputs, newest first (create_date, then the key), read until the limit
 CREATE INDEX transaction_input_wallet_latest ON transaction_input (address_key_identifier, create_date);
 CREATE INDEX transaction_output_wallet_latest ON transaction_output (address_key_identifier, create_date);
+
+-- listTransactionParentOf (direction 'parent'): a transaction's parent links,
+-- from the index alone (the key adds transaction_id_parent)
+CREATE INDEX transaction_parent_child ON transaction_parent (transaction_id_child);
+
+-- listTransactionSpender: the inputs spending a transaction's outputs (the
+-- same index, by the same name and columns, as transaction-write.sql's)
+CREATE INDEX transaction_input_spent_output ON transaction_input (output_transaction_id, output_position);

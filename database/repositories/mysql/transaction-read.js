@@ -273,6 +273,36 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // by transaction's key
+    listTransactionHeaderOf(transactionIDList) {
+        return this.database.query(
+            `SELECT transaction_id, transaction_date, is_stable, status FROM \`transaction\` WHERE transaction_id IN (${transactionIDList.map(() => '?').join(', ')})`,
+            [...transactionIDList]
+        );
+    }
+
+    // the parent links of these transactions (direction 'parent': by index
+    // transaction_parent_child) or the links to them from their children
+    // (direction 'child': by the key, transaction_id_parent first)
+    listTransactionParentOf(transactionIDList, direction) {
+        const column = direction === 'parent' ? 'transaction_id_child' : 'transaction_id_parent';
+        return this.database.query(
+            `SELECT transaction_id_child, transaction_id_parent FROM transaction_parent WHERE ${column} IN (${transactionIDList.map(() => '?').join(', ')})`,
+            [...transactionIDList]
+        );
+    }
+
+    // the inputs spending a transaction's outputs, with their transaction's
+    // status: by index transaction_input_spent_output (output_transaction_id,
+    // output_position), each transaction by its key
+    listTransactionSpender(transactionID) {
+        return this.database.query(
+            'SELECT i.transaction_id, i.output_position, i.status, i.is_double_spend, t.status AS transaction_status FROM transaction_input i ' +
+            'LEFT JOIN `transaction` t ON t.transaction_id = i.transaction_id WHERE i.output_transaction_id = ?',
+            [transactionID]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
