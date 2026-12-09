@@ -2,6 +2,7 @@
 // takes the place of the SQLite one it inherits; an inherited method sends
 // SQLite text and the pool refuses it, naming it.
 import CloudPass from '../cloud-pass';
+import {Database} from '../../database';
 
 export default class CloudPassMysql extends CloudPass {
 
@@ -29,5 +30,35 @@ export default class CloudPassMysql extends CloudPass {
     getPass(passID) {
         return this.database.query('SELECT * FROM cloud_pass WHERE pass_id = ?', [passID])
                    .then(rows => this._parsePass(rows[0]));
+    }
+
+    // by the unique key on certificate_id
+    getPassByCertificate(certificateID) {
+        return this.database.query('SELECT * FROM cloud_pass WHERE certificate_id = ? LIMIT 1', [certificateID])
+                   .then(rows => this._parsePass(rows[0]));
+    }
+
+    // the node lists by status, newest first (idx_cloud_pass_status_create_date)
+    listPass(where, orderBy, limit) {
+        const {
+                  sql,
+                  parameters
+              } = Database.buildQuery('SELECT * FROM cloud_pass', where, orderBy, limit);
+        return this.database.query(sql, parameters)
+                   .then(rows => rows.map(row => this._parsePass(row)));
+    }
+
+    /**
+     * a certificate already stored under its id is kept as it is: the
+     * duplicate key alone is passed over, any other refusal is an error
+     */
+    addVPNCertificate(certificate) {
+        return this.database.query('INSERT INTO cloud_vpn_certificate (certificate_id, broker_address, `certificate`, end_date) VALUES (?, ?, ?, ?) ' +
+                                   'ON DUPLICATE KEY UPDATE certificate_id = certificate_id', [
+            certificate.certificate_id,
+            certificate.broker_address,
+            JSON.stringify(certificate),
+            certificate.end_date
+        ]).then(() => undefined);
     }
 }

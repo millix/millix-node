@@ -1,8 +1,9 @@
 // The cloud-pass repository on MySQL against the node's SQLite one, on the
 // fixture: each method answers the same, or leaves the same rows, on both
-// engines. The fixture holds no pass, so a read or an update runs after
-// passes are added by the engine's own addPass (seededSteps, planted on the
-// cloud-pass repository by this test only). Run on the Starlink mini through
+// engines. The fixture holds no pass and no VPN certificate, so a read or an
+// update runs after some are added by the engine's own addPass and
+// addVPNCertificate (seededSteps, planted on the cloud-pass repository by
+// this test only). Run on the Starlink mini through
 // ~/keel/rig/node-mysql.sh, which sets MILLIX_DATABASE_*.
 // babel and the test configuration, also when run with plain node --test
 require('../setup');
@@ -24,13 +25,17 @@ const PASSES      = [
     [passID(2), BROKER, holder(2), 'requesting'],
     [passID(3), BROKER, holder(3), 'active']
 ];
+const CERTIFICATES = [certificate(1, NOW + DAY), certificate(2, NOW + 2 * DAY), certificate(3, NOW - DAY)];
 
 before(() => {
-    // the passes added by the engine's own addPass, then each
-    // [method, ...args] in turn; answers each
+    // the passes and certificates added by the engine's own methods, then
+    // each [method, ...args] in turn; answers each
     CloudPass.prototype.seededSteps = async function(...steps) {
         for (const pass of PASSES) {
             await this.addPass(...pass);
+        }
+        for (const stored of CERTIFICATES) {
+            await this.addVPNCertificate(stored);
         }
         const answers = [];
         for (const [method, ...args] of steps) {
@@ -66,4 +71,30 @@ test('getPass answers the same', async() => {
         ['getPass', passID(9)]).then(answers => answers.slice(1));
     assert.deepStrictEqual([found.certificate.certificate_id, found.piece_list], [certID(3), [7]]);
     assert.strictEqual(missing, undefined);
+});
+
+test('getPassByCertificate answers the same', async() => {
+    const [found, missing] = await equal('cloud_pass', 'seededSteps',
+        ['updatePass', passID(2), {certificate_id: certID(2), certificate: certificate(2, NOW)}],
+        ['getPassByCertificate', certID(2)],
+        ['getPassByCertificate', certID(9)]).then(answers => answers.slice(1));
+    assert.strictEqual(found.pass_id, passID(2));
+    assert.strictEqual(missing, undefined);
+});
+
+test('listPass answers the same', async() => {
+    const [all, active, none] = await equal('cloud_pass', 'seededSteps',
+        ['listPass', undefined, 'create_date desc', 100],
+        ['listPass', {status: 'active'}, 'create_date desc', 100],
+        ['listPass', {status: 'paid'}, 'create_date desc', 100]);
+    assert.deepStrictEqual([all.length, active.length, none.length], [3, 1, 0]);
+});
+
+test('addVPNCertificate leaves the same rows, keeping a certificate already stored', async() => {
+    const rows = await sameAfter('cloud_pass', 'seededSteps', [
+        ['addVPNCertificate', certificate(4, NOW + DAY)],
+        ['addVPNCertificate', {...certificate(1, NOW + 9 * DAY), piece_count: 99}]
+    ], ['cloud_vpn_certificate']);
+    assert.strictEqual(rows.cloud_vpn_certificate.length, 4);
+    assert.strictEqual(rows.cloud_vpn_certificate.find(row => row.certificate_id === certID(1)).end_date, NOW + DAY);
 });
