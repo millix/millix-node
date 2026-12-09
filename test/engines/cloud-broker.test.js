@@ -54,10 +54,17 @@ before(() => {
         }
         return answers;
     };
+    // the answers of seededSteps with each value given as its type: a sum
+    // or count is a number on both engines
+    CloudBroker.prototype.typedSteps = async function(...steps) {
+        const typeOf = value => Array.isArray(value) ? value.map(typeOf) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([name, item]) => [name, typeOf(item)])) : typeof value;
+        return typeOf(await this.seededSteps(...steps));
+    };
 });
 
 after(() => {
     delete CloudBroker.prototype.seededSteps;
+    delete CloudBroker.prototype.typedSteps;
 });
 
 test('addCertificate leaves the same rows, keeping a certificate already stored by id or funding transaction', async() => {
@@ -167,4 +174,38 @@ test('addPayout leaves the same rows', async() => {
     assert.strictEqual(rows.cloud_broker_payout.length, 4);
     const host = rows.cloud_broker_host.find(row => row.address_key_identifier === key(1));
     assert.deepStrictEqual([host.amount_paid, host.amount_paid_trial, host.update_date], [1300, 200, NOW + 200]);
+});
+
+const PAYOUT_STEPS = (() => {
+    const payout = n => `1Pay${String(n).padStart(30, '0')}0a01Pay${String(n).padStart(30, '0')}`;
+    const txID   = n => `payoutTransaction${String(n).padStart(33, '0')}`;
+    return [
+        ['upsertHost', key(1), payout(1), NOW],
+        ['upsertHost', key(2), payout(2), NOW],
+        ['addPayout', txID(1), [{address_key_identifier: key(1), amount: 1000, amount_trial: 200}, {address_key_identifier: key(2), amount: 500}], NOW + 100],
+        ['addPayout', txID(2), [{address_key_identifier: key(1), amount: 300, amount_trial: 50}], NOW + 200]
+    ];
+})();
+
+test('listPayoutSummaryByHost answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps', ['listPayoutSummaryByHost'], ...PAYOUT_STEPS, ['listPayoutSummaryByHost']);
+    assert.deepStrictEqual(answers[0], []);
+    assert.deepStrictEqual(answers[5].map(row => [row.address_key_identifier, row.amount, row.amount_trial, row.payout_count, row.last_payout_date]).sort(), [
+        [key(1), 1300, 250, 2, NOW + 200], [key(2), 500, 0, 1, NOW + 100]
+    ]);
+    const types = await equal('cloud_broker', 'typedSteps', ...PAYOUT_STEPS, ['listPayoutSummaryByHost']);
+    assert.strictEqual(types[4][0].amount, 'number');
+});
+
+test('countReceiptedCertificate answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps', ['countReceiptedCertificate'], ['_upsertReceipt', certID(3), key(3), receipt(1, 10, 0), 'signature', NOW]);
+    assert.deepStrictEqual(answers[0], {trial: 1, pass: 1});
+    await equal('cloud_broker', 'seededSteps', ['_upsertReceipt', certID(3), key(3), receipt(1, 10, 0), 'signature', NOW], ['countReceiptedCertificate']);
+    await equal('cloud_broker', 'typedSteps', ['countReceiptedCertificate']);
+});
+
+test('countPayoutTransaction answers the same', async() => {
+    const answers = await equal('cloud_broker', 'seededSteps', ['countPayoutTransaction'], ...PAYOUT_STEPS, ['countPayoutTransaction']);
+    assert.deepStrictEqual([answers[0], answers[5]], [0, 2]);
+    await equal('cloud_broker', 'typedSteps', ...PAYOUT_STEPS, ['countPayoutTransaction']);
 });

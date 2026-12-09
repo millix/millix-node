@@ -149,4 +149,37 @@ export default class CloudBrokerMysql extends CloudBroker {
             now
         ]).then(() => undefined);
     }
+
+    /**
+     * what the payouts paid each exit node in total and for trial traffic:
+     * the report sums every payout, read in order of
+     * idx_cloud_broker_payout_summary (it holds every column summed, so no
+     * row is read). the sums are numbers, as on SQLite.
+     */
+    listPayoutSummaryByHost() {
+        return this.database.query('SELECT address_key_identifier, CAST(SUM(amount) AS SIGNED) AS amount, CAST(SUM(amount_trial) AS SIGNED) AS amount_trial, ' +
+                                   'COUNT(transaction_id) AS payout_count, MAX(create_date) AS last_payout_date ' +
+                                   'FROM cloud_broker_payout GROUP BY address_key_identifier', []);
+    }
+
+    /**
+     * how many trial certificates and pass certificates exit nodes
+     * receipted: every receipt, each certificate by its primary key
+     * @return {Promise<{trial: number, pass: number}>}
+     */
+    countReceiptedCertificate() {
+        return this.database.query('SELECT cloud_broker_certificate.is_trial, COUNT(DISTINCT cloud_broker_receipt.certificate_id) AS certificate_count ' +
+                                   'FROM cloud_broker_receipt INNER JOIN cloud_broker_certificate ON cloud_broker_certificate.certificate_id = cloud_broker_receipt.certificate_id ' +
+                                   'GROUP BY cloud_broker_certificate.is_trial', [])
+                   .then(rows => ({
+                       trial: rows.find(row => Number(row.is_trial) === 1)?.certificate_count || 0,
+                       pass : rows.find(row => Number(row.is_trial) === 0)?.certificate_count || 0
+                   }));
+    }
+
+    // the primary key (transaction_id, address_key_identifier) gives each transaction in order
+    countPayoutTransaction() {
+        return this.database.query('SELECT COUNT(DISTINCT transaction_id) AS transaction_count FROM cloud_broker_payout', [])
+                   .then(rows => rows[0].transaction_count);
+    }
 }
