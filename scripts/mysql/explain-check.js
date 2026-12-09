@@ -1,4 +1,4 @@
-// node scripts/mysql/explain-check.js <repository> [--log sql.log] [--rows <rows.json>]
+// node scripts/mysql/explain-check.js <repository> [--log sql.log] [--rows <rows.json>] [--indexes <dir>]
 //
 // Fails when a statement a repository's test sent reads a big table without
 // an index. It reads the statements MILLIX_SQL_LOG gathered while that
@@ -9,8 +9,20 @@
 // node (200,000 transactions, 2,000 wallets). A table read whole (access
 // type ALL or index) fails when rows.json gives it more than 1,000 rows;
 // the small tables (config, api, schema_information, the *_type tables) pass
-// as they are. Each failing statement is printed with its table and the
-// columns of its WHERE and JOIN.
+// as they are, and so does a whole-table aggregate read (COUNT, SUM, MIN, MAX
+// or AVG with no WHERE, ON or GROUP BY condition on that table, such as
+// address getAddressesCount), printed as "whole table: counted by design".
+// Each failing statement is printed with its table and the columns of its
+// WHERE and JOIN.
+//
+// Before it explains, it loads the running branch's scripts/mysql/indexes/*.sql
+// into the explain databases it reads, placed as database/database.js places
+// them (the shard files in the shards and in the main database, which holds
+// shard zero; job.sql in the job engine; every other file in the main
+// database). Only CREATE INDEX and ALTER TABLE ... ADD INDEX/KEY statements
+// run; an index whose name is already there (another lane's, or this lane's
+// from an earlier run) is left as it is and never dropped; when its columns
+// differ from this branch's, that is printed.
 //
 // Statements inside a stored procedure are not in the log (only its CALL is):
 // a procedure's statements are checked by sending them on their own.
@@ -27,12 +39,21 @@ const EXPLAIN_DATABASE = 'millix_explain';
 const BIG_TABLE_ROWS   = 1000;
 const SMALL_TABLES     = table => ['config', 'api', 'schema_information'].includes(table) || /_type$/.test(table);
 const READ_STATEMENT   = /^\s*(\(\s*)*(SELECT|UPDATE|DELETE|WITH)\b/i;
+const INDEX_DIR        = path.join(__dirname, 'indexes');
+// as database/database.js MYSQL_SHARD_SCRIPTS and MYSQL_JOB_ENGINE_SCRIPTS place them
+const SHARD_INDEXES    = ['transaction-write.sql', 'transaction-read.sql', 'wallet-reads.sql'];
+const JOB_INDEXES      = ['job.sql'];
+const INDEX_STATEMENT  = /^\s*(CREATE\s+(UNIQUE\s+)?INDEX\b|ALTER\s+TABLE\s+\S+\s+ADD\s+(UNIQUE\s+)?(INDEX|KEY)\b)/i;
+const ER_DUP_KEYNAME   = 1061;
+const AGGREGATE        = /\b(COUNT|SUM|MIN|MAX|AVG)\s*\(/i;
+const GROUP_BY         = /\bGROUP\s+BY\b/i;
 
 function readArguments(argv) {
     const result = {
         repository: argv[0],
         log       : 'sql.log',
-        rows      : path.join(os.homedir(), 'keel-rig', 'mysql-test', 'explain', 'rows.json')
+        rows      : path.join(os.homedir(), 'keel-rig', 'mysql-test', 'explain', 'rows.json'),
+        indexes   : INDEX_DIR
     };
     for (let i = 1; i < argv.length; i++) {
         if (argv[i] === '--log') {
@@ -40,6 +61,9 @@ function readArguments(argv) {
         }
         else if (argv[i] === '--rows') {
             result.rows = argv[++i];
+        }
+        else if (argv[i] === '--indexes') {
+            result.indexes = argv[++i];
         }
     }
     return result;
@@ -77,6 +101,69 @@ function explainDatabase(database) {
         return {base: job[1], explain: EXPLAIN_DATABASE + '_job_engine'};
     }
     return {base: database, explain: EXPLAIN_DATABASE};
+}
+
+// the branch's index files an explain database takes
+function indexFiles(database, dir = INDEX_DIR) {
+    if (!fs.existsSync(dir)) {
+        return [];
+    }
+    const all = fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort();
+    if (/_shard_[0-9a-f]{24}$/.test(database)) {
+        return all.filter(file => SHARD_INDEXES.includes(file));
+    }
+    if (/_job_engine$/.test(database)) {
+        return all.filter(file => JOB_INDEXES.includes(file));
+    }
+    return all.filter(file => !JOB_INDEXES.includes(file));
+}
+
+// the index statements of a file: comments dropped, nothing but CREATE INDEX and ADD INDEX/KEY
+function indexStatements(text) {
+    return text.split('\n').map(line => line.replace(/--.*$/, '')).join('\n')
+               .split(';').map(statement => statement.trim())
+               .filter(statement => INDEX_STATEMENT.test(statement));
+}
+
+// name, table and columns of an index statement
+function indexOf(statement) {
+    const create = /CREATE\s+(?:UNIQUE\s+)?INDEX\s+`?(\w+)`?\s+ON\s+`?(\w+)`?\s*\(([\s\S]*)\)/i.exec(statement);
+    const add    = /ALTER\s+TABLE\s+`?(\w+)`?\s+ADD\s+(?:UNIQUE\s+)?(?:INDEX|KEY)\s+`?(\w+)`?\s*\(([\s\S]*)\)/i.exec(statement);
+    const [name, table, columns] = create ? [create[1], create[2], create[3]] : add ? [add[2], add[1], add[3]] : [];
+    return name && {name, table, columns: columns.split(',').map(column => column.trim().replace(/`/g, '').split(/[\s(]/)[0])};
+}
+
+/**
+ * loads the branch's index files into each explain database; an index whose
+ * name is there already is left as it is
+ */
+async function loadIndexes(connection, databases, dir = INDEX_DIR) {
+    for (const database of databases) {
+        let added = 0;
+        for (const file of indexFiles(database, dir)) {
+            for (const statement of indexStatements(fs.readFileSync(path.join(dir, file), 'utf8'))) {
+                await connection.query(`USE \`${database}\``);
+                try {
+                    await connection.query(statement);
+                    added++;
+                }
+                catch (err) {
+                    if (err.errno !== ER_DUP_KEYNAME) {
+                        throw new Error(`${file} in ${database}: ${err.message}`);
+                    }
+                    const index = indexOf(statement);
+                    if (index) {
+                        const rows     = await connection.query('SELECT column_name AS `column` FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND index_name = ? ORDER BY seq_in_index', [database, index.table, index.name]);
+                        const existing = rows[0].map(row => row.column);
+                        if (existing.join(',') !== index.columns.join(',')) {
+                            console.log(`NOTE index ${index.name} on ${index.table} in ${database} is (${existing.join(', ')}), not this branch's (${index.columns.join(', ')}): left as it is`);
+                        }
+                    }
+                }
+            }
+        }
+        console.log(`indexes: ${database}: ${added} added from ${indexFiles(database, dir).join(', ') || 'no index file'}`);
+    }
 }
 
 // the tables a statement names, by the name or alias it reads them by
@@ -151,9 +238,9 @@ function whereColumns(plan, access, alias, sql, table) {
     return [...columns];
 }
 
-async function check({repository, log, rows: rowsFile}) {
+async function check({repository, log, rows: rowsFile, indexes = INDEX_DIR}) {
     if (!repository) {
-        throw new Error('usage: node scripts/mysql/explain-check.js <repository> [--log sql.log] [--rows rows.json]');
+        throw new Error('usage: node scripts/mysql/explain-check.js <repository> [--log sql.log] [--rows rows.json] [--indexes dir]');
     }
     if (!fs.existsSync(log)) {
         throw new Error(`${log} holds no statements: run the test with MILLIX_SQL_LOG=${log}`);
@@ -179,7 +266,9 @@ async function check({repository, log, rows: rowsFile}) {
     }
     const connection = await mysql.createConnection(connectionOptions());
     const failures   = [];
+    const passes     = [];
     try {
+        await loadIndexes(connection, [...new Set(statements.map(statement => statement.database))], indexes);
         for (const statement of statements) {
             let plan;
             try {
@@ -201,17 +290,27 @@ async function check({repository, log, rows: rowsFile}) {
                 if (SMALL_TABLES(table) || !(counted > BIG_TABLE_ROWS)) {
                     continue;
                 }
+                const columns = whereColumns(plan, access, access.table_name, statement.sql, table);
+                // a whole-table aggregate: every row is read because every row is counted
+                if (columns.length === 0 && /^\s*(\(\s*)*SELECT\b/i.test(statement.sql) && AGGREGATE.test(statement.sql) && !GROUP_BY.test(statement.sql)) {
+                    passes.push({statement, table, reason: `${table} whole table: counted by design (${counted} rows)`});
+                    continue;
+                }
                 failures.push({
                     statement,
                     table,
                     reason : `reads ${table} whole (access type ${access.access_type}, ${counted} rows)`,
-                    columns: whereColumns(plan, access, access.table_name, statement.sql, table)
+                    columns
                 });
             }
         }
     }
     finally {
         await connection.end();
+    }
+    for (const pass of passes) {
+        console.log(`PASS ${repository}: ${pass.reason}`);
+        console.log(`     ${pass.statement.sql.replace(/\s+/g, ' ').substring(0, 400)}`);
     }
     for (const failure of failures) {
         console.log(`FAIL ${repository}: ${failure.reason}`);
@@ -236,5 +335,7 @@ if (require.main === module) {
 module.exports = {
     check,
     explainDatabase,
+    indexFiles,
+    indexStatements,
     tableAliases
 };

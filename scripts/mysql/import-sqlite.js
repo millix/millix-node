@@ -111,9 +111,14 @@ async function refuseLedgerRows(source) {
     }
 }
 
+// the column that stands for SQLite's rowid where the API hands it out as a cursor
+const ROW_CURSOR = 'row_cursor';
+
 async function copyTable(sqlite, pool, table) {
     const columns    = (await sqliteAll(sqlite, `PRAGMA table_info("${table}")`)).map(column => column.name);
-    const columnList = columns.map(column => `\`${column}\``).join(', ');
+    // a table with row_cursor takes each row's rowid in it
+    const rowCursor  = (await pool.query('SELECT 1 AS found FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?', [pool.databaseName, table, ROW_CURSOR])).length > 0;
+    const columnList = [...columns, ...(rowCursor ? [ROW_CURSOR] : [])].map(column => `\`${column}\``).join(', ');
     const selectList = columns.map(column => `"${column}"`).join(', ');
     // a schema file's own rows (types, versions) are replaced by the node's
     await pool.query(`DELETE FROM \`${table}\``);
@@ -127,7 +132,7 @@ async function copyTable(sqlite, pool, table) {
             break;
         }
         lastRowID = rows[rows.length - 1]._import_rowid;
-        const values = rows.map(row => columns.map(column => row[column]));
+        const values = rows.map(row => [...columns.map(column => row[column]), ...(rowCursor ? [row._import_rowid] : [])]);
         await pool.transaction(session => session.query(`INSERT INTO \`${table}\` (${columnList}) VALUES ?`, [values]));
         copied += rows.length;
     }

@@ -25,7 +25,7 @@ const sqlite3           = require('sqlite3');
 const configModule      = require('../../core/config/config');
 const repositories      = require('../../database/repositories/repositories');
 const {Pool: MysqlPool} = require('../../database/mysql/pool');
-const {fixture, dropDatabases} = require('./fixture');
+const {fixture, dropDatabases, ROW_CURSOR_TABLES} = require('./fixture');
 
 const config        = configModule.default;
 const SQLITE_THROWS = /SQLite statement sent to MySQL/;
@@ -280,11 +280,14 @@ async function equal(repository, method, ...args) {
     return answers.sqlite;
 }
 
+// a table whose rowid the API hands out as a cursor: on MySQL its row_cursor
+// column, compared with SQLite's rowid
 function readRows(target, table, engine) {
     if (engine === 'mysql') {
         return target.database.query(`SELECT * FROM \`${table}\``);
     }
-    return new Promise((resolve, reject) => target.database.all(`SELECT * FROM \`${table}\``, (err, rows) => err ? reject(err instanceof Error ? err : new Error(err.message || err)) : resolve(rows)));
+    const select = ROW_CURSOR_TABLES.includes(table) ? 'rowid AS row_cursor, *' : '*';
+    return new Promise((resolve, reject) => target.database.all(`SELECT ${select} FROM \`${table}\``, (err, rows) => err ? reject(err instanceof Error ? err : new Error(err.message || err)) : resolve(rows)));
 }
 
 /**
@@ -309,6 +312,7 @@ async function sameAfter(repository, method, args, tables) {
 }
 
 module.exports = {
+    ROW_CURSOR_TABLES,
     equal,
     sameAfter,
     normalize,
