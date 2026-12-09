@@ -741,3 +741,15 @@ test('transaction_delete_transactions runs on a copy of the fixture without an e
     // the procedure alone on MySQL; nothing on SQLite
     await equal('transaction', 'testCall', 'transaction_delete_transactions', [JSON.stringify([transactionID, 'testNotStored'])]);
 });
+
+test('deleteTransactions sends one CALL and leaves the same rows as on SQLite', async(t) => {
+    const transactionID = await fixtureTransaction();
+    const tables        = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
+    const call          = ['CALL `transaction_delete_transactions`(?)'];
+    const rows          = await equalCalls([['deleteTransactions', [[transactionID, 'testNotStored']]]], tables, call);
+    const left          = tables.map(table => rows[table].filter(row => row.transaction_id === transactionID || row.transaction_id_child === transactionID).length);
+    t.diagnostic(`deleted ${transactionID}: ${left.reduce((a, b) => a + b, 0)} of its rows left in the 6 tables; equal on both engines`);
+    assert.deepStrictEqual(left, [0, 0, 0, 0, 0, 0]);
+    // none: nothing sent
+    await equalCalls([['deleteTransactions', [[]]]], tables, []);
+});

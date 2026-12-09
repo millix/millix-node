@@ -517,4 +517,20 @@ export default Base => class TransactionWriteMysql extends Base {
                        throw err;
                    });
     }
+
+    async deleteTransactions(transactions) {
+        console.log('[Database] ', transactions.length, ' transactions will be pruned');
+        if (transactions.length === 0) {
+            return;
+        }
+        // SQLite clears the cache by transaction.transaction_id and binds the list itself: both forms taken
+        const transactionIDs = transactions.map(transaction => transaction?.transaction_id ?? transaction);
+        _.each(transactionIDs, transactionID => this.clearTransactionObjectCache(transactionID));
+        try {
+            await this.database.call('transaction_delete_transactions', [JSON.stringify(transactionIDs)]);
+        }
+        catch (err) {
+            console.log('[Database] Failed pruning transactions. [message] ', err);
+        }
+    }
 };

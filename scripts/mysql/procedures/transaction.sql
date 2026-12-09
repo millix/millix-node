@@ -593,6 +593,12 @@ BEGIN
     INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = o.transaction_id;
     DELETE a FROM transaction_output_attribute a
     INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = a.transaction_id;
+    DELETE g FROM transaction_signature g
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = g.transaction_id;
+    DELETE p FROM transaction_parent p
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = p.transaction_id_child;
+    DELETE t FROM `transaction` t
+    INNER JOIN JSON_TABLE(p_transactions, '$[*]' COLUMNS (transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$')) AS d ON d.transaction_id = t.transaction_id;
     COMMIT;
 END$$
 
