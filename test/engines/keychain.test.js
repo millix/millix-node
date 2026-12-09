@@ -1,0 +1,166 @@
+// The keychain repository's MySQL statements give the same answers, and leave
+// the same rows, as its SQLite ones, on the fixture. Run on the Starlink mini
+// through ~/keel/rig/node-mysql.sh, which sets MILLIX_DATABASE_*.
+// babel and the test configuration, also when run with plain node --test
+require('../setup');
+const {test, before, after} = require('node:test');
+const assert                = require('node:assert');
+const crypto                = require('crypto');
+const base58                = require('bs58');
+const secp256k1             = require('secp256k1');
+require('../../database/database');
+const walletUtils           = require('../../core/wallet/wallet-utils').default;
+const KeychainSqlite        = require('../../database/repositories/keychain').default;
+const KeychainMysql         = require('../../database/repositories/mysql/keychain').default;
+const {equal, fixture}      = require('./equal');
+
+// the ledger's first day: rows the tests plant carry it, not the time of the run
+const PLANTED_DATE = 1735689600;
+const PLANTED      = ['selfTestPlant', 'selfTestRowsAfter', 'selfTestRun'];
+const KEY_TYPE     = '9MgxVxyXsM2EozHVUZgw';
+const TABLES       = ['keychain', 'keychain_address', 'address_attribute'];
+const WALLET       = 'keychainTestWallet0000000000000000000000000';
+
+// an address and its key, the same on every run
+function keyOf(seed) {
+    const privateKey = crypto.createHash('sha256').update(`keychain.test ${seed}`).digest();
+    const publicKey  = secp256k1.publicKeyCreate(privateKey, true);
+    return {
+        base: walletUtils.getAddressFromPublicKey(publicKey),
+        key : base58.encode(publicKey)
+    };
+}
+
+const first  = keyOf(1);
+const second = keyOf(2);
+
+// keychain.addAddress's arguments for an address of the test wallet
+function addArgs(key, position, attributes, isChange = 0) {
+    return [WALLET, isChange, position, key.base, '0a0', key.base, attributes];
+}
+
+const withoutDate = rows => rows.map(({create_date, ...row}) => row);
+
+before(async() => {
+    await fixture();
+    // rows planted first ({table: [row]}), each carrying the ledger's first day
+    KeychainSqlite.prototype.selfTestPlant = async function(planted) {
+        for (const [table, rows] of Object.entries(planted || {})) {
+            for (const row of rows) {
+                const columns = [...Object.keys(row), 'create_date'];
+                await new Promise((resolve, reject) => this.database.run(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
+                    [...Object.values(row), PLANTED_DATE], err => err ? reject(err) : resolve()));
+            }
+        }
+    };
+    KeychainMysql.prototype.selfTestPlant = async function(planted) {
+        for (const [table, rows] of Object.entries(planted || {})) {
+            for (const row of rows) {
+                const columns = [...Object.keys(row), 'create_date'];
+                await this.database.query(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, [...Object.values(row), PLANTED_DATE]);
+            }
+        }
+    };
+    // methods called in turn ([method, args] each) after the planted rows:
+    // each one's answer ({failed} when it fails)
+    KeychainSqlite.prototype.selfTestRun = async function(planted, calls) {
+        await this.selfTestPlant(planted);
+        const answers = [];
+        for (const [method, args] of calls) {
+            answers.push(await this[method](...args).catch(err => ({failed: String(err && (err.message || err)).replace(/^Error: /, '').substring(0, 30)})));
+        }
+        return answers;
+    };
+    // the same, with the rows of the written tables of these addresses after
+    // (without their create_date: a new row's is the time of the run on each engine)
+    KeychainSqlite.prototype.selfTestRowsAfter = async function(addressBaseList, planted, calls) {
+        const answers = await this.selfTestRun(planted, calls);
+        // SQLite's addAddress can answer a refusal before its writes land: a
+        // moment is given to them
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const rows    = {};
+        for (const table of TABLES) {
+            rows[table] = withoutDate(await this.selfTestRows(table, addressBaseList));
+        }
+        return {
+            answers: answers.map(answer => answer && answer.failed ? {failed: true} : answer),
+            rows
+        };
+    };
+    KeychainSqlite.prototype.selfTestRows = function(table, addressBaseList) {
+        return new Promise((resolve, reject) => this.database.all(`SELECT * FROM ${table} WHERE address_base IN (${addressBaseList.map(() => '?').join(', ')})`,
+            addressBaseList, (err, rows) => err ? reject(err) : resolve(rows)));
+    };
+    KeychainMysql.prototype.selfTestRows = function(table, addressBaseList) {
+        return this.database.query(`SELECT * FROM ${table} WHERE address_base IN (${addressBaseList.map(() => '?').join(', ')})`, addressBaseList);
+    };
+    PLANTED.push('selfTestRows');
+});
+
+after(() => {
+    for (const method of PLANTED) {
+        delete KeychainSqlite.prototype[method];
+        delete KeychainMysql.prototype[method];
+    }
+});
+
+test('addAddress adds an address, its key and its attributes', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base], null, [
+        ['addAddress', addArgs(first, 0, {key_public: first.key, node_host: 'first.example'})]
+    ]);
+    assert.strictEqual(after.rows.keychain.length, 1);
+    assert.strictEqual(after.rows.keychain_address.length, 1);
+    assert.strictEqual(after.rows.address_attribute.length, 2);
+});
+
+test('addAddress refuses an address already in the keychain', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base], null, [
+        ['addAddress', addArgs(first, 0, {key_public: first.key})],
+        ['addAddress', addArgs(first, 0, {key_public: first.key, node_host: 'second.example'})]
+    ]);
+    assert.deepStrictEqual(after.answers[1], {failed: true});
+});
+
+test('addAddress adds the keychain address of a keychain row already there', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base], {
+        keychain: [{wallet_id: WALLET, is_change: 0, address_position: 0, address_base: first.base, status: 1}]
+    }, [
+        ['addAddress', addArgs(first, 0, {key_public: first.key})]
+    ]);
+    assert.ok(!after.answers[0].failed);
+    assert.strictEqual(after.rows.keychain_address.length, 1);
+});
+
+test('addAddress binds an unbound key again, replaces a key not the address\'s, keeps another attribute', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base, second.base], {
+        address_attribute: [
+            {address_base: first.base, address_attribute_type_id: KEY_TYPE, value: first.key, status: 3},
+            {address_base: second.base, address_attribute_type_id: KEY_TYPE, value: first.key, status: 1},
+            {address_base: second.base, address_attribute_type_id: 'yIarmjiV0B7KgefJI5Kr', value: 'kept.example', status: 1}
+        ]
+    }, [
+        ['addAddress', addArgs(first, 0, {key_public: first.key})],
+        ['addAddress', addArgs(second, 1, {key_public: second.key, node_host: 'second.example'})]
+    ]);
+    const attributes = Object.fromEntries(after.rows.address_attribute.map(row => [`${row.address_base === first.base ? 'first' : 'second'} ${row.address_attribute_type_id}`, [row.value, row.status]]));
+    assert.deepStrictEqual(attributes[`first ${KEY_TYPE}`], [first.key, 1]);
+    assert.deepStrictEqual(attributes[`second ${KEY_TYPE}`], [second.key, 1]);
+    assert.deepStrictEqual(attributes['second yIarmjiV0B7KgefJI5Kr'], ['kept.example', 1]);
+});
+
+test('addAddress saves no key that is not the address\'s, and keeps a bound key', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base, second.base], {
+        address_attribute: [{address_base: second.base, address_attribute_type_id: KEY_TYPE, value: second.key, status: 2}]
+    }, [
+        ['addAddress', addArgs(first, 0, {key_public: second.key})],
+        ['addAddress', addArgs(second, 1, {key_public: second.key})]
+    ]);
+    assert.deepStrictEqual(after.rows.address_attribute.map(row => [row.address_base, row.status]), [[second.base, 2]]);
+});
+
+test('addAddress refuses an attribute it has no type for, after writing the rest', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base], null, [
+        ['addAddress', addArgs(first, 0, {node_host: 'first.example', no_such_attribute: 'x'})]
+    ]);
+    assert.deepStrictEqual(after.answers[0], {failed: true});
+});
