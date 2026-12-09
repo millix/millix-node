@@ -563,3 +563,28 @@ test('countWalletFreeOutput', async(t) => {
     assert.ok(count > 0);
     assert.strictEqual(await equal(SHARD_ZERO, 'countWalletFreeOutput', 'no-such-wallet'), 0);
 });
+
+test('listTransactionWithFreeOutput', async(t) => {
+    const free = await equal(SHARD_ZERO, 'listTransactionWithFreeOutput', made.ledger.busyWallet);
+    const all  = await equal(SHARD_ZERO, 'listTransactionWithFreeOutput', made.ledger.busyWallet, true);
+    t.diagnostic(`busy wallet's transactions with free outputs: ${free.length}, with the unspent double spends ${all.length}`);
+    assert.ok(free.length > 0 && all.length >= free.length);
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listTransactionWithFreeOutput', 'no-such-wallet', true), []);
+});
+
+test('getLastTransactionByAddress', async(t) => {
+    const last = await equal(SHARD_ZERO, 'getLastTransactionByAddress', busyAddress);
+    t.diagnostic(`busy address paid last on ${last.toISOString()}`);
+    assert.ok(last instanceof Date);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getLastTransactionByAddress', 'no-such-address'), undefined);
+});
+
+test('getFreeTransactions', async(t) => {
+    // two transactions left as the only ones no transaction names as parent,
+    // so the random pick is the same on both engines
+    const transactionIDList = (await spentIn()).slice(0, 2);
+    const plants = [['UPDATE `transaction` SET is_parent = 1', []], ['UPDATE `transaction` SET is_parent = 0 WHERE transaction_id IN (?, ?)', transactionIDList]];
+    const free   = await equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'getFreeTransactions');
+    t.diagnostic(`free transactions: ${free.map(row => row.transaction_id).join(', ')}`);
+    assert.deepStrictEqual(free.map(row => row.transaction_id).sort(), [...transactionIDList].sort());
+});

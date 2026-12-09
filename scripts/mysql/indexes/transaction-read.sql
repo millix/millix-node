@@ -57,3 +57,6 @@ CREATE INDEX transaction_node_proxy ON `transaction` (node_id_proxy);
 -- findUnstableTransaction: the unstable transactions oldest first (date, then
 -- id), their status and create_date filtered from the index
 CREATE INDEX transaction_unstable_by_date ON `transaction` (is_stable, transaction_date, transaction_id, status, create_date);
+
+-- getFreeTransactions: the transactions no transaction names as parent
+CREATE INDEX transaction_free ON `transaction` (is_parent);

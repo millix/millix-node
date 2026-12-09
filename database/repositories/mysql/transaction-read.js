@@ -805,6 +805,41 @@ export default Base => class TransactionReadMysql extends Base {
         ).then(([row]) => amountOf(row.count));
     }
 
+    // the transactions holding a wallet's stable, unspent, valid outputs, and
+    // when asked those holding its double spent outputs no input spends; an
+    // error answers none, as on SQLite; by transaction_output_wallet_balance,
+    // the spent outputs' inputs by transaction_input_spent_output
+    listTransactionWithFreeOutput(addressKeyIdentifier, includeDoubleSpend = false) {
+        return this.database.query(
+            'SELECT DISTINCT transaction_id FROM transaction_output ' +
+            'WHERE address_key_identifier = ? AND is_spent = 0 AND is_stable = 1 AND is_double_spend = 0 AND status <> 3' +
+            (!includeDoubleSpend ? '' :
+             ' UNION SELECT DISTINCT o.transaction_id FROM transaction_output o ' +
+             'LEFT JOIN transaction_input i ON i.output_transaction_id = o.transaction_id AND i.output_position = o.output_position ' +
+             'WHERE o.address_key_identifier = ? AND o.is_spent = 1 AND o.is_stable = 1 AND o.is_double_spend = 1 AND o.status <> 3 ' +
+             'AND i.transaction_id IS NULL'),
+            includeDoubleSpend ? [addressKeyIdentifier, addressKeyIdentifier] : [addressKeyIdentifier]
+        ).catch(() => []);
+    }
+
+    // the date of the latest transaction paying an address, as a Date; the
+    // address's outputs by transaction_output_address_balance, each
+    // transaction by its key
+    getLastTransactionByAddress(address) {
+        return this.database.query(
+            'SELECT `transaction`.transaction_date FROM transaction_output ' +
+            'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
+            'WHERE transaction_output.address = ? ORDER BY `transaction`.transaction_date DESC LIMIT 1',
+            [address]
+        ).then(([row]) => row ? new Date(row.transaction_date * 1000) : undefined);
+    }
+
+    // two transactions picked at random among those no transaction names as
+    // parent; by transaction_free
+    getFreeTransactions() {
+        return this.database.query('SELECT * FROM `transaction` WHERE is_parent = 0 ORDER BY RAND() LIMIT 2');
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
