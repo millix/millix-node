@@ -1202,6 +1202,15 @@ export default Base => class TransactionReadMysql extends Base {
         }
     }
 
+    // the wallet reads' statements (listWalletTransactionPage,
+    // listUnspentOutputPage, listOutputPaid, listAttributeWindow,
+    // listNodeTransactionCount, getWalletSummary and their counts), which
+    // core/wallet/wallet-page.js and ledger-read.js build for MySQL on
+    // MySQL, sent by query
+    _allRows(sql, parameters) {
+        return this.database.query(sql, parameters);
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);
