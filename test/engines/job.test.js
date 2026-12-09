@@ -7,6 +7,7 @@ const {test, before, after} = require('node:test');
 const assert                = require('node:assert');
 const {Database}            = require('../../database/database');
 const Job                   = require('../../database/repositories/job').default;
+const JobMysql              = require('../../database/repositories/mysql/job').default;
 const {equal, sameAfter, fixture} = require('./equal');
 
 // a new row's id and date the same on both engines, so its rows compare
@@ -25,6 +26,8 @@ after(() => {
     delete Job.prototype.jobTestAnswer;
     delete Job.prototype.jobTestAfter;
     delete Job.prototype.jobTestSteps;
+    delete Job.prototype.jobTestCleanFirst;
+    delete JobMysql.prototype.jobTestCleanFirst;
 });
 
 // planted by this test only, on both engines (JobMysql extends Job): what a
@@ -153,4 +156,21 @@ test('resetAllJobProgress', async() => {
 test('resetAllJobObjectLock', async() => {
     await sameAfter('job', 'resetAllJobObjectLock', [], ['job_object']);
     await sameAfter('job', 'jobTestSteps', [['addJobObject', [ID, 'jobtest_object']], ['lockJobObject', [ID]], ['resetAllJobObjectLock', []]], ['job_object']);
+});
+
+// ---- node-106 ----
+
+// the first 3 statements of cleanAll: on SQLite as cleanAll sends them, on
+// MySQL by the procedure job_clean_all
+Job.prototype.jobTestCleanFirst = function() {
+    const run = sql => new Promise((resolve, reject) => this.database.run(sql, err => err ? reject(err) : resolve()));
+    return run('DELETE FROM job_group').then(() => run('DELETE FROM job')).then(() => run('DELETE FROM object'));
+};
+JobMysql.prototype.jobTestCleanFirst = function() {
+    return this.database.call('job_clean_all').then(() => undefined);
+};
+
+test('job_clean_all, its first 3 statements', async() => {
+    await sameAfter('job', 'jobTestCleanFirst', [], ['job_group', 'job', 'object']);
+    await sameAfter('job', 'jobTestSteps', [['addObject', ['transaction', {object_type: 'table', create_date: DATE}]], ['addJobGroup', ['jobtest_group']], ['addJob', JOB], ['addJobType', ['jobtest_type']], ['jobTestCleanFirst', []]], ['job_group', 'job', 'object', 'job_type']);
 });
