@@ -611,6 +611,8 @@ BEGIN
     START TRANSACTION;
     DELETE FROM transaction_input WHERE transaction_id = p_transaction_id;
     DELETE FROM transaction_output WHERE transaction_id = p_transaction_id;
+    DELETE FROM transaction_signature WHERE transaction_id = p_transaction_id;
+    UPDATE `transaction` SET timeout_date = p_now, is_timeout = 1, stable_date = p_now, is_stable = 1 WHERE transaction_id = p_transaction_id;
     COMMIT;
 END$$
 

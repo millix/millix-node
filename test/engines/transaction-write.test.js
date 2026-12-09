@@ -25,7 +25,7 @@ const {equal, sameAfter, fixture} = require('./equal');
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute', 'testAtNow', 'testCalls', 'testCall', 'testTimeoutSwitchedOn'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -168,6 +168,17 @@ async function settled(database) {
     while (database.workerList && (database.queue.length > 0 || database.workerList.some(worker => worker.job))) {
         await new Promise(resolve => setTimeout(resolve, 5));
     }
+}
+
+/**
+ * the rows of the tables timeoutTransaction writes
+ */
+async function timeoutRows(rowsOf, transactionID) {
+    const rows = {};
+    for (const table of ['transaction', 'transaction_signature', 'transaction_input', 'transaction_output']) {
+        rows[table] = await unlogged(() => rowsOf(`SELECT * FROM \`${table}\``));
+    }
+    return rows;
 }
 
 /**
@@ -431,6 +442,20 @@ before(async() => {
     TransactionSqlite.prototype.testCalls = calls(sqliteAll);
     TransactionMysql.prototype.testCalls  = calls(own => sql => own.database.query(sql));
     // a procedure called on its own on MySQL (a part of one not yet used by its method)
+    // timeoutTransaction as it runs once its switch is on: develop's statements
+    // under the switch on SQLite, the procedure on MySQL, at the date given
+    TransactionSqlite.prototype.testTimeoutSwitchedOn = async function(transactionID, now) {
+        const run = sqliteRun(this);
+        await run('DELETE FROM transaction_input WHERE transaction_id = ?', [transactionID]);
+        await run('DELETE FROM transaction_output WHERE transaction_id = ?', [transactionID]);
+        await run('DELETE FROM transaction_signature WHERE transaction_id = ?', [transactionID]);
+        await run('UPDATE `transaction` SET timeout_date = ?, is_timeout = 1, stable_date = ?, is_stable = 1 WHERE transaction_id = ?', [now, now, transactionID]);
+        return timeoutRows(sqliteAll(this), transactionID);
+    };
+    TransactionMysql.prototype.testTimeoutSwitchedOn  = async function(transactionID, now) {
+        await this.database.call('transaction_timeout_transaction', [transactionID, now]);
+        return timeoutRows(sql => this.database.query(sql), transactionID);
+    };
     TransactionSqlite.prototype.testCall = async function() {
     };
     TransactionMysql.prototype.testCall  = async function(procedure, args) {
@@ -777,8 +802,15 @@ test('deleteTransaction leaves the same rows as on SQLite', async() => {
     assert.ok(rows.transaction.some(row => row.transaction_id === transactionID));
 });
 
-test('transaction_timeout_transaction runs on a copy of the fixture without an error', async() => {
+test('timeoutTransaction sends nothing while switched off, as on develop; transaction_timeout_transaction leaves the same rows as develop\'s statements under the switch', async(t) => {
     const transactionID = await fixtureTransaction();
-    // the procedure alone on MySQL; nothing on SQLite
-    await equal('transaction', 'testCall', 'transaction_timeout_transaction', [transactionID, 1767225600]);
+    const tables        = ['transaction', 'transaction_signature', 'transaction_input', 'transaction_output'];
+    // switched off: nothing sent, nothing changed on either engine
+    await equalCalls([['timeoutTransaction', [transactionID]]], tables, []);
+    // the procedure on its own against develop's statements under the switch
+    const rows = await equal('transaction', 'testTimeoutSwitchedOn', transactionID, 1767225600);
+    const row  = rows.transaction.find(row => row.transaction_id === transactionID);
+    t.diagnostic(`timed out ${transactionID}: is_timeout ${row.is_timeout}, ${['transaction_signature', 'transaction_input', 'transaction_output'].map(table => rows[table].filter(r => r.transaction_id === transactionID).length).join('/')} signatures/inputs/outputs left; equal on both engines`);
+    assert.deepStrictEqual([row.is_timeout, row.timeout_date, row.is_stable, row.stable_date], [1, 1767225600, 1, 1767225600]);
+    assert.ok(['transaction_signature', 'transaction_input', 'transaction_output'].every(table => rows[table].every(r => r.transaction_id !== transactionID)));
 });

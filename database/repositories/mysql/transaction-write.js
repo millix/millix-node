@@ -561,4 +561,11 @@ export default Base => class TransactionWriteMysql extends Base {
             this.clearTransactionObjectCache(transactionID);
         }
     }
+
+    async timeoutTransaction(transactionID) {
+        if (true) { //TODO: enable transaction timeout (switched off as on develop: nothing is sent)
+            return;
+        }
+        await this.database.call('transaction_timeout_transaction', [transactionID, Math.floor(Date.now() / 1000)]);
+    }
 };
