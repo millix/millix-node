@@ -298,4 +298,56 @@ export default Base => class TransactionWriteMysql extends Base {
         this.updateTransactionObjectCache(cachedTransaction);
         return transaction;
     }
+
+    /**
+     * an output attribute's shard and value (develop rejects with the
+     * error's message)
+     */
+    updateTransactionOutputAttribute(transactionID, shardID, attributeTypeID, attributeValue) {
+        return this.database.query('UPDATE transaction_output_attribute SET shard_id = ?, `value` = ? WHERE transaction_id = ? AND attribute_type_id = ?', [
+            shardID,
+            attributeValue,
+            transactionID,
+            attributeTypeID
+        ]).then(() => undefined, err => Promise.reject(err.message));
+    }
+
+    /**
+     * a transaction's parent date, and whether it is a parent
+     */
+    updateTransactionParentDate(transactionID, parentDate) {
+        return this.database.query('UPDATE `transaction` SET parent_date = ?, is_parent = ? WHERE transaction_id = ?', [
+            parentDate,
+            !!parentDate ? 1 : 0,
+            transactionID
+        ]).then(() => console.log('Update transaction  ' + transactionID));
+    }
+
+    /**
+     * an output's spent, double spend and stable dates (a Date sets one, null
+     * clears it, undefined leaves it) and its status
+     */
+    updateTransactionOutput(transactionID, outputPosition, spentDate, stableDate, doubleSpendDate, status) {
+        const set        = [];
+        const parameters = [];
+        const date       = (column, flag, value) => {
+            if (value === null) {
+                set.push(`${column} = NULL`, `${flag} = 0`);
+            }
+            else if (value) {
+                set.push(`${column} = ?`, `${flag} = 1`);
+                parameters.push(Math.floor(value.getTime() / 1000));
+            }
+        };
+        date('spent_date', 'is_spent', spentDate);
+        date('double_spend_date', 'is_double_spend', doubleSpendDate);
+        date('stable_date', 'is_stable', stableDate);
+        if (status !== undefined) {
+            set.push('`status` = ?');
+            parameters.push(status);
+        }
+        parameters.push(transactionID, outputPosition);
+        return this.database.query(`UPDATE transaction_output SET ${set.join(', ')} WHERE transaction_id = ? AND output_position = ?`, parameters)
+                   .then(() => undefined);
+    }
 };

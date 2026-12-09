@@ -20,12 +20,12 @@ const TransactionSqlite     = require('../../database/repositories/transaction')
 const TransactionMysql      = require('../../database/repositories/mysql/transaction').default;
 const {Ledger}              = require('../../benchmark/ledger-benchmark');
 const {LEDGER}              = require('./fixture');
-const {equal, fixture}      = require('./equal');
+const {equal, sameAfter, fixture} = require('./equal');
 
 // the tables a store writes: the ledger's in the shard's database and in shard
 // zero's (the main one, shown as zero.<table>), and the addresses
 const LEDGER_TABLES = ['transaction', 'transaction_parent', 'transaction_signature', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
-const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction'];
+const PLANTED       = ['testStoreStreamTransaction', 'testStoreStream', 'testCopyTransaction', 'testUpdateOutputAttribute'];
 // a date the store takes from the clock is "now" when within this many seconds
 const NOW_SECONDS   = 30;
 // the MySQL stores of the stream that run at once
@@ -135,12 +135,13 @@ async function withShards(own, zero, fn) {
  */
 function storedRows(rowsOf, shardZero) {
     const now  = Math.floor(Date.now() / 1000);
+    const read = sql => unlogged(() => rowsOf(sql));
     const from = [
         ...LEDGER_TABLES.map(table => [table, `\`${table}\``]),
         ...LEDGER_TABLES.map(table => [`zero.${table}`, `${shardZero}.\`${table}\``]),
         ['address', `${shardZero}.\`address\``]
     ];
-    return Promise.all(from.map(([, table]) => rowsOf(`SELECT * FROM ${table}`))).then(tables => {
+    return Promise.all(from.map(([, table]) => read(`SELECT * FROM ${table}`))).then(tables => {
         const result = {};
         from.forEach(([name], i) => {
             result[name] = tables[i].map(row => {
@@ -155,6 +156,24 @@ function storedRows(rowsOf, shardZero) {
         });
         return result;
     });
+}
+
+/**
+ * runs fn without its MySQL statements in MILLIX_SQL_LOG: the test's own
+ * emptying, setting up and reading back are not the repository's statements
+ * (scripts/mysql/explain-check.js checks only those)
+ */
+async function unlogged(fn) {
+    const log = process.env.MILLIX_SQL_LOG;
+    delete process.env.MILLIX_SQL_LOG;
+    try {
+        return await fn();
+    }
+    finally {
+        if (log !== undefined) {
+            process.env.MILLIX_SQL_LOG = log;
+        }
+    }
 }
 
 const sqliteAll = own => sql => new Promise((resolve, reject) => own.database.all(sql, [], (err, rows) => err ? reject(err) : resolve(rows)));
@@ -234,7 +253,11 @@ function storeJson(transaction, normalization, ledgerDatabases) {
 /**
  * the node holds no address of the transaction's receiver (and no key of it)
  */
-async function forgetReceiver(transaction, shardZero, run) {
+function forgetReceiver(transaction, shardZero, run) {
+    return unlogged(() => forgetReceiverLogged(transaction, shardZero, run));
+}
+
+async function forgetReceiverLogged(transaction, shardZero, run) {
     const receiver = transaction.transaction_output_list.find(output => output.output_position === 0).address_base;
     await run(`DELETE FROM ${shardZero}.address_attribute WHERE address_base = ?`, [receiver]);
     await run(`DELETE FROM ${shardZero}.address WHERE address_base = ?`, [receiver]);
@@ -243,7 +266,11 @@ async function forgetReceiver(transaction, shardZero, run) {
 /**
  * the ledger left empty in both databases, and the addresses with it
  */
-async function emptyLedger(shardZero, run) {
+function emptyLedger(shardZero, run) {
+    return unlogged(() => emptyLedgerLogged(shardZero, run));
+}
+
+async function emptyLedgerLogged(shardZero, run) {
     for (const table of [...LEDGER_TABLES].reverse()) {
         await run(`DELETE FROM \`${table}\``, []);
         await run(`DELETE FROM ${shardZero}.\`${table}\``, []);
@@ -341,6 +368,19 @@ before(async() => {
             }
         });
         return storedRows(sql => this.database.query(sql), this.shardZero);
+    };
+    // updateTransactionOutputAttribute on an attribute the test gives the
+    // transaction first (the fixture's transactions carry none)
+    const ATTRIBUTE = 'INSERT INTO transaction_output_attribute (transaction_id, shard_id, attribute_type_id, `value`) VALUES (?, ?, ?, ?)';
+    TransactionSqlite.prototype.testUpdateOutputAttribute = async function(transactionID, value) {
+        const typeID = this.normalizationRepository.get('transaction_fee');
+        await sqliteRun(this)(ATTRIBUTE, [transactionID, made.ledger.shardID, typeID, '[]']);
+        return this.updateTransactionOutputAttribute(transactionID, 'other_shard', typeID, value);
+    };
+    TransactionMysql.prototype.testUpdateOutputAttribute = async function(transactionID, value) {
+        const typeID = this.normalizationRepository.get('transaction_fee');
+        await unlogged(() => mysqlRun(this)(ATTRIBUTE, [transactionID, made.ledger.shardID, typeID, '[]']));
+        return this.updateTransactionOutputAttribute(transactionID, 'other_shard', typeID, value);
     };
     TransactionMysql.prototype.testStoreStream = async function() {
         const zero = shardZeroOf(this);
@@ -448,4 +488,40 @@ test('addTransactionFromShardObject stores a transaction copied between shards w
             assert.deepStrictEqual(other, []);
         }
     }
+});
+
+// a transaction of the fixture's shard, stable, spent and a parent
+async function fixtureTransaction() {
+    await fixture();
+    const sqlite3  = require('sqlite3');
+    const ledgerDB = new sqlite3.Database(made.sqlite.shards[made.ledger.shardID], sqlite3.OPEN_READONLY);
+    return new Promise((resolve, reject) => ledgerDB.get('SELECT transaction_id FROM `transaction` ORDER BY transaction_date LIMIT 1 OFFSET 1000', (err, row) => ledgerDB.close(() => err ? reject(err) : resolve(row.transaction_id))));
+}
+
+test('updateTransactionOutputAttribute leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    const rows          = await sameAfter('transaction', 'testUpdateOutputAttribute', [transactionID, '[{"fee_type":"transaction_fee_proxy"}]'], ['transaction_output_attribute']);
+    const updated       = rows.transaction_output_attribute.filter(row => row.transaction_id === transactionID);
+    assert.ok(updated.length === 1 && updated[0].shard_id === 'other_shard' && /transaction_fee_proxy/.test(updated[0].value));
+});
+
+test('updateTransactionParentDate leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    let rows            = await sameAfter('transaction', 'updateTransactionParentDate', [transactionID, 1767225600], ['transaction']);
+    assert.strictEqual(rows.transaction.find(row => row.transaction_id === transactionID).parent_date, 1767225600);
+    rows = await sameAfter('transaction', 'updateTransactionParentDate', [transactionID, null], ['transaction']);
+    assert.strictEqual(rows.transaction.find(row => row.transaction_id === transactionID).is_parent, 0);
+});
+
+test('updateTransactionOutput leaves the same rows as on SQLite', async() => {
+    const transactionID = await fixtureTransaction();
+    const date          = new Date(1767225600 * 1000);
+    // spent set, stable cleared, double spend left, status set
+    let rows            = await sameAfter('transaction', 'updateTransactionOutput', [transactionID, 0, date, null, undefined, 2], ['transaction_output']);
+    let output          = rows.transaction_output.find(row => row.transaction_id === transactionID && row.output_position === 0);
+    assert.ok(output.is_spent === 1 && output.spent_date === 1767225600 && output.is_stable === 0 && output.status === 2);
+    // spent cleared, double spend and stable set, status left
+    rows   = await sameAfter('transaction', 'updateTransactionOutput', [transactionID, 1, null, date, date], ['transaction_output']);
+    output = rows.transaction_output.find(row => row.transaction_id === transactionID && row.output_position === 1);
+    assert.ok(output.is_spent === 0 && output.is_double_spend === 1 && output.stable_date === 1767225600);
 });
