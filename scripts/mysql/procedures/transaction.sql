@@ -15,20 +15,30 @@ DELIMITER $$
 --
 -- transaction is the transaction as the node holds it, with the values its caller decides:
 --   transaction_id, shard_id, payload_hash, version, node_id_origin, node_id_proxy,
---   transaction_date (seconds), parent_date, stable_date, timeout_date (seconds or null),
+--   transaction_date (seconds), stable_date, timeout_date (seconds or null),
+--   parent_date (seconds; null: the earliest date of a child the ledger already holds),
 --   status (null: 1), create_date (seconds; null: now),
 --   transaction_parent_list: [transaction id, ...],
 --   transaction_input_list: [{input_position, address, address_base, address_version, address_key_identifier,
 --                             output_transaction_id, output_position, output_transaction_date, output_shard_id,
 --                             double_spend_date (seconds or null), status (null: 1), create_date (null: now)}, ...],
 --   transaction_output_list: [{output_position, address, address_base, address_version, address_key_identifier,
---                              amount, spent_date, stable_date, double_spend_date (seconds or null),
+--                              amount, stable_date, double_spend_date (seconds or null),
+--                              spent_date (seconds; null: the earliest date of an input the ledger already holds
+--                                          that spends it),
 --                              status (null: 1), create_date (null: now)}, ...],
 --   transaction_output_attribute_list: [{attribute_type_id, value (text)}, ...],
---   output_spent_date: the date (seconds) the outputs the inputs spend are marked spent with; null: they are
---                      not marked (develop marks none for a transaction with an unbound signer),
+--   ledger_databases: the node's ledger databases, shard zero's (the main one) first (null: this one only),
+--   ledger_mark: 1: the parents' parent date and the spent mark of the outputs the inputs spend are written in
+--                the ledger; 0: they are not (develop writes neither for a transaction with an unbound signer),
+--   output_spent_date: the date (seconds) the outputs the inputs spend are marked spent with,
 --   transaction_signature_list: [{address_base, signature, status (null: 1), create_date (null: now),
 --                                 signer_data (text or null)}, ...]
+--
+-- What the store reads and writes in the rest of the ledger, as develop does it across the shards (ticket
+-- node-023), each ledger database's part done by its own transaction_store_ledger, called by name in each:
+-- every parent's parent date in the first database that holds it, shard zero's first; the spent mark of the
+-- outputs the inputs spend wherever they are; the earliest child and the earliest spender already stored.
 --
 -- A transaction or a parent already stored is kept as it is (SQLite's insert fails and the node goes on). A
 -- signature already stored is kept, unless the same signature comes again marked unbound (status 3) or with
@@ -36,11 +46,83 @@ DELIMITER $$
 -- An input, output, output attribute or address already stored is kept as it is. The public keys of the
 -- signers (address_attribute key_public) are not written here: develop checks a stored key before it
 -- replaces it (saveVerifiedAddressPublicKey), which only the node's code can.
+-- transaction_store_ledger(transaction, parents, found, parent date, spent): this database's part of storing
+-- a transaction in the ledger, for transaction_store (here or in another of the node's ledger databases).
+--   parents: the transaction's parents not found in a database before this one (a JSON array of ids)
+--   found: those of them this database holds; their parent date is the transaction's date when ledger_mark is 1
+--          (updateTransactionParentDate)
+--   the outputs the inputs spend held here are marked spent with output_spent_date when ledger_mark is 1
+--          (updateTransactionOutput)
+--   parent date: the earliest date of a child of the transaction held here whose signers are bound
+--          (getTransactionParentDate; develop takes the first child SQLite reads, the earliest of each shard's)
+--   spent: [{output_position, spent_date}], each output's earliest spender held here whose signers are bound
+--          and which has an output neither unbound nor double spent (getOutputSpendDate)
+CREATE PROCEDURE transaction_store_ledger(IN p_transaction JSON, IN p_parents JSON, OUT p_found JSON,
+                                          OUT p_parent_date BIGINT, OUT p_spent JSON)
+BEGIN
+    DECLARE v_transaction_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.transaction_id');
+    DECLARE v_transaction_date BIGINT DEFAULT JSON_VALUE(p_transaction, '$.transaction_date' RETURNING SIGNED);
+    DECLARE v_mark INT DEFAULT COALESCE(JSON_VALUE(p_transaction, '$.ledger_mark' RETURNING SIGNED), 0);
+    DECLARE v_spent_date BIGINT DEFAULT JSON_VALUE(p_transaction, '$.output_spent_date' RETURNING SIGNED);
+
+    SELECT JSON_ARRAYAGG(t.transaction_id)
+    INTO p_found
+    FROM JSON_TABLE(p_parents, '$[*]' COLUMNS (
+        transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$'
+        )) AS p
+        JOIN `transaction` AS t ON t.transaction_id = p.transaction_id;
+
+    IF v_mark = 1 THEN
+        UPDATE `transaction` AS t
+            JOIN JSON_TABLE(p_parents, '$[*]' COLUMNS (
+                transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$'
+                )) AS p ON t.transaction_id = p.transaction_id
+        SET t.parent_date = v_transaction_date,
+            t.is_parent   = IF(COALESCE(v_transaction_date, 0) <> 0, 1, 0);
+
+        UPDATE transaction_output AS spent
+            JOIN JSON_TABLE(p_transaction, '$.transaction_input_list[*]' COLUMNS (
+                output_transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$.output_transaction_id',
+                output_position INT PATH '$.output_position'
+                )) AS i ON spent.transaction_id = i.output_transaction_id AND spent.output_position = i.output_position
+        SET spent.spent_date = v_spent_date,
+            spent.is_spent   = 1
+        WHERE v_spent_date IS NOT NULL;
+    END IF;
+
+    SELECT MIN(t.transaction_date)
+    INTO p_parent_date
+    FROM transaction_parent AS c
+        JOIN `transaction` AS t ON t.transaction_id = c.transaction_id_child
+    WHERE c.transaction_id_parent = v_transaction_id
+      AND NOT EXISTS (SELECT 1 FROM transaction_signature AS s WHERE s.transaction_id = t.transaction_id AND s.status = 3);
+
+    SELECT JSON_ARRAYAGG(JSON_OBJECT('output_position', x.output_position, 'spent_date', x.spent_date))
+    INTO p_spent
+    FROM (SELECT i.output_position, MIN(t.transaction_date) AS spent_date
+          FROM transaction_input AS i
+              JOIN `transaction` AS t ON t.transaction_id = i.transaction_id
+          WHERE i.output_transaction_id = v_transaction_id
+            AND EXISTS (SELECT 1 FROM transaction_output AS o
+                        WHERE o.transaction_id = i.transaction_id AND o.status <> 3 AND o.is_double_spend = 0)
+            AND NOT EXISTS (SELECT 1 FROM transaction_signature AS s WHERE s.transaction_id = t.transaction_id AND s.status = 3)
+          GROUP BY i.output_position) AS x;
+END$$
+
 CREATE PROCEDURE transaction_store(IN p_transaction JSON)
 BEGIN
     DECLARE v_transaction_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.transaction_id');
     DECLARE v_shard_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.shard_id');
-    DECLARE v_output_spent_date BIGINT DEFAULT JSON_VALUE(p_transaction, '$.output_spent_date' RETURNING SIGNED);
+    DECLARE v_ledger JSON DEFAULT COALESCE(JSON_EXTRACT(p_transaction, '$.ledger_databases'), JSON_ARRAY(DATABASE()));
+    DECLARE v_index INT DEFAULT 0;
+    DECLARE v_database VARCHAR(64);
+    -- the parents not found yet, the children's earliest date, each output's spenders' earliest dates
+    DECLARE v_parents JSON DEFAULT COALESCE(JSON_EXTRACT(p_transaction, '$.transaction_parent_list'), JSON_ARRAY());
+    DECLARE v_parent_date BIGINT DEFAULT NULL;
+    DECLARE v_spent JSON DEFAULT JSON_ARRAY();
+    DECLARE v_found JSON;
+    DECLARE v_ledger_parent_date BIGINT;
+    DECLARE v_ledger_spent JSON;
     -- shard zero's database (the main one), which keeps the addresses: a shard's database is named
     -- <main>_shard_<24 hex> (database/engine.js shardDatabaseName); shard zero's tables are in the main one
     DECLARE v_shard_zero VARCHAR(64) DEFAULT IF(REGEXP_LIKE(DATABASE(), '_shard_[0-9a-f]{24}$', 'c'),
@@ -53,6 +135,37 @@ BEGIN
 
     START TRANSACTION;
 
+    -- the rest of the ledger, database by database, shard zero's first
+    WHILE v_index < JSON_LENGTH(v_ledger) DO
+        SET v_database = JSON_UNQUOTE(JSON_EXTRACT(v_ledger, CONCAT('$[', v_index, ']')));
+        IF v_database = DATABASE() THEN
+            CALL transaction_store_ledger(p_transaction, v_parents, v_found, v_ledger_parent_date, v_ledger_spent);
+        ELSE
+            -- another database's own procedure, named at run time
+            SET @transaction_store_transaction = p_transaction, @transaction_store_parents = v_parents;
+            SET @transaction_store_ledger = CONCAT('CALL `', REPLACE(v_database, '`', '``'), '`.transaction_store_ledger',
+                                                   '(?, ?, @transaction_store_found, @transaction_store_parent_date, @transaction_store_spent)');
+            PREPARE transaction_store_ledger FROM @transaction_store_ledger;
+            EXECUTE transaction_store_ledger USING @transaction_store_transaction, @transaction_store_parents;
+            DEALLOCATE PREPARE transaction_store_ledger;
+            SET v_found = @transaction_store_found, v_ledger_parent_date = @transaction_store_parent_date,
+                v_ledger_spent = @transaction_store_spent;
+        END IF;
+        IF v_found IS NOT NULL THEN
+            SELECT COALESCE(JSON_ARRAYAGG(p.transaction_id), JSON_ARRAY())
+            INTO v_parents
+            FROM JSON_TABLE(v_parents, '$[*]' COLUMNS (transaction_id VARCHAR(50) PATH '$')) AS p
+            WHERE NOT JSON_CONTAINS(v_found, JSON_QUOTE(p.transaction_id));
+        END IF;
+        IF v_ledger_parent_date IS NOT NULL THEN
+            SET v_parent_date = LEAST(COALESCE(v_parent_date, v_ledger_parent_date), v_ledger_parent_date);
+        END IF;
+        IF v_ledger_spent IS NOT NULL THEN
+            SET v_spent = JSON_MERGE_PRESERVE(v_spent, v_ledger_spent);
+        END IF;
+        SET v_index = v_index + 1;
+    END WHILE;
+
     INSERT IGNORE INTO `transaction` (transaction_id, `version`, shard_id, payload_hash, transaction_date,
                                       node_id_origin, node_id_proxy, parent_date, is_parent, stable_date,
                                       is_stable, timeout_date, is_timeout, `status`, create_date)
@@ -63,8 +176,8 @@ BEGIN
            t.transaction_date,
            t.node_id_origin,
            t.node_id_proxy,
-           t.parent_date,
-           IF(COALESCE(t.parent_date, 0) <> 0, 1, 0),
+           COALESCE(t.parent_date, v_parent_date),
+           IF(COALESCE(t.parent_date, v_parent_date, 0) <> 0, 1, 0),
            t.stable_date,
            IF(COALESCE(t.stable_date, 0) <> 0, 1, 0),
            t.timeout_date,
@@ -119,16 +232,6 @@ BEGIN
         create_date BIGINT PATH '$.create_date'
         )) AS i;
 
-    -- the outputs the inputs spend, where this database holds them
-    UPDATE transaction_output AS spent
-        JOIN JSON_TABLE(p_transaction, '$.transaction_input_list[*]' COLUMNS (
-            output_transaction_id VARCHAR(50) COLLATE utf8mb4_0900_bin PATH '$.output_transaction_id',
-            output_position INT PATH '$.output_position'
-            )) AS i ON spent.transaction_id = i.output_transaction_id AND spent.output_position = i.output_position
-    SET spent.spent_date = v_output_spent_date,
-        spent.is_spent   = 1
-    WHERE v_output_spent_date IS NOT NULL;
-
     INSERT IGNORE INTO transaction_output (transaction_id, shard_id, output_position, address, address_key_identifier,
                                            amount, spent_date, is_spent, stable_date, is_stable, double_spend_date,
                                            is_double_spend, `status`, create_date)
@@ -138,8 +241,8 @@ BEGIN
            o.address,
            o.address_key_identifier,
            o.amount,
-           o.spent_date,
-           IF(COALESCE(o.spent_date, 0) <> 0, 1, 0),
+           COALESCE(o.spent_date, spender.spent_date),
+           IF(COALESCE(o.spent_date, spender.spent_date, 0) <> 0, 1, 0),
            o.stable_date,
            IF(COALESCE(o.stable_date, 0) <> 0, 1, 0),
            o.double_spend_date,
@@ -156,7 +259,13 @@ BEGIN
         double_spend_date BIGINT PATH '$.double_spend_date',
         `status` INT PATH '$.status',
         create_date BIGINT PATH '$.create_date'
-        )) AS o;
+        )) AS o
+        LEFT JOIN (SELECT x.output_position, MIN(x.spent_date) AS spent_date
+                   FROM JSON_TABLE(v_spent, '$[*]' COLUMNS (
+                       output_position INT PATH '$.output_position',
+                       spent_date BIGINT PATH '$.spent_date'
+                       )) AS x
+                   GROUP BY x.output_position) AS spender ON spender.output_position = o.output_position;
 
     INSERT IGNORE INTO transaction_output_attribute (transaction_id, shard_id, attribute_type_id, `value`)
     SELECT v_transaction_id, v_shard_id, a.attribute_type_id, a.value
@@ -183,7 +292,7 @@ BEGIN
     PREPARE transaction_store_address FROM @transaction_store_address;
     EXECUTE transaction_store_address USING @transaction_store_transaction, @transaction_store_transaction;
     DEALLOCATE PREPARE transaction_store_address;
-    SET @transaction_store_transaction = NULL;
+    SET @transaction_store_transaction = NULL, @transaction_store_parents = NULL;
 
     INSERT IGNORE INTO transaction_signature (transaction_id, shard_id, address_base, `signature`, `status`,
                                               create_date, signer_data)
