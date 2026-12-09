@@ -214,3 +214,16 @@ test('getAddress reads an address with every attribute, and none for an address 
     assert.deepStrictEqual(answers[1].address_attribute, {key_public: second.key});
     assert.strictEqual(answers[2], undefined);
 });
+
+test('activateAndGetNextAddress makes the wallet\'s first inactive address active, and refuses when none is left', async() => {
+    const after = await equal('keychain', 'selfTestRowsAfter', [first.base, second.base], null, [
+        ['addAddress', [...addArgs(second, 4, {key_public: second.key}, 1), 0]],
+        ['addAddress', [...addArgs(first, 2, {key_public: first.key}), 0]],
+        ['activateAndGetNextAddress', [WALLET]],
+        ['activateAndGetNextAddress', [WALLET]],
+        ['activateAndGetNextAddress', [WALLET]]
+    ]);
+    assert.deepStrictEqual(after.answers.slice(2).map(answer => answer.failed || answer.address_base), [first.base, second.base, true]);
+    assert.deepStrictEqual(after.rows.keychain.map(row => row.status), [1, 1]);
+    assert.deepStrictEqual(after.rows.keychain_address.map(row => row.status), [1, 1]);
+});

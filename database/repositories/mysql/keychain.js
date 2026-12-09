@@ -84,4 +84,16 @@ export default class KeychainMysql extends Keychain {
                                     WHERE ka.address = ?`, [address])
                    .then(rows => this._processAddress(rows));
     }
+
+    activateAndGetNextAddress(walletId) {
+        return this.database.call('keychain_activate_and_get_next_address', [walletId])
+                   .then(([rows]) => {
+                       const nextAddress = this._processAddressList(rows || [])[0];
+                       if (!nextAddress) {
+                           return Promise.reject();
+                       }
+                       nextAddress.status = 1;
+                       return nextAddress;
+                   });
+    }
 }
