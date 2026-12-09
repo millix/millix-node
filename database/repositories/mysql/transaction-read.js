@@ -884,6 +884,41 @@ export default Base => class TransactionReadMysql extends Base {
         return this.database.query('SELECT COUNT(*) AS count FROM transaction_output').then(([row]) => amountOf(row.count));
     }
 
+    // an output, by its key
+    getOutput(outputTransactionID, outputPosition) {
+        return this.database.query(
+            `SELECT ${OUTPUT_COLUMNS.join(', ')} FROM transaction_output WHERE transaction_id = ? AND output_position = ?`,
+            [outputTransactionID, outputPosition]
+        ).then(([row]) => row);
+    }
+
+    // the date of the first child (in key order, as SQLite reads them) of a
+    // transaction without an unbound signer; the children by
+    // transaction_parent's key, each by its key
+    getTransactionParentDate(transactionID) {
+        return this.database.query(
+            'SELECT `transaction`.transaction_date FROM transaction_parent ' +
+            'INNER JOIN `transaction` ON transaction_parent.transaction_id_child = `transaction`.transaction_id ' +
+            'WHERE transaction_parent.transaction_id_parent = ? ' +
+            'AND NOT EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = `transaction`.transaction_id AND s.status = ?) ' +
+            'ORDER BY transaction_parent.transaction_id_child LIMIT 1',
+            [transactionID, UNBOUND_SIGNER_STATUS]
+        ).then(([row]) => row ? row.transaction_date : null);
+    }
+
+    // a transaction, in a shard when one is given, its date as a Date; by
+    // its key
+    getTransaction(transactionID, shardID) {
+        const filter = whereOf({transaction_id: transactionID, shard_id: shardID});
+        return this.database.query(`SELECT * FROM \`transaction\`${filter.sql}`, filter.parameters)
+                   .then(([row]) => {
+                       if (row) {
+                           row.transaction_date = new Date(row.transaction_date * 1000);
+                       }
+                       return row;
+                   });
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

@@ -645,3 +645,28 @@ test('getOutputsCount', async(t) => {
     t.diagnostic(`outputs: ${main} in shard zero, ${shard} in the ledger's shard`);
     assert.ok(main > 0);
 });
+
+test('getOutput', async(t) => {
+    const [transactionID] = await spentIn();
+    const output = await equal(SHARD_ZERO, 'getOutput', transactionID, 0);
+    t.diagnostic(`output 0 of ${transactionID}: ${output.amount}`);
+    assert.ok(output && !('row_cursor' in output));
+    assert.strictEqual(await equal(SHARD_ZERO, 'getOutput', 'no-such-transaction', 0), undefined);
+});
+
+test('getTransactionParentDate', async(t) => {
+    const parent = await sqliteGet(made.sqlite.main, 'SELECT transaction_id_parent FROM transaction_parent GROUP BY transaction_id_parent ORDER BY COUNT(*) DESC, transaction_id_parent LIMIT 1');
+    const date   = await equal(SHARD_ZERO, 'getTransactionParentDate', parent.transaction_id_parent);
+    t.diagnostic(`first child of ${parent.transaction_id_parent} dated ${date}`);
+    assert.ok(date > 0);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionParentDate', 'no-such-transaction'), null);
+});
+
+test('getTransaction', async(t) => {
+    const [transactionID] = await spentIn();
+    const transaction = await equal(SHARD_ZERO, 'getTransaction', transactionID);
+    const inShard     = await equal(SHARD_ZERO, 'getTransaction', transactionID, transaction.shard_id);
+    t.diagnostic(`${transactionID} dated ${transaction.transaction_date.toISOString()} in ${transaction.shard_id}`);
+    assert.deepStrictEqual(inShard, transaction);
+    assert.strictEqual(await equal(SHARD_ZERO, 'getTransaction', transactionID, 'no-such-shard'), undefined);
+});
