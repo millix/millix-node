@@ -159,6 +159,18 @@ function storedRows(rowsOf, shardZero) {
 }
 
 /**
+ * resolves once the SQLite pool has no job queued or running: develop's
+ * resetTransaction and deleteTransactions send their statements to different
+ * workers (pool.serialize does nothing) and resolve on the last one, so a
+ * read right after could run before the others land
+ */
+async function settled(database) {
+    while (database.workerList && (database.queue.length > 0 || database.workerList.some(worker => worker.job))) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+}
+
+/**
  * runs fn without its MySQL statements in MILLIX_SQL_LOG: the test's own
  * emptying, setting up and reading back are not the repository's statements
  * (scripts/mysql/explain-check.js checks only those)
@@ -394,6 +406,7 @@ before(async() => {
         finally {
             Date.now = clock;
         }
+        await settled(this.database);
         const rows = {};
         for (const table of tables) {
             rows[table] = await unlogged(() => rowsOf(this)(`SELECT * FROM \`${table}\``));
@@ -406,6 +419,7 @@ before(async() => {
     const calls = rowsOf => async function(list, tables) {
         for (const [method, args] of list) {
             await this[method](...args);
+            await settled(this.database);
         }
         const now  = Math.floor(Date.now() / 1000);
         const rows = {};
