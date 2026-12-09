@@ -94,3 +94,22 @@ test('getJobProcessor', async() => {
     await equal('job', 'jobTestAnswer', 'getJobProcessor', 'no_such_address');
     await equal('job', 'jobTestAfter', ['addJobProcessor', ['10.0.0.1', 10000, 'jobtest_user', 'jobtest_password']], ['getJobProcessor', ['10.0.0.1']]);
 });
+
+// ---- node-103 ----
+
+// a job as core/config/job.json gives one to the job engine
+const JOB = ['jobtest_job', 'jobtest_processor', 'jobtest_group', 'jobtest_type', '{"module":"peer","function":"jobtest"}', 1, {timeout: 0, run_always: 1, run_every: 60000, run_delay: 0, create_date: DATE}];
+
+test('getJobs', async() => {
+    await equal('job', 'getJobs');
+    await equal('job', 'jobTestAfter', ['addJob', JOB], ['getJobs', []]);
+});
+
+test('getJob', async() => {
+    await equal('job', 'jobTestAnswer', 'getJob', 'no_such_job');
+    await equal('job', 'jobTestAfter', ['addJob', JOB], ['getJob', ['jobtest_job']]);
+});
+
+test('addJob', async() => {
+    await sameAfter('job', 'addJob', JOB, ['job']);
+});

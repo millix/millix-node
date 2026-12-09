@@ -99,4 +99,33 @@ export default class JobMysql extends Job {
         return this.database.query('SELECT * FROM job_processor WHERE ip_address = ? LIMIT 1', [ipAddress])
                    .then(rows => rows[0] ? rows[0] : Promise.reject());
     }
+
+    // every job: answers none on an error, as on SQLite
+    getJobs() {
+        return this.database.query('SELECT * FROM job')
+                   .then(rows => rows || [], () => []);
+    }
+
+    // reads by the unique key job_name; refuses, with nothing, when there is
+    // no such job, as on SQLite
+    getJob(name) {
+        return this.database.query('SELECT * FROM job WHERE job_name = ?', [name])
+                   .then(rows => rows[0] ? rows[0] : Promise.reject());
+    }
+
+    addJob(name, processorID, groupID, typeID, payload, priority, options) {
+        const keys   = _.keys(options);
+        const values = _.values(options);
+        return this.database.query('INSERT INTO job (job_id, job_name, processor_id, job_group_id, job_type_id, job_payload, priority' + keys.map(key => ',' + column(key)).join('') + ') VALUES (?,?,?,?,?,?,?' + ',?'.repeat(values.length) + ')',
+            [
+                Database.generateID(20),
+                name,
+                processorID,
+                groupID,
+                typeID,
+                payload,
+                priority
+            ].concat(values))
+                   .then(() => undefined);
+    }
 }
