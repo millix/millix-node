@@ -194,3 +194,39 @@ test('WALLET_SUMMARY: get_wallet_summary', async(t) => {
     const none = await equal(SHARD_ZERO, 'getWalletSummary', 'no-such-wallet');
     assert.strictEqual(none.transaction_count, 0);
 });
+
+test('paymentReceivedQuery: list_payment_received', async(t) => {
+    const key   = made.ledger.busyWallet;
+    const page  = await equal(SHARD_ZERO, 'listPaymentReceived', {key}, 20);
+    const older = await equal(SHARD_ZERO, 'listPaymentReceived', {key, createDateEnd: createMiddle}, 20);
+    const total = await equal(SHARD_ZERO, 'getPaymentReceivedTotal', {key});
+    const other = await equal('transaction', 'getPaymentReceivedTotal', {key});
+    t.diagnostic(`busy wallet: ${total.transaction_output_count} payments received, ${total.amount_total} in all; ${page.length} on the first page, ${older.length} before the middle; the ledger's shard ${other.transaction_output_count}`);
+    assert.ok(page.length === 20 && older.length > 0 && Number(total.transaction_output_count) > 20);
+    assert.ok(page.every(row => row.address_key_identifier_sender && row.address_key_identifier_sender !== key && row.sender_count > 0));
+    assert.strictEqual(Number((await equal(SHARD_ZERO, 'getPaymentReceivedTotal', {key: 'no-such-wallet'})).transaction_output_count), 0);
+});
+
+test('sentRawQuery: list_transaction_output_attribute_sent', async(t) => {
+    const key  = made.ledger.busyWallet;
+    // data on transactions the busy wallet sent, and whom the first one paid
+    const sent = (await sqliteAll(made.sqlite.main,
+        'SELECT DISTINCT i.transaction_id FROM transaction_input i WHERE i.address_key_identifier = ? ORDER BY i.transaction_id LIMIT 6', [key])).map(row => row.transaction_id);
+    const paid = (await sqliteGet(made.sqlite.main,
+        'SELECT address_key_identifier AS k FROM transaction_output WHERE transaction_id = ? AND address_key_identifier <> ? AND output_position >= 0 LIMIT 1', [sent[0], key])).k;
+    const plants = sent.map((id, n) => [PLANT, [id, n === 5 ? 'planted0000000000000' : METADATA, 'shard', `{"file_list":[],"n":${n}}`]]);
+    const order  = parseListOrder(ledgerRead.SENT_ORDER.columns, ledgerRead.SENT_ORDER.tail, 'create_date desc');
+    const byDate = parseListOrder(ledgerRead.SENT_ORDER.columns, ledgerRead.SENT_ORDER.tail, 'transaction_date asc');
+    const raw    = (query, filter, o = order, limit = 20) => equal(SHARD_ZERO, 'selfTestPlantThen', plants, 'listSentRaw', query, filter, o, limit);
+    const all    = await raw({}, {key});
+    const ids    = await raw({}, {key, idsOnly: true}, byDate);
+    const to     = await raw({}, {key, counterparty: paid});
+    const other  = await raw({}, {key, attributeTypeID: 'planted0000000000000'});
+    const stable = await raw({p0: 0, p3: 1, p8: 1}, {key}, byDate, 3);
+    t.diagnostic(`busy wallet sent with data: ${all.length}; ids only ${ids.length}; to ${paid} ${to.length}; of the other type ${other.length}; stable and valid, first 3: ${stable.length}`);
+    assert.strictEqual(all.length, 5);
+    assert.ok(all.every(row => row.attribute_value) && ids.every(row => row.attribute_value === undefined));
+    assert.ok(to.length >= 1 && to.length <= 5);
+    assert.strictEqual(other.length, 1);
+    assert.strictEqual((await equal(SHARD_ZERO, 'listSentRaw', {}, {key}, order, 20)).length, 0);
+});
