@@ -18,9 +18,12 @@ const FIRST_INPUT = transactionID => `LEFT JOIN LATERAL (SELECT i.address, i.add
  * (optionally one address of it), each with its transaction's dates, its
  * first input's address and key identifier and the data the transaction
  * carries as stored (null when none). invalid transactions are left out.
- * The outputs are read by index transaction_output_paid
- * (address_key_identifier, address, output_position); each one's
- * transaction, data and first input by their primary keys. {columns}, ORDER BY and LIMIT are the page code's.
+ * The outputs are read from index transaction_output_paid alone
+ * (address_key_identifier, address, output_position and the columns read);
+ * each one's transaction (a LATERAL join kept apart by its LIMIT 1: the
+ * outputs are read first, also for a wallet in nearly every transaction,
+ * where the optimizer would read every transaction instead), data and
+ * first input by their primary keys. {columns}, ORDER BY and LIMIT are the page code's.
  */
 export function outputPaidQuery({key, address, dateBegin, createDateBegin, contains, includeFee = true, attributeTypeID = METADATA_ATTRIBUTE_TYPE_ID}) {
     // in the order the ? stand in the statement: the data's type (in the
@@ -51,7 +54,8 @@ export function outputPaidQuery({key, address, dateBegin, createDateBegin, conta
                 t.transaction_date, t.create_date AS transaction_create_date,
                 s.address AS address_sender, s.address_key_identifier AS address_key_identifier_sender,
                 a.\`value\` AS attribute_value
-            FROM transaction_output o JOIN \`transaction\` t ON t.transaction_id = o.transaction_id
+            FROM transaction_output o
+            JOIN LATERAL (SELECT tx.transaction_date, tx.create_date, tx.status FROM \`transaction\` tx WHERE tx.transaction_id = o.transaction_id LIMIT 1) t ON TRUE
             LEFT JOIN transaction_output_attribute a ON a.transaction_id = o.transaction_id AND a.attribute_type_id = ?
             ${FIRST_INPUT('o.transaction_id')}
             WHERE ${where.join(' AND ')}) AS paid`,
@@ -81,6 +85,41 @@ export function attributeWindowQuery({cursorBegin, cursorEnd, contains, attribut
             FROM transaction_output_attribute a JOIN \`transaction\` t ON t.transaction_id = a.transaction_id
             ${FIRST_INPUT('a.transaction_id')}
             WHERE ${where.join(' AND ')} ORDER BY a.row_cursor ${desc ? 'DESC' : 'ASC'} LIMIT ?`,
+        parameters
+    };
+}
+
+/**
+ * list_node_transaction_count, per shard: for the transactions dated from
+ * dateBegin (to dateEnd), how many each node made (node_id_origin) and
+ * proxied (node_id_proxy), its last transaction's date and the address its
+ * proxy fee (output -1) was paid to. The range is read once (the CTE), along
+ * index transaction_node_range (transaction_date, node_id_origin,
+ * node_id_proxy) alone, and counted twice; each proxied transaction's fee
+ * output by its primary key. total: the count of the range, from the same
+ * index. Each date's ? stands once in each statement, so both take the same
+ * parameters.
+ */
+export function nodeTransactionCountQuery({dateBegin, dateEnd}) {
+    const parameters = [dateBegin];
+    let range        = 't.transaction_date >= ?';
+    if (dateEnd !== undefined && dateEnd !== null) {
+        parameters.push(dateEnd);
+        range += ' AND t.transaction_date <= ?';
+    }
+    return {
+        sql  : `WITH in_range AS (
+                SELECT t.transaction_id, t.transaction_date, t.node_id_origin, t.node_id_proxy FROM \`transaction\` t WHERE ${range}
+            )
+            SELECT node_id, SUM(made) AS transaction_made_count, SUM(proxied) AS transaction_proxied_count, MAX(\`last\`) AS transaction_date_last, MAX(fee_address) AS proxy_fee_address
+            FROM (SELECT r.node_id_origin AS node_id, COUNT(*) AS made, 0 AS proxied, MAX(r.transaction_date) AS \`last\`, NULL AS fee_address
+                    FROM in_range r GROUP BY r.node_id_origin
+                  UNION ALL
+                  SELECT r.node_id_proxy, 0, COUNT(*), MAX(r.transaction_date),
+                    MAX((SELECT o.address FROM transaction_output o WHERE o.transaction_id = r.transaction_id AND o.output_position = -1))
+                    FROM in_range r WHERE r.node_id_proxy IS NOT NULL GROUP BY r.node_id_proxy) AS node_count
+            WHERE node_id IS NOT NULL GROUP BY node_id`,
+        total: `SELECT COUNT(*) AS transaction_count FROM \`transaction\` t WHERE ${range}`,
         parameters
     };
 }

@@ -142,3 +142,22 @@ test('attributeWindowQuery: list_transaction_output_attribute_window', async(t) 
     assert.strictEqual(other.length, 1);
     assert.strictEqual((await equal('transaction', 'listAttributeWindow', {cursorBegin: 0, cursorEnd: 100, limit: 10})).length, 0);
 });
+
+test('nodeTransactionCountQuery: list_node_transaction_count', async(t) => {
+    const dates = await sqliteGet(made.sqlite.main, 'SELECT MIN(transaction_date) AS first, MAX(transaction_date) AS last FROM `transaction`');
+    const third = Math.floor((dates.last - dates.first) / 3);
+    for (const shard of [SHARD_ZERO, 'transaction']) {
+        const name  = typeof shard === 'string' ? 'the ledger\'s shard' : 'shard zero';
+        const all   = await equal(shard, 'listNodeTransactionCount', {dateBegin: dates.first});
+        const late  = await equal(shard, 'listNodeTransactionCount', {dateBegin: dates.last - third});
+        const mid   = await equal(shard, 'listNodeTransactionCount', {dateBegin: dates.first + third, dateEnd: dates.last - third});
+        const count = await equal(shard, 'countTransactionInRange', {dateBegin: dates.first + third, dateEnd: dates.last - third});
+        const lateN = await equal(shard, 'countTransactionInRange', {dateBegin: dates.last - third});
+        t.diagnostic(`${name}: ${all.length} nodes in all, ${late.length} late, ${mid.length} in the middle third; ${count} transactions in it, ${lateN} late`);
+        if (shard === SHARD_ZERO) {
+            assert.ok(all.length > 0 && count > 0 && lateN > 0);
+            assert.ok(all.some(row => row.transaction_proxied_count > 0 && row.proxy_fee_address));
+        }
+    }
+    assert.deepStrictEqual(await equal(SHARD_ZERO, 'listNodeTransactionCount', {dateBegin: 4102444800}), []);
+});
