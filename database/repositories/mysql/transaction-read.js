@@ -1057,6 +1057,24 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // a page of the spend queue after a cursor up to its end: outputs by
+    // _readOutputSpendQueuePage; inputs with the source transaction they
+    // name when it is not held; in row_cursor order, by row_cursor's own
+    // index, each transaction by its key
+    getSpendQueuePage(source, after, end, limit) {
+        const range      = after ? 'o.row_cursor > ? AND o.row_cursor <= ?' : 'o.row_cursor <= ?';
+        const parameters = after ? [after.cursor, end.cursor] : [end.cursor];
+        if (source !== 'inputs') {
+            return this._readOutputSpendQueuePage('', range, 'o.row_cursor', parameters, limit);
+        }
+        return this.database.query(
+            'SELECT o.row_cursor AS `cursor`, ' +
+            'CASE WHEN NOT EXISTS (SELECT 1 FROM `transaction` AS t WHERE t.transaction_id = o.output_transaction_id) THEN o.output_transaction_id END AS missing_transaction_id ' +
+            `FROM transaction_input AS o WHERE ${range} ORDER BY o.row_cursor LIMIT ?`,
+            [...parameters, Number(limit)]
+        );
+    }
+
     // index transaction_output_unspent_by_wallet
     getAllWalletBalance(stable) {
         return this._allBalance('address_key_identifier', stable);

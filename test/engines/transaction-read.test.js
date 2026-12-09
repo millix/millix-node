@@ -779,3 +779,17 @@ test('_readOutputSpendQueuePage', async(t) => {
         delete TransactionMysql.prototype.selfTestOutputPage;
     }
 });
+
+test('getSpendQueuePage', async(t) => {
+    // as wallet-sync reads it: from the start, then after a cursor, of the
+    // inputs and of the outputs
+    const inputsEnd  = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'inputs');
+    const outputsEnd = await equal(SHARD_ZERO, 'getSpendQueueEnd', 'outputs');
+    const inputs     = await equal(SHARD_ZERO, 'getSpendQueuePage', 'inputs', undefined, inputsEnd, 50);
+    const later      = await equal(SHARD_ZERO, 'getSpendQueuePage', 'inputs', inputs[inputs.length - 1], inputsEnd, 50);
+    const outputs    = await equal(SHARD_ZERO, 'getSpendQueuePage', 'outputs', undefined, outputsEnd, 50);
+    const after      = await equal(SHARD_ZERO, 'getSpendQueuePage', 'outputs', outputs[outputs.length - 1], outputsEnd, 50);
+    t.diagnostic(`inputs: ${inputs.length} then ${later.length} (${inputs.concat(later).filter(row => row.missing_transaction_id).length} naming a missing source); outputs: ${outputs.length} then ${after.length}`);
+    assert.ok(inputs.length === 50 && later.length > 0 && outputs.length === 50 && after.length > 0);
+    assert.ok(later[0].cursor > inputs[49].cursor && after[0].cursor > outputs[49].cursor);
+});
