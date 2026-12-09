@@ -87,4 +87,22 @@ export default class CloudPassMysql extends CloudPass {
             receipt.sequence
         ]).then(() => undefined);
     }
+
+    /**
+     * the certificates whose latest receipt is not yet reported: the
+     * comparison is written as idx_cloud_vpn_certificate_unreported's
+     * expression, so only those rows are read
+     */
+    listUnreportedVPNCertificate() {
+        return this.database.query('SELECT * FROM cloud_vpn_certificate WHERE (receipt_sequence > reported_sequence) = 1', [])
+                   .then(rows => rows.map(row => this._parseVPNCertificate(row)));
+    }
+
+    // the reported sequence moves forward only (by the primary key)
+    updateVPNCertificateReported(certificateID, reportedSequence) {
+        return this.database.query('UPDATE cloud_vpn_certificate SET reported_sequence = GREATEST(reported_sequence, ?) WHERE certificate_id = ?', [
+            reportedSequence,
+            certificateID
+        ]).then(() => undefined);
+    }
 }

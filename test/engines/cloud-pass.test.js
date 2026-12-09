@@ -128,3 +128,23 @@ test('updateVPNCertificateReceipt keeps a receipt that moves forward only', asyn
     const row = rows.cloud_vpn_certificate.find(stored => stored.certificate_id === certID(1));
     assert.deepStrictEqual([row.receipt_sequence, row.receipt_total_bytes, row.receipt_signature], [2, 500, 'signature2']);
 });
+
+test('listUnreportedVPNCertificate answers the same', async() => {
+    const answers = await equal('cloud_pass', 'seededSteps',
+        ['listUnreportedVPNCertificate'],
+        ['updateVPNCertificateReceipt', certID(1), receipt(3, 300), 'signature3'],
+        ['updateVPNCertificateReceipt', certID(2), receipt(2, 200), 'signature2'],
+        ['updateVPNCertificateReported', certID(2), 2],
+        ['listUnreportedVPNCertificate']);
+    assert.deepStrictEqual([answers[0], answers[4].map(row => row.certificate_id)], [[], [certID(1)]]);
+});
+
+test('updateVPNCertificateReported moves the reported sequence forward only', async() => {
+    const rows = await sameAfter('cloud_pass', 'seededSteps', [
+        ['updateVPNCertificateReceipt', certID(1), receipt(5, 500), 'signature5'],
+        ['updateVPNCertificateReported', certID(1), 4],
+        ['updateVPNCertificateReported', certID(1), 2],
+        ['updateVPNCertificateReported', certID(9), 1]
+    ], ['cloud_vpn_certificate']);
+    assert.strictEqual(rows.cloud_vpn_certificate.find(row => row.certificate_id === certID(1)).reported_sequence, 4);
+});
