@@ -234,6 +234,102 @@ describe('the wallet\'s send', () => {
         assert.equal(signed.outputFee.amount, 1000);
     });
 
+    // a wallet of many small outputs: listFreeOutputPage over a list sorted
+    // once, each page found by a binary search, and how many outputs were read
+    const sendMany = (free, amount) => {
+        const ascending  = free.slice().sort(compareOutput);
+        const read       = {count: 0};
+        const firstAfter = (order, list, after) => {
+            let low  = 0;
+            let high = list.length;
+            while (low < high) {
+                const middle = (low + high) >> 1;
+                if (order(list[middle], after) > 0) {
+                    high = middle;
+                }
+                else {
+                    low = middle + 1;
+                }
+            }
+            return low;
+        };
+        let descending;
+        restore = stubRepositories({
+            transaction: {
+                listFreeOutputPage: (key, {descending: down, after, limit}) => {
+                    const list  = down ? (descending = descending || ascending.slice().reverse()) : ascending;
+                    const order = down ? (a, b) => compareOutput(b, a) : compareOutput;
+                    const start = after ? firstAfter(order, list, after) : 0;
+                    const page  = list.slice(start, start + limit);
+                    read.count += page.length;
+                    return Promise.resolve(page);
+                }
+            }
+        });
+        return wallet.addTransaction([
+            {
+                address_base          : '1Payee',
+                address_version       : '0a0',
+                address_key_identifier: '1Payee',
+                amount
+            }
+        ], {
+            fee_type: 'transaction_fee_default',
+            amount  : 1000
+        }).then(() => read, e => Promise.reject({
+            ...e,
+            read
+        }));
+    };
+
+    test('400,000 small outputs: a payment their 128 smallest cannot cover goes in one transaction, without aggregating', async() => {
+        // 399,872 of 1,000 and 128 of 20,000: the 128 smallest hold 128,000,
+        // the payment and its fee 1,001,000. 51 outputs pay it, 50 of 20,000
+        // and one of 1,000 exactly
+        const free = [];
+        for (let i = 0; i < 400000; i++) {
+            free.push(freeOutput(i < 128 ? 20000 : 1000, i));
+        }
+        const read = await sendMany(free, 1000000);
+        assert.equal(signed.srcInputs.length, 51);
+        assert.ok(signed.srcInputs.length <= config.TRANSACTION_INPUT_MAX);
+        assert.equal(_.sum(signed.srcInputs.map(i => i.amount)), 1001000);
+        assert.deepEqual(_.countBy(signed.srcInputs.map(i => i.amount)), {
+            1000 : 1,
+            20000: 50
+        });
+        assert.equal(signed.dstOutputs.length, 1, 'no change output');
+        assert.equal(signed.outputFee.amount, 1000);
+        // only the outputs the choice is made from are read, not 400,000
+        assert.ok(read.count < 2000, `read ${read.count}`);
+    });
+
+    test('400,000 small outputs: a payment of millions spends one large output', async() => {
+        // 399,990 of 1,000 and 10 of 5,000,000: 2,000,000 and its fee from one
+        const free = [];
+        for (let i = 0; i < 400000; i++) {
+            free.push(freeOutput(i < 10 ? 5000000 : 1000, i));
+        }
+        await sendMany(free, 2000000);
+        assert.deepEqual(signed.srcInputs.map(i => i.amount), [5000000]);
+        assert.equal(signed.dstOutputs[1].amount, 2999000);
+        assert.equal(signed.outputFee.amount, 1000);
+    });
+
+    test('400,000 small outputs: a payment no 128 of them cover is refused, with the most one transaction can send', async() => {
+        // 400,000 of 1,000 hold 400,000,000, but 128 of them only 128,000
+        const free = [];
+        for (let i = 0; i < 400000; i++) {
+            free.push(freeOutput(1000, i));
+        }
+        await assert.rejects(sendMany(free, 200000), e => {
+            assert.equal(e.error, 'transaction_input_max_error');
+            assert.equal(e.data.amount_max, config.TRANSACTION_INPUT_MAX * 1000);
+            return true;
+        });
+        assert.equal(signed, null, 'nothing signed');
+    });
+
     test('outputs the caller names are spent as before: smallest first until covered, change kept whatever its size', async() => {
         const named = [3000, 50300, 2000].map(freeOutput);
         await send([], 2000, named);
