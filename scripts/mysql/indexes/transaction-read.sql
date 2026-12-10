@@ -9,11 +9,12 @@
 CREATE INDEX transaction_output_fee_range ON transaction_output (output_position, amount);
 
 -- getWalletBalance: one wallet's unspent, not double spent outputs, stable or
--- pending; getWalletUnstableTransactions, countWalletUnstableTransactions,
+-- pending, summed and filtered (NFT, bridge) from the index alone, with only
+-- each output's transaction read by its key; getWalletUnstableTransactions, countWalletUnstableTransactions,
 -- getTransactionByAddressKeyIdentifier: one wallet's outputs and their
 -- transactions (status and shard_id make it enough on its own, also for a
 -- wallet holding a large share of the outputs)
-CREATE INDEX transaction_output_wallet_balance ON transaction_output (address_key_identifier, is_stable, is_spent, is_double_spend, status, shard_id);
+CREATE INDEX transaction_output_wallet_balance ON transaction_output (address_key_identifier, is_stable, is_spent, is_double_spend, status, shard_id, amount, address);
 
 -- getAddressBalance: one address's unspent, not double spent outputs, stable
 -- or pending; getTransactionByOutputAddress: the transactions paying the

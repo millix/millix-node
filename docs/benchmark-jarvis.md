@@ -76,3 +76,58 @@ one digest per method; "same answers" says the two digests are equal.
 - Both engines gave the same answers for every method.
 - The p95 of balance and unspent comes from the few picked wallets that hold most of the ledger's outputs. Each of
   their calls reads hundreds of thousands of outputs, on both engines.
+
+## The wallet-balance index with amount and address (Dec 10)
+`transaction_output_wallet_balance` is now (address_key_identifier, is_stable, is_spent, is_double_spend, status,
+shard_id, amount, address).
+- getWalletBalance sums and filters (the NFT and bridge exclusions) from the index alone. Only each output's
+  transaction is read, by its key.
+- getFreeOutput still reads each output's row, because it answers every column of the output.
+
+On the copy, the index was rebuilt in one ALTER (DROP INDEX and ADD INDEX, ALGORITHM=INPLACE, LOCK=NONE). The shard's
+65.2 M outputs took 1,511 s (25 m), and the index grew from 11,045 MB (706,880 pages) to 16,971 MB (1,086,144 pages).
+The main database's took 0 s.
+
+An existing MySQL node gets the same rebuild on its next start. When an index the scripts name is already there with
+other columns, Database.loadMysqlScripts makes it again in that one ALTER. A second start sends no ALTER
+(test/engines/index-rebuild.test.js).
+
+With the wider index, the optimizer read getFreeOutput by transaction_output_wallet_cursor for a busy wallet: all of the
+wallet's outputs (841,740 for one), each by its row. getFreeOutput now names its index with FORCE INDEX, as
+getWalletBalance does. The other reads that take transaction_output_wallet_cursor (the two counts by wallet and
+listWalletLeafTransactions) read that index alone. It is the smaller one (7,468 MB), so they stay as they are.
+
+Before this run the copy was put back to its imported state: the 220 fixture transactions an earlier MySQL run had
+stored, and their 49 address rows, were removed. Every row count again equals the import. The picks and settings are
+the same as above.
+
+| method | MySQL before p50 / p95 / max | MySQL after p50 / p95 / max | same answers |
+|---|---|---|---|
+| transaction | 1.14 / 1.51 / 1.78 ms | 1.06 / 1.36 / 1.63 ms | yes |
+| balance | 14.98 / 29,251.86 / 30,673.05 ms | 4.13 / 1,058.24 / 1,170.07 ms | yes |
+| unspent | 20.72 / 16,081.29 / 27,107.49 ms | 17.65 / 62,528.16 / 80,963.83 ms | yes |
+| list_first | 0.63 / 1.6 / 5.07 ms | 0.65 / 0.7 / 0.74 ms | yes |
+| list_deep | 19.61 / 22.6 / 25.18 ms | 23.7 / 27.21 / 34.57 ms | yes |
+| address | 0.34 / 0.42 / 0.57 ms | 0.33 / 0.42 / 0.65 ms | yes |
+| store | 14.49 / 34.79 / 87.26 ms | 16.5 / 35.26 / 200.84 ms | yes |
+
+- Balance and unspent are from the run with getFreeOutput's FORCE INDEX. Without it, unspent was 24.51 / 73,915.02 /
+  85,586.59 ms.
+- Every answer equals the earlier MySQL run's and the SQLite run's.
+
+Why unspent got slower: its cost is reading the outputs' rows from the disk, and before, balance had just read the same
+rows. The methods run in turn over the same wallets: balance's 220 calls, then unspent's. Before amount and address
+were in the index, balance read every unspent output's row, so unspent found those rows in the buffer pool (6 GB). Now
+balance reads no rows, and unspent reads them from the disk itself.
+
+One wallet with 123,199 unspent outputs, the benchmark MySQL restarted cold before each pair:
+
+| call | time | pages read from disk |
+|---|---|---|
+| unspent, cold | 46.6 s | 267,914 |
+| the same unspent again | 0.56 s | 0 |
+| the outputs' rows read first (what balance did before) | 29.3 s | 165,032 |
+| then unspent | 18.1 s | 73,341 |
+
+Balance followed by unspent costs about the same as before (about 47 s for this wallet). Balance alone is now about
+28 times faster at p95.

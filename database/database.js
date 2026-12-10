@@ -321,9 +321,49 @@ export class Database {
     }
 
     /**
+     * name, table, columns (as written) and uniqueness of a CREATE INDEX or
+     * ALTER TABLE ... ADD INDEX/KEY statement; undefined for any other
+     */
+    static mysqlIndexOf(statement) {
+        const create = /^CREATE\s+(UNIQUE\s+)?INDEX\s+`?(\w+)`?\s+ON\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement);
+        const add    = /^ALTER\s+TABLE\s+`?(\w+)`?\s+ADD\s+(UNIQUE\s+)?(?:INDEX|KEY)\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement);
+        const [unique, name, table, columns] = create ? [create[1], create[2], create[3], create[4]] : add ? [add[2], add[3], add[1], add[4]] : [];
+        return name && {
+            name,
+            table,
+            unique     : !!unique,
+            columns,
+            columnNames: columns.split(',').map(column => column.trim().replace(/`/g, '').split(/[\s(]/)[0])
+        };
+    }
+
+    /**
+     * an index the script names that is already there with other columns
+     * (made by an earlier version of the script) is made again as the script
+     * now has it, in one ALTER: dropped and added in place, the table kept
+     * open for reads and writes while it is built
+     */
+    static async rebuildMysqlIndexIfChanged(pool, statement) {
+        const index = Database.mysqlIndexOf(statement);
+        if (!index) {
+            return;
+        }
+        const rows     = await pool.query('SELECT column_name AS `column` FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND index_name = ? ORDER BY seq_in_index', [pool.databaseName, index.table, index.name]);
+        const existing = rows.map(row => row.column);
+        if (existing.join(',') === index.columnNames.join(',')) {
+            return;
+        }
+        const start = Date.now();
+        console.log(`[database] ${pool.databaseName}.${index.table}: index ${index.name} (${existing.join(', ')}) made again as (${index.columnNames.join(', ')})`);
+        await pool.query(`ALTER TABLE \`${index.table}\` DROP INDEX \`${index.name}\`, ADD ${index.unique ? 'UNIQUE ' : ''}INDEX \`${index.name}\` (${index.columns}), ALGORITHM=INPLACE, LOCK=NONE`);
+        console.log(`[database] ${pool.databaseName}.${index.table}: index ${index.name} made in ${Math.round((Date.now() - start) / 1000)} s`);
+    }
+
+    /**
      * runs each script into the pool's database. every script can run again
      * on every start: tables are made if absent, rows inserted if absent, a
-     * procedure is dropped and made again, an index already there is kept.
+     * procedure is dropped and made again, an index already there is kept,
+     * or made again when the script now gives it other columns.
      * a script not there yet is skipped (the lanes add them).
      */
     static async loadMysqlScripts(pool, scriptList) {
@@ -343,6 +383,7 @@ export class Database {
                     if (err.code !== 'ER_DUP_KEYNAME') {
                         throw new Error(`[database] ${scriptFile}: ${err.message}`);
                     }
+                    await Database.rebuildMysqlIndexIfChanged(pool, statement);
                 }
             }
         }
