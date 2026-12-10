@@ -45,7 +45,7 @@ const SMALL_TABLES     = table => ['config', 'api', 'schema_information'].includ
 const READ_STATEMENT   = /^\s*(\(\s*)*(SELECT|UPDATE|DELETE|WITH)\b/i;
 const INDEX_DIR        = path.join(__dirname, 'indexes');
 // as database/database.js MYSQL_SHARD_SCRIPTS and MYSQL_JOB_ENGINE_SCRIPTS place them
-const SHARD_INDEXES    = ['transaction-write.sql', 'transaction-read.sql', 'wallet-reads.sql'];
+const SHARD_INDEXES    = ['transaction-write.sql', 'transaction-read.sql', 'wallet-reads.sql', 'cloud-sync.sql'];
 const JOB_INDEXES      = ['job.sql'];
 const INDEX_STATEMENT  = /^\s*(CREATE\s+(UNIQUE\s+)?INDEX\b|ALTER\s+TABLE\s+\S+\s+ADD\s+(UNIQUE\s+)?(INDEX|KEY)\b)/i;
 const ER_DUP_KEYNAME   = 1061;

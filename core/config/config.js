@@ -893,8 +893,15 @@ export const CLOUD_OFFER_SERVICE_LIST                          = [
     'vpn_exit',
     'storage_host',
     'broker',
-    'vpn_forward'
+    'vpn_forward',
+    'ledger_sync'
 ];
+// cloud sync (ledger_sync offers): a node pays a host CLOUD_SYNC_PRICE once
+// and copies every hibernated transaction of the host's shard, a page of at
+// most CLOUD_SYNC_PAGE_LIMIT_MAX transactions at a time
+export const CLOUD_SYNC_PRICE                                  = 100000000;
+export const CLOUD_SYNC_PAGE_LIMIT_MAX                         = 500;
+export const CLOUD_SYNC_RESPONSE_SIZE_MAX                      = 16 * 1024 * 1024;
 export const CLOUD_OFFER_DURATION_MAX                          = 7 * 24 * 60 * 60;
 export const CLOUD_OFFER_CLOCK_SKEW_TOLERANCE                  = 60;
 export const CLOUD_OFFER_BROKER_MAX                            = 16;
@@ -1244,6 +1251,9 @@ export default {
     CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET,
     NODE_CONNECTION_PUBLIC_PERCENT,
     CLOUD_OFFER_SERVICE_LIST,
+    CLOUD_SYNC_PRICE,
+    CLOUD_SYNC_PAGE_LIMIT_MAX,
+    CLOUD_SYNC_RESPONSE_SIZE_MAX,
     CLOUD_OFFER_DURATION_MAX,
     CLOUD_OFFER_CLOCK_SKEW_TOLERANCE,
     CLOUD_OFFER_BROKER_MAX,

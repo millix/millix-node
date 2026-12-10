@@ -3422,6 +3422,16 @@ export default class Transaction {
             });
         });
     }
+
+    /**
+     * cloud sync: the ids of this shard's hibernated transactions (status
+     * 2) after the cursor (a transaction id; '' from the first), in id
+     * order, at most limit
+     */
+    listHibernatedTransactionID(cursor, limit) {
+        return new Promise((resolve, reject) => {
+            this.database.all('SELECT transaction_id FROM `transaction` WHERE status = 2 AND transaction_id > ? ORDER BY transaction_id LIMIT ?',
+                [cursor || '', limit], (err, rows) => err ? reject(err) : resolve(rows.map(row => row.transaction_id)));
+        });
+    }
 }
-
-

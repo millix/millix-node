@@ -38,11 +38,14 @@ const OFFER_KEY_LIST    = [
 // optional: escrow, the price of each portion of data for services paid
 // through an escrow (required for vpn_exit); broker, the terms of a broker
 // signed by the broker key (required for broker); storage, the terms of a
-// storage host (see STORAGE_KEY_LIST)
+// storage host (see STORAGE_KEY_LIST); sync, the terms of a cloud sync host
+// (required for ledger_sync): {address, the wallet address to pay, a full
+// address that is not an escrow address; price, CLOUD_SYNC_PRICE}
 const OFFER_OPTIONAL_KEY_LIST    = [
     'escrow',
     'broker',
-    'storage'
+    'storage',
+    'sync'
 ];
 const ENDPOINT_KEY_LIST          = [
     'node_prefix',
@@ -180,6 +183,11 @@ class CloudOffer {
                storage.rental_period_min <= config.CLOUD_STORAGE_RENTAL_PERIOD_MAX;
     }
 
+    _isValidSync(sync) {
+        return _.isPlainObject(sync) && _.isEqual(_.keys(sync).sort(), ['address', 'price']) &&
+               this._isWalletAddress(sync.address) && sync.price === config.CLOUD_SYNC_PRICE;
+    }
+
     /**
      * true for a storage_host offer without storage terms: it names the
      * node only and cannot be paid or used
@@ -283,6 +291,15 @@ class CloudOffer {
             return {
                 valid : false,
                 reason: 'offer_invalid_storage'
+            };
+        }
+
+        // a cloud sync offer carries its terms, and only it does
+        if ((offer.sync !== undefined || offer.service === 'ledger_sync') &&
+            (offer.service !== 'ledger_sync' || !this._isValidSync(offer.sync))) {
+            return {
+                valid : false,
+                reason: 'offer_invalid_sync'
             };
         }
 
@@ -455,6 +472,16 @@ class CloudOffer {
                                            // caller
                                            _.assign(endpoint, _.pick(storage, ['service_port']));
                                            body.storage = _.omit(storage, ['service_port']);
+                                       }
+                                       else if (service === 'ledger_sync') {
+                                           // paid to this wallet's own
+                                           // address; served by the node
+                                           // api (serve_cloud_sync)
+                                           const addressVersion = database.getRepository('address').getDefaultAddressVersion().version;
+                                           body.sync            = {
+                                               address: `${walletKey.address_key_identifier}${addressVersion}${walletKey.address_key_identifier}`,
+                                               price  : config.CLOUD_SYNC_PRICE
+                                           };
                                        }
                                        else if (service === 'broker') {
                                            endpoint.service_port = config.NODE_PORT_BROKER;
