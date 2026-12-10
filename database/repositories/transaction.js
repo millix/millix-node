@@ -2619,6 +2619,40 @@ export default class Transaction {
         });
     }
 
+    /**
+     * a page of getFreeOutput's outputs in order of amount, transaction id
+     * and output position (core/wallet/free-output.js), by
+     * idx_transaction_output_free_amount
+     * @param descending largest first
+     * @param after      the last output of the page before ({amount,
+     * transaction_id, output_position}), or none
+     * @param limit      the most outputs
+     */
+    listFreeOutputPage(addressKeyIdentifier, {descending = false, after = null, limit}) {
+        return new Promise((resolve, reject) => {
+            const now        = Math.floor(ntp.now().getTime() / 1000);
+            const direction  = descending ? 'DESC' : 'ASC';
+            const parameters = [
+                addressKeyIdentifier,
+                now
+            ];
+            let cursor       = '';
+            if (after) {
+                cursor = `AND (transaction_output.amount, transaction_output.transaction_id, transaction_output.output_position) ${descending ? '<' : '>'} (?, ?, ?) `;
+                parameters.push(after.amount, after.transaction_id, after.output_position);
+            }
+            parameters.push(Number(limit));
+            this.database.all('SELECT transaction_output.*, `transaction`.transaction_date FROM transaction_output ' +
+                              'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
+                              'WHERE transaction_output.address_key_identifier=? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 AND transaction_output.is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
+                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +
+                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%" ' +
+                              cursor +
+                              `ORDER BY transaction_output.amount ${direction}, transaction_output.transaction_id ${direction}, transaction_output.output_position ${direction} LIMIT ?`,
+                parameters, (err, rows) => err ? reject(err) : resolve(rows));
+        });
+    }
+
     countWalletFreeOutput(addressKeyIdentifier) {
         return new Promise((resolve) => {
             const now = Math.floor(ntp.now().getTime() / 1000);

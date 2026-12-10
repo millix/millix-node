@@ -11,6 +11,8 @@
 //        node --require ./test/setup.js benchmark/engines.js run --folder <copy> --picks picks.json --out <engine>.json
 //   3. the table of both:
 //        node --require ./test/setup.js benchmark/engines.js table sqlite.json mysql.json
+//   4. one wallet's free outputs, all of them or what a spend or an
+//      aggregation reads (see free below)
 //
 // Each method is called WARM_UP times, then CALLS times one call after
 // another, each call with the next picked argument; the CALLS are timed. The
@@ -293,6 +295,91 @@ async function run(argument) {
     say(`figures written to ${argument.out}`);
 }
 
+// ---- 4. one wallet's free outputs: every one (getFreeOutput), or only what a
+// spend or an aggregation reads (core/wallet/free-output.js) ----
+// One read per start, so the server can be restarted cold before each:
+//   node --require ./test/setup.js benchmark/engines.js free --folder <copy> --wallet <key> --read unspent|spend|aggregate [--amount <n>] [--check] --out <file.jsonl>
+// --check also reads every free output and says whether selectOutputs chooses
+// the same from both (spend). The wallet's spend cache and address
+// information are not applied: the copy has no unlocked wallet.
+
+async function free(argument) {
+    const folder = path.resolve(argument.folder) + path.sep;
+    if (config.DATABASE_ENGINE === 'mysql' && !process.env.MILLIX_DATABASE_NAME) {
+        throw new Error('on MySQL set MILLIX_DATABASE_NAME to the copy\'s database');
+    }
+    guardOpens(path.resolve(folder));
+    await refuseOutsidePaths(folder);
+    config.DATABASE_CONNECTION.FOLDER = folder;
+    const database = require('../database/database').default;
+    const {selectOutputs}                                           = require('../core/wallet/output-selection');
+    const {compareOutput, FreeOutputCursor, outputsForAggregation, outputsForSpend} = require('../core/wallet/free-output');
+    await database.initialize();
+    const key     = argument.wallet;
+    const counted = {rows: 0, pages: 0};
+    const open    = (descending, after = null, limit = undefined) => new FreeOutputCursor((descending, after, limit) => database.applyShards(id => database.getRepository('transaction', id).listFreeOutputPage(key, {
+        descending,
+        after,
+        limit
+    })).then(rows => {
+        counted.rows += rows.length;
+        counted.pages++;
+        return rows;
+    }), outputs => Promise.resolve(outputs), descending, after, limit);
+    const every   = () => database.applyShards(id => database.getRepository('transaction', id).getFreeOutput(key)).then(rows => rows || []);
+    const amount  = Number(argument.amount);
+    const reads   = {
+        unspent  : every,
+        spend    : () => outputsForSpend(open, amount, config.TRANSACTION_INPUT_MAX),
+        aggregate: () => outputsForAggregation(open, {
+            count       : config.WALLET_AGGREGATION_TRANSACTION_INPUT_COUNT,
+            countMin    : config.WALLET_AGGREGATION_AUTO_OUTPUT_MIN,
+            smallerFirst: config.WALLET_AGGREGATION_CONSUME_SMALLER_FIRST,
+            feeProxy    : config.TRANSACTION_FEE_PROXY,
+            feeDefault  : config.TRANSACTION_FEE_DEFAULT
+        })
+    };
+    if (!reads[argument.read]) {
+        throw new Error('--read unspent, spend or aggregate');
+    }
+    const begin   = process.hrtime.bigint();
+    const outputs = await reads[argument.read]();
+    const result  = {
+        engine : config.DATABASE_ENGINE,
+        date   : new Date().toISOString(),
+        wallet : key,
+        read   : argument.read,
+        amount : argument.read === 'spend' ? amount : undefined,
+        ms     : Math.round(Number(process.hrtime.bigint() - begin) / 1e4) / 100,
+        outputs: outputs.length,
+        rows   : argument.read === 'unspent' ? outputs.length : counted.rows,
+        pages  : argument.read === 'unspent' ? 1 : counted.pages
+    };
+    if (argument.check !== undefined && argument.read === 'spend') {
+        const choose = list => {
+            try {
+                const selection = selectOutputs(_.orderBy(list.slice().sort(compareOutput), ['amount'], ['asc']), amount, {
+                    inputMax : config.TRANSACTION_INPUT_MAX,
+                    changeMin: config.WALLET_TRANSACTION_CHANGE_MIN,
+                    tryMax   : config.WALLET_TRANSACTION_SELECTION_TRY_MAX
+                });
+                return JSON.stringify({...selection, output_list: selection.output_list.map(o => `${o.transaction_id}:${o.output_position}`)});
+            }
+            catch (error) {
+                return JSON.stringify(error);
+            }
+        };
+        const all          = await every();
+        result.free        = all.length;
+        result.same_choice = choose(outputs) === choose(all);
+        result.choice      = JSON.parse(choose(outputs));
+        result.choice.output_list && (result.choice.inputs = result.choice.output_list.length, delete result.choice.output_list);
+    }
+    say(`  ${result.read}${result.amount !== undefined ? ` ${result.amount}` : ''}: ${result.ms} ms, ${result.outputs} outputs handed over, ${result.rows} rows in ${result.pages} reads${result.same_choice !== undefined ? `, same choice as from all ${result.free}: ${result.same_choice ? 'yes' : 'NO'}` : ''}`);
+    fs.appendFileSync(argument.out, JSON.stringify(result) + '\n');
+    await database.close();
+}
+
 // ---- 3. the table ----
 
 function table(files) {
@@ -312,7 +399,7 @@ function table(files) {
 if (require.main === module) {
     const argument = readArguments(process.argv.slice(2));
     const command  = argument._[0];
-    const done     = command === 'pick' ? pick(argument) : command === 'run' ? run(argument) : command === 'table' ? Promise.resolve(table(argument._.slice(1))) : Promise.reject(new Error('usage: engines.js pick|run|table (see the head of the file)'));
+    const done     = command === 'pick' ? pick(argument) : command === 'run' ? run(argument) : command === 'free' ? free(argument) : command === 'table' ? Promise.resolve(table(argument._.slice(1))) : Promise.reject(new Error('usage: engines.js pick|run|free|table (see the head of the file)'));
     done.then(() => process.exit(0)).catch(error => {
         say('engines.js failed:', error && error.stack || error);
         process.exit(1);

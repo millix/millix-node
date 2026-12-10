@@ -817,6 +817,40 @@ export default Base => class TransactionReadMysql extends Base {
         ).catch(() => undefined);
     }
 
+    // a page of getFreeOutput's outputs in order of amount, transaction id
+    // and output position (core/wallet/free-output.js), after the last output
+    // of the page before when given; by transaction_output_free_amount, read
+    // from where the page before ended, and the transaction's key. the first
+    // page starts after a place before every output, so it is read the same
+    // way (without it the optimizer reads every transaction of the dates)
+    listFreeOutputPage(addressKeyIdentifier, {descending = false, after = null, limit}) {
+        const direction  = descending ? 'DESC' : 'ASC';
+        const beyond     = descending ? '<' : '>';
+        const start      = after || (descending ? {
+            amount         : Number.MAX_SAFE_INTEGER,
+            transaction_id : '~',
+            output_position: 0
+        } : {
+            amount         : -1,
+            transaction_id : '',
+            output_position: -1
+        });
+        const parameters = [addressKeyIdentifier, Math.floor(ntp.now().getTime() / 1000), ...addressExclusions(),
+            start.amount, start.amount, start.transaction_id, start.transaction_id, start.output_position, Number(limit)];
+        const cursor     = `AND (transaction_output.amount ${beyond} ? OR (transaction_output.amount = ? AND (transaction_output.transaction_id ${beyond} ? ` +
+                           `OR (transaction_output.transaction_id = ? AND transaction_output.output_position ${beyond} ?)))) `;
+        return this.database.query(
+            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date FROM transaction_output ` +
+            'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
+            'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
+            'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
+            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE} ` +
+            cursor +
+            `ORDER BY transaction_output.amount ${direction}, transaction_output.transaction_id ${direction}, transaction_output.output_position ${direction} LIMIT ?`,
+            parameters
+        );
+    }
+
     // how many outputs getFreeOutput answers, counted; by
     // transaction_output_wallet_balance and the transaction's key
     countWalletFreeOutput(addressKeyIdentifier) {

@@ -1,0 +1,4 @@
+-- schema-update-30 (SQLite: idx_transaction_output_free_amount, a wallet's
+-- free outputs in amount order for listFreeOutputPage). On MySQL that index is
+-- transaction_output_free_amount in scripts/mysql/indexes/wallet-reads.sql,
+-- made at every start where it is missing, so this version changes nothing else.
