@@ -265,3 +265,21 @@ export async function outputsForAggregation(open, {count, countMin, smallerFirst
     }
     return read.sort(compareOutput);
 }
+
+/**
+ * the most one payment can send: the sum of the first inputMax outputs of a
+ * largest-first cursor, the outputs selectOutputs (output-selection.js)
+ * chooses from when it answers transaction_input_max_error with amount_max
+ * @param cursor   a FreeOutputCursor, largest first
+ * @param inputMax the most inputs a transaction may have
+ */
+export async function largestPayment(cursor, inputMax) {
+    let total = 0;
+    let count = 0;
+    let output;
+    while (count < inputMax && (output = await cursor.next())) {
+        total += output.amount;
+        count++;
+    }
+    return total;
+}

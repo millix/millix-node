@@ -3,6 +3,7 @@ import wallet from '../../core/wallet/wallet';
 import database from '../../database/database';
 import _ from 'lodash';
 import config from '../../core/config/config';
+import {largestPayment} from '../../core/wallet/free-output';
 
 
 /**
@@ -14,7 +15,11 @@ class _FC8ylC617zzn1Gaa extends Endpoint {
     }
 
     /**
-     * returns the unspent output stat summary
+     * returns the unspent output stat summary: the wallet's free outputs
+     * (transaction_output_count) and the most one payment can send
+     * (transaction_max_amount): its TRANSACTION_INPUT_MAX largest free
+     * outputs, the outputs a send chooses from (output-selection.js), so a
+     * payment up to it, its fee included, goes in one transaction
      * @param app
      * @param req
      * @param res
@@ -23,22 +28,13 @@ class _FC8ylC617zzn1Gaa extends Endpoint {
         database.applyShards((shardID) => {
             const transactionRepository = database.getRepository('transaction', shardID);
             return transactionRepository.countWalletFreeOutput(wallet.defaultKeyIdentifier);
-        }).then(unstableTransactionCounts => database.applyShards((shardID) => {
-            const transactionRepository = database.getRepository('transaction', shardID);
-            return transactionRepository.listTransactionOutput({
-                address_key_identifier               : wallet.defaultKeyIdentifier,
-                is_spent                             : 0,
-                is_double_spend                      : 0,
-                'transaction_output.is_stable'       : 1,
-                'transaction_output.status!'         : 3,
-                'transaction_output.address_not-like': [`%${config.ADDRESS_VERSION_NFT}%`, `%${config.ADDRESS_VERSION_BRIDGE}%`]
-            }, 'amount', 128);
-        }, 'amount', 128).then(unspentOutputs => {
-            res.send({
-                transaction_output_count: _.sum(unstableTransactionCounts),
-                transaction_max_amount  : _.sum(_.map(unspentOutputs, output => output.amount))
-            });
-        })).catch(e => {
+        }).then(unstableTransactionCounts => largestPayment(wallet.openFreeOutput(true, null, config.TRANSACTION_INPUT_MAX), config.TRANSACTION_INPUT_MAX)
+            .then(maxAmount => {
+                res.send({
+                    transaction_output_count: _.sum(unstableTransactionCounts),
+                    transaction_max_amount  : maxAmount
+                });
+            })).catch(e => {
             res.send({
                 api_status : 'fail',
                 api_message: `unexpected generic api error: (${e})`

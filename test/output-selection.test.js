@@ -8,6 +8,7 @@ import walletUtils from '../core/wallet/wallet-utils';
 import {selectOutputs} from '../core/wallet/output-selection';
 import {stubRepositories} from './helper';
 import {compareOutput} from '../core/wallet/free-output';
+import unspentOutputSummary from '../api/FC8ylC617zzn1Gaa/index';
 
 // which unspent outputs pay a transaction: the fewest that pay it, of those
 // the least change, a remainder under the floor into the fee, at most
@@ -236,9 +237,8 @@ describe('the wallet\'s send', () => {
 
     // a wallet of many small outputs: listFreeOutputPage over a list sorted
     // once, each page found by a binary search, and how many outputs were read
-    const sendMany = (free, amount) => {
+    const pager = (free, read = {count: 0}) => {
         const ascending  = free.slice().sort(compareOutput);
-        const read       = {count: 0};
         const firstAfter = (order, list, after) => {
             let low  = 0;
             let high = list.length;
@@ -254,18 +254,18 @@ describe('the wallet\'s send', () => {
             return low;
         };
         let descending;
-        restore = stubRepositories({
-            transaction: {
-                listFreeOutputPage: (key, {descending: down, after, limit}) => {
-                    const list  = down ? (descending = descending || ascending.slice().reverse()) : ascending;
-                    const order = down ? (a, b) => compareOutput(b, a) : compareOutput;
-                    const start = after ? firstAfter(order, list, after) : 0;
-                    const page  = list.slice(start, start + limit);
-                    read.count += page.length;
-                    return Promise.resolve(page);
-                }
-            }
-        });
+        return (key, {descending: down, after, limit}) => {
+            const list  = down ? (descending = descending || ascending.slice().reverse()) : ascending;
+            const order = down ? (a, b) => compareOutput(b, a) : compareOutput;
+            const start = after ? firstAfter(order, list, after) : 0;
+            const page  = list.slice(start, start + limit);
+            read.count += page.length;
+            return Promise.resolve(page);
+        };
+    };
+    const sendMany = (free, amount) => {
+        const read = {count: 0};
+        restore    = stubRepositories({transaction: {listFreeOutputPage: pager(free, read)}});
         return wallet.addTransaction([
             {
                 address_base          : '1Payee',
@@ -328,6 +328,45 @@ describe('the wallet\'s send', () => {
             return true;
         });
         assert.equal(signed, null, 'nothing signed');
+    });
+
+    // get_unspent_output_summary: what the wallet page shows as the largest
+    // single payment
+    const summary = free => {
+        restore = stubRepositories({
+            transaction: {
+                countWalletFreeOutput: () => Promise.resolve(free.length),
+                listFreeOutputPage   : pager(free)
+            }
+        });
+        return new Promise(resolve => unspentOutputSummary.handler(null, null, {send: resolve}));
+    };
+
+    test('the unspent output summary: the most one payment sends is the 128 largest free outputs, not the 128 smallest', async() => {
+        const free = [];
+        for (let i = 0; i < 400000; i++) {
+            free.push(freeOutput(i < 128 ? 20000 : 1000, i));
+        }
+        assert.deepEqual(await summary(free), {
+            transaction_output_count: 400000,
+            transaction_max_amount  : 128 * 20000
+        });
+        // a payment of that, its fee included, goes in one transaction
+        await sendMany(free, 128 * 20000 - 1000);
+        assert.equal(signed.srcInputs.length, 128);
+        // a millix more is refused, with the same amount
+        await assert.rejects(sendMany(free, 128 * 20000 - 999), e => e.error === 'transaction_input_max_error' && e.data.amount_max === 128 * 20000);
+    });
+
+    test('the unspent output summary: fewer outputs than one transaction holds, all of them', async() => {
+        assert.deepEqual(await summary([3000, 50300, 2000].map(freeOutput)), {
+            transaction_output_count: 3,
+            transaction_max_amount  : 55300
+        });
+        assert.deepEqual(await summary([]), {
+            transaction_output_count: 0,
+            transaction_max_amount  : 0
+        });
     });
 
     test('outputs the caller names are spent as before: smallest first until covered, change kept whatever its size', async() => {
