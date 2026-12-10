@@ -1534,11 +1534,14 @@ export default class Transaction {
                         return transactionRepository.updateTransactionInput(input.transaction_id, input.input_position, undefined, input.status);
                     }).then(() => callback());
                 }, () => {
+                    // the object's dates are unix seconds, as its rows hold
+                    // them; updateTransactionOutput takes a Date (null clears)
+                    const asDate = seconds => seconds ? new Date(seconds * 1000) : null;
                     async.eachSeries(outputListToUpdate, (output, callback) => {
                         console.log(`[transaction-object] fix transaction output status ${output.transaction_id}:${output.output_position}`);
                         database.applyShards(shardID => {
                             const transactionRepository = database.getRepository('transaction', shardID);
-                            return transactionRepository.updateTransactionOutput(output.transaction_id, output.output_position, undefined, output.stable_date, output.double_spend_date, output.status);
+                            return transactionRepository.updateTransactionOutput(output.transaction_id, output.output_position, undefined, asDate(output.stable_date), asDate(output.double_spend_date), output.status);
                         }).then(() => callback());
                     });
                 });
@@ -1684,26 +1687,28 @@ export default class Transaction {
 
     updateTransactionInput(transactionID, inputPosition, doubleSpendDate, status) {
         return new Promise((resolve, reject) => {
-            let sql        = 'UPDATE transaction_input SET';
+            // the date left out (undefined), as the consistency fix leaves it,
+            // sets the status alone
+            const set      = [];
             let parameters = [];
 
             if (doubleSpendDate === null) {
-                sql += ' double_spend_date = ?, is_double_spend = ?';
+                set.push('double_spend_date = ?', 'is_double_spend = ?');
                 parameters.push(undefined, 0);
             }
             else if (doubleSpendDate) {
-                sql += ' double_spend_date = ?, is_double_spend = ?';
+                set.push('double_spend_date = ?', 'is_double_spend = ?');
                 parameters.push(Math.floor(doubleSpendDate.getTime() / 1000), 1);
             }
 
             if (status !== undefined) {
-                sql += ', status = ?';
+                set.push('status = ?');
                 parameters.push(status);
             }
 
             parameters.push(transactionID, inputPosition);
 
-            this.database.run(sql + ' WHERE transaction_id = ? and input_position = ?', parameters, (err) => {
+            this.database.run('UPDATE transaction_input SET ' + set.join(', ') + ' WHERE transaction_id = ? and input_position = ?', parameters, (err) => {
                 if (err) {
                     return reject(err);
                 }

@@ -326,9 +326,11 @@ export default Base => class TransactionWriteMysql extends Base {
 
     /**
      * an output's spent, double spend and stable dates (a Date sets one, null
-     * clears it, undefined leaves it) and its status
+     * clears it, undefined leaves it) and its status. async, as each update
+     * here: a value that is not a Date rejects, as on SQLite, and never throws
+     * out of a caller's callback
      */
-    updateTransactionOutput(transactionID, outputPosition, spentDate, stableDate, doubleSpendDate, status) {
+    async updateTransactionOutput(transactionID, outputPosition, spentDate, stableDate, doubleSpendDate, status) {
         const set        = [];
         const parameters = [];
         const date       = (column, flag, value) => {
@@ -356,7 +358,7 @@ export default Base => class TransactionWriteMysql extends Base {
      * every input of a transaction double spent at a date, or not (null: the
      * date and the mark cleared, as develop: is_double_spend NULL)
      */
-    updateAllTransactionInput(transactionID, doubleSpendDate) {
+    async updateAllTransactionInput(transactionID, doubleSpendDate) {
         const set        = [];
         const parameters = [];
         if (doubleSpendDate === null) {
@@ -374,7 +376,7 @@ export default Base => class TransactionWriteMysql extends Base {
     /**
      * one input double spent at a date, or not (null), and its status
      */
-    updateTransactionInput(transactionID, inputPosition, doubleSpendDate, status) {
+    async updateTransactionInput(transactionID, inputPosition, doubleSpendDate, status) {
         const set        = [];
         const parameters = [];
         if (doubleSpendDate === null) {
@@ -397,7 +399,7 @@ export default Base => class TransactionWriteMysql extends Base {
      * every output of a transaction: its spent, double spend and stable dates
      * (a Date sets one, null clears it, undefined leaves it)
      */
-    updateAllTransactionOutput(transactionID, spentDate, stableDate, doubleSpendDate) {
+    async updateAllTransactionOutput(transactionID, spentDate, stableDate, doubleSpendDate) {
         const set        = [];
         const parameters = [];
         const date       = (column, flag, value) => {
