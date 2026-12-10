@@ -13,3 +13,8 @@ CREATE INDEX transaction_output_paid ON transaction_output (address_key_identifi
 -- nodeTransactionCountQuery (list_node_transaction_count): the transactions
 -- of a date range with their nodes, from the index alone
 CREATE INDEX transaction_node_range ON `transaction` (transaction_date, node_id_origin, node_id_proxy);
+
+-- listFreeOutputPage (a spend's or an aggregation's outputs,
+-- core/wallet/free-output.js): a wallet's free outputs in amount order from
+-- where the page before ended, so a page reads only its own rows
+CREATE INDEX transaction_output_free_amount ON transaction_output (address_key_identifier, is_spent, is_stable, is_double_spend, amount, transaction_id, output_position);

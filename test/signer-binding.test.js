@@ -480,7 +480,7 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
         const [signer] = transaction.transaction_signature_list;
         for (const [connection, migrationDirectory] of [[mainDB, 'migration'], [shardDB, 'migration/shard']]) {
             const schema = new Schema(connection);
-            assert.equal(await schema.getVersion(), '29');
+            assert.equal(await schema.getVersion(), '30');
             await runSQL(connection, 'ALTER TABLE transaction_signature DROP COLUMN signer_data');
             await runSQL(connection, 'UPDATE schema_information SET value = ? WHERE key = ?', ['28', 'version']);
             await runSQL(connection, 'INSERT INTO transaction_signature (transaction_id, shard_id, address_base, signature) VALUES (?, ?, ?, ?)',

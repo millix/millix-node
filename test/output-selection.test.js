@@ -7,6 +7,7 @@ import wallet from '../core/wallet/wallet';
 import walletUtils from '../core/wallet/wallet-utils';
 import {selectOutputs} from '../core/wallet/output-selection';
 import {stubRepositories} from './helper';
+import {compareOutput} from '../core/wallet/free-output';
 
 // which unspent outputs pay a transaction: the fewest that pay it, of those
 // the least change, a remainder under the floor into the fee, at most
@@ -146,7 +147,15 @@ describe('the wallet\'s send', () => {
         amount
     });
     const send = (free, amount, srcOutputs = null) => {
-        restore = stubRepositories({transaction: {getFreeOutput: () => Promise.resolve(free)}});
+        // listFreeOutputPage over the list: in amount order, after the cursor, at most limit
+        restore = stubRepositories({
+            transaction: {
+                listFreeOutputPage: (key, {descending, after, limit}) => {
+                    const order = descending ? (a, b) => compareOutput(b, a) : compareOutput;
+                    return Promise.resolve(free.slice().sort(order).filter(o => !after || order(o, after) > 0).slice(0, limit));
+                }
+            }
+        });
         return wallet.addTransaction([
             {
                 address_base          : '1Payee',

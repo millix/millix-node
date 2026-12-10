@@ -1,5 +1,6 @@
 import walletUtils from './wallet-utils';
 import {selectOutputs} from './output-selection';
+import {FreeOutputCursor, outputsForAggregation, outputsForSpend} from './free-output';
 import walletSync from './wallet-sync';
 import walletTransactionConsensus from './wallet-transaction-consensus';
 import database from '../../database/database';
@@ -484,6 +485,30 @@ class Wallet {
     }
 
     /**
+     * the outputs of a list the wallet can spend, in the same order: those
+     * no transaction of this wallet is spending, with their address
+     * information
+     */
+    keepFreeOutput(outputs) {
+        return this.updateTransactionOutputWithAddressInformation(_.filter(outputs, output => !cache.getCacheItem('wallet', `is_spend_${output.transaction_id}_${output.output_position}`)));
+    }
+
+    /**
+     * the wallet's free outputs over every shard one at a time in amount
+     * order, read a page at a time (free-output.js)
+     * @param descending largest first
+     */
+    openFreeOutput(descending, after = null, limit = undefined) {
+        return new FreeOutputCursor((descending, after, limit) => database.applyShards(shardID => database.getRepository('transaction', shardID)
+                                                                                                          .listFreeOutputPage(this.defaultKeyIdentifier, {
+                                                                                                              descending,
+                                                                                                              after,
+                                                                                                              limit
+                                                                                                          })),
+            outputs => this.keepFreeOutput(outputs), descending, after, limit);
+    }
+
+    /**
      * @param outputList the outputs to aggregate; the wallet's free outputs
      * when not given
      * @param outputCountMin aggregates only when there are at least this many
@@ -492,12 +517,12 @@ class Wallet {
      */
     aggregateOutputs(outputList, outputCountMin = 0) {
         return this.processTransaction(() => {
-            return utils.orElsePromise(outputList, () => database.applyShards((shardID) => {
-                const transactionRepository = database.getRepository('transaction', shardID);
-                return new Promise((resolve, reject) => transactionRepository.getFreeOutput(this.defaultKeyIdentifier)
-                                                                             .then(outputs => outputs.length ? resolve(outputs) : reject()));
-            }).then((outputs) => {
-                return this.updateTransactionOutputWithAddressInformation(_.filter(outputs, output => !cache.getCacheItem('wallet', `is_spend_${output.transaction_id}_${output.output_position}`)));
+            return utils.orElsePromise(outputList, () => outputsForAggregation((descending, after, limit) => this.openFreeOutput(descending, after, limit), {
+                count       : config.WALLET_AGGREGATION_TRANSACTION_INPUT_COUNT,
+                countMin    : outputCountMin,
+                smallerFirst: config.WALLET_AGGREGATION_CONSUME_SMALLER_FIRST,
+                feeProxy    : config.TRANSACTION_FEE_PROXY,
+                feeDefault  : config.TRANSACTION_FEE_DEFAULT
             })).then((outputs) => {
                 if (!outputs || outputs.length === 0) {
                     return Promise.reject({
@@ -579,18 +604,9 @@ class Wallet {
 
     addTransaction(dstOutputs, outputFee, srcOutputs, transactionVersion, outputAttributes = {}) {
         return this.processTransaction(() => {
-            return new Promise(resolve => {
-                if (!srcOutputs) {
-                    return database.applyShards((shardID) => {
-                        const transactionRepository = database.getRepository('transaction', shardID);
-                        return new Promise((resolve, reject) => transactionRepository.getFreeOutput(this.defaultKeyIdentifier)
-                                                                                     .then(outputs => outputs.length ? resolve(outputs) : reject()));
-                    }).then(resolve);
-                }
-                else {
-                    resolve(srcOutputs);
-                }
-            }).then((outputs) => this.updateTransactionOutputWithAddressInformation(_.filter(outputs, output => !cache.getCacheItem('wallet', `is_spend_${output.transaction_id}_${output.output_position}`))))
+            /* without named outputs, only those the selection can choose from (free-output.js) */
+            return (srcOutputs ? this.keepFreeOutput(srcOutputs)
+                               : outputsForSpend((descending, after, limit) => this.openFreeOutput(descending, after, limit), _.sum(_.map(dstOutputs, o => o.amount)) + outputFee.amount, config.TRANSACTION_INPUT_MAX))
               .then((outputs) => {
                   if (!outputs || outputs.length === 0) {
                       return Promise.reject({
