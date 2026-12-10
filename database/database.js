@@ -8,12 +8,31 @@ import wallet from '../core/wallet/wallet';
 import console from '../core/console';
 import path from 'path';
 import async from 'async';
-import {Address, API, CloudBroker, CloudNotice, CloudOffer, CloudPass, Config, Escrow, Job, Keychain, Node, Normalization, Schema, Shard as ShardRepository, Wallet} from './repositories/repositories';
+import * as sqliteRepositories from './repositories/repositories';
 import Shard from './shard';
 import _ from 'lodash';
 import eventBus from '../core/event-bus';
 import {Pool} from './pool/pool';
 import walletSync from '../core/wallet/wallet-sync';
+import {createJobEnginePool, createMillixPool} from './engine';
+import {Pool as MysqlPool} from './mysql/pool';
+import Migration from '../scripts/migration/migration';
+
+// the MySQL version's scripts: the schema of each database, then the
+// procedures and indexes each repository's lane writes for its statements
+const MYSQL_SCRIPT_DIR        = './scripts/mysql';
+// what goes into each shard's database (and into the main database, which
+// holds shard zero's transaction tables)
+const MYSQL_SHARD_SCRIPTS     = [
+    'procedures/transaction.sql',
+    'indexes/transaction-write.sql',
+    'indexes/transaction-read.sql',
+    'indexes/wallet-reads.sql'
+];
+const MYSQL_JOB_ENGINE_SCRIPTS = [
+    'procedures/job.sql',
+    'indexes/job.sql'
+];
 
 
 export class Database {
@@ -219,6 +238,191 @@ export class Database {
          }).bind(database);*/
     }
 
+    /**
+     * the scripts that make a MySQL database of this kind (main, shard or
+     * job-engine), in the order they run: its schema, then the procedures
+     * and indexes that belong there. every other procedures and indexes
+     * file belongs to the main database.
+     */
+    static mysqlScripts(kind) {
+        const placed = new Set([...MYSQL_SHARD_SCRIPTS, ...MYSQL_JOB_ENGINE_SCRIPTS]);
+        let scripts;
+        if (kind === 'shard') {
+            scripts = MYSQL_SHARD_SCRIPTS;
+        }
+        else if (kind === 'job-engine') {
+            scripts = MYSQL_JOB_ENGINE_SCRIPTS;
+        }
+        else {
+            const others = [];
+            for (const folder of ['procedures', 'indexes']) {
+                const dir = path.join(MYSQL_SCRIPT_DIR, folder);
+                if (fs.existsSync(dir)) {
+                    fs.readdirSync(dir).filter(file => file.endsWith('.sql')).sort()
+                      .map(file => `${folder}/${file}`)
+                      .filter(file => !placed.has(file))
+                      .forEach(file => others.push(file));
+                }
+            }
+            scripts = [
+                ...MYSQL_SHARD_SCRIPTS,
+                ...others
+            ];
+        }
+        return [
+            `schema/${kind}.sql`,
+            ...scripts
+        ].map(file => path.join(MYSQL_SCRIPT_DIR, file));
+    }
+
+    /**
+     * a script's statements, one at a time: a DELIMITER line, as in the
+     * mysql client, sets what ends a statement until the next one (for a
+     * procedure's body)
+     */
+    static mysqlStatements(text) {
+        const statementList = [];
+        let delimiter       = ';';
+        let current         = [];
+        for (const line of text.split('\n')) {
+            const delimiterLine = /^\s*DELIMITER\s+(\S+)\s*$/i.exec(line);
+            if (delimiterLine) {
+                delimiter = delimiterLine[1];
+                continue;
+            }
+            if (current.length === 0 && /^\s*(--|$)/.test(line)) {
+                continue;
+            }
+            current.push(line);
+            if (line.trimEnd().endsWith(delimiter)) {
+                const statement = current.join('\n').trimEnd();
+                statementList.push(statement.substring(0, statement.length - delimiter.length).trim());
+                current = [];
+            }
+        }
+        const rest = current.join('\n').trim();
+        if (rest) {
+            statementList.push(rest);
+        }
+        return statementList.filter(statement => statement.length > 0);
+    }
+
+    /**
+     * makes the MySQL database if the server has none of that name
+     */
+    static createMysqlDatabase(databaseName) {
+        if (!/^[A-Za-z0-9_]+$/.test(databaseName)) {
+            return Promise.reject(new Error(`[database] invalid mysql database name ${databaseName}`));
+        }
+        const admin = new MysqlPool(config.DATABASE_CONNECTION, undefined, undefined, {size: 1});
+        return admin.query(`CREATE DATABASE IF NOT EXISTS \`${databaseName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+                    .finally(() => admin.close());
+    }
+
+    /**
+     * name, table, columns (as written) and uniqueness of a CREATE INDEX or
+     * ALTER TABLE ... ADD INDEX/KEY statement; undefined for any other
+     */
+    static mysqlIndexOf(statement) {
+        const create = /^CREATE\s+(UNIQUE\s+)?INDEX\s+`?(\w+)`?\s+ON\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement);
+        const add    = /^ALTER\s+TABLE\s+`?(\w+)`?\s+ADD\s+(UNIQUE\s+)?(?:INDEX|KEY)\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement);
+        const [unique, name, table, columns] = create ? [create[1], create[2], create[3], create[4]] : add ? [add[2], add[3], add[1], add[4]] : [];
+        return name && {
+            name,
+            table,
+            unique     : !!unique,
+            columns,
+            columnNames: columns.split(',').map(column => column.trim().replace(/`/g, '').split(/[\s(]/)[0])
+        };
+    }
+
+    /**
+     * an index the script names that is already there with other columns
+     * (made by an earlier version of the script) is made again as the script
+     * now has it, in one ALTER: dropped and added in place, the table kept
+     * open for reads and writes while it is built
+     */
+    static async rebuildMysqlIndexIfChanged(pool, statement) {
+        const index = Database.mysqlIndexOf(statement);
+        if (!index) {
+            return;
+        }
+        const rows     = await pool.query('SELECT column_name AS `column` FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND index_name = ? ORDER BY seq_in_index', [pool.databaseName, index.table, index.name]);
+        const existing = rows.map(row => row.column);
+        if (existing.join(',') === index.columnNames.join(',')) {
+            return;
+        }
+        const start = Date.now();
+        console.log(`[database] ${pool.databaseName}.${index.table}: index ${index.name} (${existing.join(', ')}) made again as (${index.columnNames.join(', ')})`);
+        await pool.query(`ALTER TABLE \`${index.table}\` DROP INDEX \`${index.name}\`, ADD ${index.unique ? 'UNIQUE ' : ''}INDEX \`${index.name}\` (${index.columns}), ALGORITHM=INPLACE, LOCK=NONE`);
+        console.log(`[database] ${pool.databaseName}.${index.table}: index ${index.name} made in ${Math.round((Date.now() - start) / 1000)} s`);
+    }
+
+    /**
+     * runs each script into the pool's database. every script can run again
+     * on every start: tables are made if absent, rows inserted if absent, a
+     * procedure is dropped and made again, an index already there is kept,
+     * or made again when the script now gives it other columns.
+     * a script not there yet is skipped (the lanes add them).
+     */
+    static async loadMysqlScripts(pool, scriptList) {
+        for (const scriptFile of scriptList) {
+            if (!fs.existsSync(scriptFile)) {
+                continue;
+            }
+            for (const statement of Database.mysqlStatements(fs.readFileSync(scriptFile, 'utf8'))) {
+                const routine = /^CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?(PROCEDURE|FUNCTION)\s+(`?[\w]+`?)/i.exec(statement);
+                if (routine) {
+                    await pool.query(`DROP ${routine[1].toUpperCase()} IF EXISTS ${routine[2]}`);
+                }
+                try {
+                    await pool.query(statement);
+                }
+                catch (err) {
+                    if (err.code !== 'ER_DUP_KEYNAME') {
+                        throw new Error(`[database] ${scriptFile}: ${err.message}`);
+                    }
+                    await Database.rebuildMysqlIndexIfChanged(pool, statement);
+                }
+            }
+        }
+    }
+
+    /**
+     * makes a MySQL database of this kind for the pool and loads its scripts
+     */
+    static initializeMysqlDatabase(pool, kind) {
+        return Database.createMysqlDatabase(pool.databaseName)
+                       .then(() => Database.loadMysqlScripts(pool, Database.mysqlScripts(kind)));
+    }
+
+    _initializeMillixMysql() {
+        this.databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
+        this.databaseMillix     = createMillixPool(this.databaseRootFolder);
+        return Database.initializeMysqlDatabase(this.databaseMillix, 'main');
+    }
+
+    _initializeJobEngineMysql() {
+        this.databaseJobEngine = createJobEnginePool(this.databaseRootFolder);
+        return Database.initializeMysqlDatabase(this.databaseJobEngine, 'job-engine');
+    }
+
+    /**
+     * the class of a repository (its name in repositories.js): on mysql the
+     * one in database/repositories/mysql/, whose methods are written for
+     * MySQL
+     */
+    static repositoryClass(name) {
+        if (config.DATABASE_ENGINE !== 'mysql') {
+            return sqliteRepositories[name];
+        }
+        // loaded when first asked for: each extends its SQLite repository,
+        // which imports this file
+        const mysqlRepositories = require('./repositories/mysql/repositories');
+        console.log(`[database] repository ${name}: ${mysqlRepositories.REPOSITORY_FILES[name]}`);
+        return mysqlRepositories[name];
+    }
+
     _initializeMillixSqlite3() {
         this.databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
         this.databaseMillix     = new Pool(this.databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_MILLIX, config.DATABASE_CONNECTION.SCRIPT_INIT_MILLIX);
@@ -244,7 +448,7 @@ export class Database {
     }
 
     _registerDefaultShards() {
-        const shardRepository = new ShardRepository(this.databaseMillix);
+        const shardRepository = new (Database.repositoryClass('Shard'))(this.databaseMillix);
         return new Promise(resolve => {
             shardRepository.addShard(genesisConfig.genesis_shard_id, 'genesis', 'protocol', genesisConfig.genesis_shard_id + '.sqlite', path.join(this.databaseRootFolder, 'shard/'), true, 'mzPPDwP9BJvHXyvdoBSJJsCQViRTtPbcqA', 1579648257, '66n8CxBweCDRZWdvrg9caX7ckCh3Bgz5eDsJQtKYDbgVSAnRZMHCp41dnD4P1gvc6fjocFRhxDDWwtNh8JtpDpbE')
                            .then(resolve).catch(resolve);
@@ -252,7 +456,7 @@ export class Database {
     }
 
     _initializeShards() {
-        const shardRepository      = new ShardRepository(this.databaseMillix);
+        const shardRepository      = new (Database.repositoryClass('Shard'))(this.databaseMillix);
         this.repositories['shard'] = shardRepository;
         return shardRepository.listShard()
                               .then((shardList) => {
@@ -271,19 +475,19 @@ export class Database {
     }
 
     _initializeTables() {
-        this.repositories['normalization'] = new Normalization(this.databaseMillix);
-        this.repositories['node']          = new Node(this.databaseMillix);
-        this.repositories['keychain']      = new Keychain(this.databaseMillix);
-        this.repositories['config']        = new Config(this.databaseMillix);
-        this.repositories['wallet']        = new Wallet(this.databaseMillix);
-        this.repositories['address']       = new Address(this.databaseMillix);
-        this.repositories['job']           = new Job(this.databaseJobEngine);
-        this.repositories['api']           = new API(this.databaseMillix);
-        this.repositories['cloud_offer']   = new CloudOffer(this.databaseMillix);
-        this.repositories['escrow']        = new Escrow(this.databaseMillix);
-        this.repositories['cloud_broker']  = new CloudBroker(this.databaseMillix);
-        this.repositories['cloud_pass']    = new CloudPass(this.databaseMillix);
-        this.repositories['cloud_notice']  = new CloudNotice(this.databaseMillix);
+        this.repositories['normalization'] = new (Database.repositoryClass('Normalization'))(this.databaseMillix);
+        this.repositories['node']          = new (Database.repositoryClass('Node'))(this.databaseMillix);
+        this.repositories['keychain']      = new (Database.repositoryClass('Keychain'))(this.databaseMillix);
+        this.repositories['config']        = new (Database.repositoryClass('Config'))(this.databaseMillix);
+        this.repositories['wallet']        = new (Database.repositoryClass('Wallet'))(this.databaseMillix);
+        this.repositories['address']       = new (Database.repositoryClass('Address'))(this.databaseMillix);
+        this.repositories['job']           = new (Database.repositoryClass('Job'))(this.databaseJobEngine);
+        this.repositories['api']           = new (Database.repositoryClass('API'))(this.databaseMillix);
+        this.repositories['cloud_offer']   = new (Database.repositoryClass('CloudOffer'))(this.databaseMillix);
+        this.repositories['escrow']        = new (Database.repositoryClass('Escrow'))(this.databaseMillix);
+        this.repositories['cloud_broker']  = new (Database.repositoryClass('CloudBroker'))(this.databaseMillix);
+        this.repositories['cloud_pass']    = new (Database.repositoryClass('CloudPass'))(this.databaseMillix);
+        this.repositories['cloud_notice']  = new (Database.repositoryClass('CloudNotice'))(this.databaseMillix);
 
         // initialize shard 0 (root)
         const dbShard            = new Shard();
@@ -466,6 +670,10 @@ export class Database {
     }
 
     static runWallCheckpoint(db) {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // InnoDB keeps its own pages: there is no write-ahead file to fold back
+            return Promise.resolve();
+        }
         return new Promise(resolve => {
             mutex.lock(['transaction'], (unlock) => {
                 console.log('[database] locking for wal checkpoint');
@@ -494,6 +702,10 @@ export class Database {
     }
 
     static runVacuum(db) {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // InnoDB keeps its own pages: nothing to vacuum
+            return Promise.resolve();
+        }
         return new Promise(resolve => {
             mutex.lock(['transaction'], (unlock) => {
                 console.log('[database] locking for vacuum');
@@ -512,7 +724,7 @@ export class Database {
     }
 
     _migrateTables() {
-        const schema                = new Schema(this.databaseMillix);
+        const schema                = new (Database.repositoryClass('Schema'))(this.databaseMillix);
         this.repositories['schema'] = schema;
         console.log('[database] check schema version');
         let newVersion;
@@ -591,7 +803,20 @@ export class Database {
                        .then(() => this._initializeTables())
                        .then(() => this.runWallCheckpointAll());
         }
-        return Promise.resolve();
+        // mysql: the main, job engine and every shard database are made from
+        // scripts/mysql/ and migrated from scripts/migration/mysql/
+        return this._initializeMillixMysql()
+                   .then(() => new Migration().migrateMysql(this.databaseMillix, 'main'))
+                   // the schema repository on the main database, as SQLite's
+                   // start keeps it (_migrateTables): the node's about reads
+                   // its version from it
+                   .then(() => {
+                       this.repositories['schema'] = new (Database.repositoryClass('Schema'))(this.databaseMillix);
+                   })
+                   .then(() => this._registerDefaultShards())
+                   .then(() => this._initializeJobEngineMysql())
+                   .then(() => this._initializeShards())
+                   .then(() => this._initializeTables());
     }
 
     async close() {

@@ -9,6 +9,7 @@ import Transaction from '../database/repositories/transaction';
 import transactionPage from '../api/2gEAAdD8D2WlHp0t';
 import unspentPage from '../api/cHANHPnbGAiCEXvA';
 import {pageAcrossShards, parseOrder, parseSearch} from '../core/wallet/wallet-page';
+import config from '../core/config/config';
 
 // a wallet's transactions and unspent outputs a page at a time over two
 // shards, each a real database made from the shard schema
@@ -45,7 +46,13 @@ const shards = [];
 // every valid transaction of the wallet: [id, date, amount_net, is_own]
 const expected = [];
 
+// the ledger here is SQLite files, so the reads are SQLite's statements on any
+// engine the run is set to (their MySQL statements are proven on both engines
+// by test/engines/wallet-reads.test.js)
+const runEngine = config.DATABASE_ENGINE;
+
 before(async() => {
+    config.DATABASE_ENGINE = 'sqlite';
     shards.push(await openShard(), await openShard());
     const [a, b] = shards.map(s => s.db);
     // the main shard: 30 payments to the wallet, some paying it twice in one transaction
@@ -82,6 +89,7 @@ before(async() => {
 });
 
 after(() => {
+    config.DATABASE_ENGINE = runEngine;
     Object.assign(database, database.__saved);
     shards.forEach(s => s.db.close());
 });

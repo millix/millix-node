@@ -1,7 +1,7 @@
 import fs from 'fs';
 import config from '../core/config/config';
 import console from '../core/console';
-import {Schema, Transaction} from './repositories/repositories';
+
 import path from 'path';
 import {Database} from './database';
 import eventBus from '../core/event-bus';
@@ -9,6 +9,8 @@ import os from 'os';
 import async from 'async';
 import _ from 'lodash';
 import {Pool} from './pool/pool';
+import {createShardPool, mainDatabaseName} from './engine';
+import Migration from '../scripts/migration/migration';
 
 export default class Shard {
     constructor(databaseFile, shardID) {
@@ -24,12 +26,29 @@ export default class Shard {
                        .then(() => this._attachShardZero())
                        .then(() => this._initializeTables());
         }
-        return Promise.resolve();
+        // mysql: the shard is its own database, made from scripts/mysql/
+        this.database         = createShardPool(this.databaseFile, this.shardID);
+        this.database.shardID = this.shardID;
+        return Database.initializeMysqlDatabase(this.database, 'shard')
+                       .then(() => new Migration().migrateMysql(this.database, 'shard'))
+                       .then(() => this._initializeTables());
     }
 
     _initializeTables() {
-        this.repositories['transaction'] = new Transaction(this.database);
+        this.repositories['transaction'] = new (Database.repositoryClass('Transaction'))(this.database);
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // the shard repositories name shard zero by its database where
+            // SQLite attaches it as shard_zero
+            this.repositories['transaction'].shardZero = this.shardZero;
+        }
         return Promise.resolve();
+    }
+
+    /**
+     * mysql: shard zero's database name, quoted for SQL
+     */
+    get shardZero() {
+        return `\`${mainDatabaseName()}\``;
     }
 
     getRepository(repositoryName) {
@@ -37,7 +56,7 @@ export default class Shard {
     }
 
     _migrateTables() {
-        const schema                = new Schema(this.database);
+        const schema                = new (Database.repositoryClass('Schema'))(this.database);
         this.repositories['schema'] = schema;
         console.log('[shard] check schema version');
         let newVersion;
@@ -87,6 +106,10 @@ export default class Shard {
     }
 
     _attachShardZero() {
+        if (config.DATABASE_ENGINE !== 'sqlite') {
+            // mysql: shard zero is another database on the same server, reached by its name (shardZero)
+            return Promise.resolve();
+        }
         return new Promise((resolve, reject) => {
             const databaseRootFolder = config.DATABASE_CONNECTION.FOLDER;
             const shardZeroDBPath    = path.join(databaseRootFolder, config.DATABASE_CONNECTION.FILENAME_MILLIX);

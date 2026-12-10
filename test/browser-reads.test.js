@@ -20,6 +20,7 @@ import transactionExtended from '../api/IBHgAmydZbmTUAe8';
 import transactionList from '../api/l4kaEhMnhjB5yseq';
 import attributeSent from '../api/F7APEv5JfCY1siyz';
 import {withSpendDetail} from '../core/wallet/ledger-read';
+import config from '../core/config/config';
 
 // the reads a client made of the node's sqlite files, asked of the node
 // instead: a small ledger over two shards, each a real database made from
@@ -79,7 +80,13 @@ const NOTICE_PLAIN = JSON.stringify({notice: 'y'});
 
 const shards = [];
 
+// the ledger here is SQLite files, so the reads are SQLite's statements on any
+// engine the run is set to (their MySQL statements are proven on both engines
+// by test/engines/wallet-reads.test.js)
+const runEngine = config.DATABASE_ENGINE;
+
 before(async() => {
+    config.DATABASE_ENGINE = 'sqlite';
     shards.push(await openShard(), await openShard());
     const [a, b] = shards.map(s => s.db);
     // the first shard: a payment to the wallet, a send with change and a fee, an own move, an invalid payment
@@ -121,6 +128,7 @@ before(async() => {
 });
 
 after(() => {
+    config.DATABASE_ENGINE = runEngine;
     Object.assign(database, database.__saved);
     shards.forEach(s => s.db.close());
 });

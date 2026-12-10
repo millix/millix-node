@@ -1016,6 +1016,42 @@
       "version_released": "1.26.3",
       "permission": "{\"require_identity\": true, \"private\": false}",
       "enable": true
+    },
+    {
+      "id": "PuzHjB7Dr8pZXVOE",
+      "name": "get_database_cache",
+      "description": "returns, when the node runs on MySQL, MySQL's cache (innodb_buffer_pool_size), this machine's memory, the ledger's size on disk and the recommended cache size with its reason; on SQLite only the engine",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "UYB34NHCZfwTzlKF",
+      "name": "set_database_cache",
+      "description": "sets MySQL's cache (innodb_buffer_pool_size) for the whole MySQL server to the size given, live and kept across restarts, and returns the size MySQL took; changes nothing when the node's MySQL user lacks the permission",
+      "method": "POST",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "p9vUMD78z29o6AAX",
+      "name": "get_database_binary_log",
+      "description": "returns, when the node runs on MySQL, whether MySQL keeps a binary log, its files' size and count, how long they are kept and the recommendation to turn it off with what that means; on SQLite only the engine",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "o3J1BG29TcfvYj8W",
+      "name": "set_database_binary_log",
+      "description": "on the user's choice, one action a call for the whole MySQL server: turn_off (says how, MySQL turns it off only at its start), purge (clears its files) or expire (how long its files are kept); answers what MySQL did, or one sentence when the node's MySQL user lacks the permission",
+      "method": "POST",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }
