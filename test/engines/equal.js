@@ -316,5 +316,10 @@ module.exports = {
     equal,
     sameAfter,
     normalize,
-    fixture
+    fixture,
+    // a test that needs two nodes' databases open at once (cloud sync)
+    withEngine,
+    copySqlite,
+    copyMysql,
+    closeDatabase
 };

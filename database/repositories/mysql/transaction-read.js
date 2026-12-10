@@ -1268,4 +1268,16 @@ export default Base => class TransactionReadMysql extends Base {
     getAllAddressBalance(stable) {
         return this._allBalance('address', stable);
     }
+
+    // cloud sync: the hibernated transactions' ids after the cursor, in id
+    // order: index transaction_status (status, then the primary key), named
+    // because the optimizer otherwise takes transaction_status_date and sorts
+    // every hibernated transaction for each page
+    async listHibernatedTransactionID(cursor, limit) {
+        const rows = await this.database.query(
+            'SELECT transaction_id FROM `transaction` FORCE INDEX (transaction_status) WHERE `status` = 2 AND transaction_id > ? ORDER BY transaction_id LIMIT ?',
+            [cursor || '', Number(limit)]
+        );
+        return rows.map(row => row.transaction_id);
+    }
 };

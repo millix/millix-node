@@ -15,10 +15,11 @@ const RESPONSE_SIZE_MAX = 256 * 1024;
  * @param path
  * @param body
  * @param timeout ms
+ * @param sizeMax the largest response read, in bytes
  * @return {Promise<Object>} the json response of a 200 response; otherwise
  * rejects with the response's error
  */
-export function requestNodeService(endpoint, nodeID, method, path, body, timeout = 30000) {
+export function requestNodeService(endpoint, nodeID, method, path, body, timeout = 30000, sizeMax = RESPONSE_SIZE_MAX) {
     return new Promise((resolve, reject) => {
         const data    = body === undefined ? undefined : JSON.stringify(body);
         const request = https.request({
@@ -44,7 +45,7 @@ export function requestNodeService(endpoint, nodeID, method, path, body, timeout
             response.setEncoding('utf8');
             response.on('data', chunk => {
                 responseData += chunk;
-                if (responseData.length > RESPONSE_SIZE_MAX) {
+                if (responseData.length > sizeMax) {
                     request.destroy();
                     reject('response_too_large');
                 }

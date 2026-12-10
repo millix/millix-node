@@ -27,7 +27,8 @@ const MYSQL_SHARD_SCRIPTS     = [
     'procedures/transaction.sql',
     'indexes/transaction-write.sql',
     'indexes/transaction-read.sql',
-    'indexes/wallet-reads.sql'
+    'indexes/wallet-reads.sql',
+    'indexes/cloud-sync.sql'
 ];
 const MYSQL_JOB_ENGINE_SCRIPTS = [
     'procedures/job.sql',
