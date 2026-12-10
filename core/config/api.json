@@ -1016,6 +1016,24 @@
       "version_released": "1.26.3",
       "permission": "{\"require_identity\": true, \"private\": false}",
       "enable": true
+    },
+    {
+      "id": "PuzHjB7Dr8pZXVOE",
+      "name": "get_database_cache",
+      "description": "returns, when the node runs on MySQL, MySQL's cache (innodb_buffer_pool_size), this machine's memory, the ledger's size on disk and the recommended cache size with its reason; on SQLite only the engine",
+      "method": "GET",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "UYB34NHCZfwTzlKF",
+      "name": "set_database_cache",
+      "description": "sets MySQL's cache (innodb_buffer_pool_size) for the whole MySQL server to the size given, live and kept across restarts, and returns the size MySQL took; changes nothing when the node's MySQL user lacks the permission",
+      "method": "POST",
+      "version_released": "1.26.3",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }
