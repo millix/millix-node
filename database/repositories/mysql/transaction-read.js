@@ -117,7 +117,8 @@ export default Base => class TransactionReadMysql extends Base {
 
     // summed from the wallet's unspent outputs when read; index
     // transaction_output_wallet_balance (address_key_identifier, is_stable,
-    // is_spent, is_double_spend, status, shard_id). STRAIGHT_JOIN: the outputs are read first,
+    // is_spent, is_double_spend, status, shard_id, amount, address): amount and
+    // address come from the index, not the output row. STRAIGHT_JOIN: the outputs are read first,
     // by the index, and each one's transaction by its key, also for a wallet
     // holding most of the outputs (where the optimizer would read every
     // transaction, or every output: FORCE INDEX keeps the read to the
@@ -800,10 +801,14 @@ export default Base => class TransactionReadMysql extends Base {
     // a wallet's stable, unspent, valid outputs of transactions dated before
     // now, but NFT and bridge addresses', with the transaction's date; an
     // error answers nothing, as on SQLite; by transaction_output_wallet_balance
-    // and the transaction's key
+    // (a range over the wallet's stable, unspent, not double spent outputs)
+    // and the transaction's key. FORCE INDEX: with amount and address in that
+    // index the optimizer takes transaction_output_wallet_cursor for a wallet
+    // holding many outputs and reads every one of its outputs' rows (Jarvis,
+    // Dec 10: 841,740 rows for one wallet, p95 16 s to 74 s)
     getFreeOutput(addressKeyIdentifier) {
         return this.database.query(
-            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date FROM transaction_output ` +
+            `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date FROM transaction_output FORCE INDEX (transaction_output_wallet_balance) ` +
             'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
             'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
             'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
