@@ -34,6 +34,19 @@ const STORAGE_RECEIPT_KEY_LIST = [
     'period_end',
     'total_amount'
 ].sort();
+// a machine receipt is a receipt that also names the rental, the period it
+// covers, the whole hours owed in it and the amount earned so far: an hour
+// is a portion, so total_bytes is total_hours portions (a virtual machine
+// rented between two nodes, counted by the hour from each start, an hour
+// begun an hour owed)
+const MACHINE_RECEIPT_KEY_LIST = [
+    ...RECEIPT_KEY_LIST,
+    'rental_id',
+    'period_start',
+    'period_end',
+    'total_hours',
+    'total_amount'
+].sort();
 
 export const ESCROW_ACTION_CLAIM  = 'claim';
 export const ESCROW_ACTION_REFUND = 'refund';
@@ -64,7 +77,11 @@ export const ESCROW_ACTION_CLOSE  = 'close';
  * received. for data kept (storage) they are the bytes the payee proved it
  * holds: a storage receipt is the same receipt with the file copy, the
  * period covered and the amount earned, which must be what its total earns
- * by the terms. both kinds release an escrow by the same claim.
+ * by the terms. for machine time (a rented virtual machine) a portion is an
+ * hour: a machine receipt is the same receipt with the rental, the period
+ * covered, the whole hours owed and the amount earned, its total being
+ * those hours' portions and its amount what they earn by the terms. every
+ * kind releases an escrow by the same claim.
  *
  * these rules run in walletUtils.isValidTransactionObject, so every node
  * applies them when it verifies a transaction.
@@ -200,10 +217,30 @@ class Escrow {
                receipt.total_amount === this.getEarnedAmount(terms, receipt.total_bytes);
     }
 
+    isMachineReceipt(receipt) {
+        return _.isPlainObject(receipt) && _.isEqual(_.keys(receipt).sort(), MACHINE_RECEIPT_KEY_LIST);
+    }
+
+    /**
+     * the fields a machine receipt adds: the rental (its id at the host, 12
+     * to 64 hex characters), a period that does not end before it starts,
+     * the whole hours owed, a total of exactly that many portions, and the
+     * amount that total earns by the terms
+     */
+    _isValidMachineReceipt(terms, receipt) {
+        return typeof receipt.rental_id === 'string' && /^[0-9a-f]{12,64}$/.test(receipt.rental_id) &&
+               this._isPositiveInteger(receipt.period_start) &&
+               Number.isInteger(receipt.period_end) && receipt.period_end >= receipt.period_start &&
+               Number.isInteger(receipt.total_hours) && receipt.total_hours >= 0 &&
+               receipt.total_bytes === receipt.total_hours * terms.portion_bytes &&
+               receipt.total_amount === this.getEarnedAmount(terms, receipt.total_bytes);
+    }
+
     isValidReceipt(terms, receipt, receiptSignature, addressBase) {
         try {
             return _.isPlainObject(receipt) &&
-                   (_.isEqual(_.keys(receipt).sort(), RECEIPT_KEY_LIST) || (this.isStorageReceipt(receipt) && this._isValidStorageReceipt(terms, receipt))) &&
+                   (_.isEqual(_.keys(receipt).sort(), RECEIPT_KEY_LIST) || (this.isStorageReceipt(receipt) && this._isValidStorageReceipt(terms, receipt)) ||
+                    (this.isMachineReceipt(receipt) && this._isValidMachineReceipt(terms, receipt))) &&
                    receipt.version === config.ESCROW_RECEIPT_VERSION &&
                    receipt.escrow_address_base === addressBase &&
                    receipt.address_key_identifier === this.getAddressFromPublicKey(terms.payee_public_key) &&
