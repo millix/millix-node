@@ -8,6 +8,7 @@ import walletUtils from '../core/wallet/wallet-utils';
 import objectHash from '../core/crypto/object-hash';
 import escrow from '../core/wallet/escrow';
 import walletEscrow from '../core/wallet/wallet-escrow';
+import cloudStorage from '../net/cloud-storage';
 import {
     buildTransaction,
     escrowInput,
@@ -328,14 +329,14 @@ describe('escrow spend rules (walletUtils.isValidTransactionObject)', () => {
     });
 });
 
-describe('storage receipt', () => {
+describe('storage receipt (cloudStorage.isValidStorageReceipt)', () => {
     function isValid({receipt: body, receipt_signature}, addressBase = escrowAddress.address_base, receiptTerms = terms) {
-        return escrow.isValidReceipt(receiptTerms, body, receipt_signature, addressBase);
+        return cloudStorage.isValidStorageReceipt(receiptTerms, body, receipt_signature, addressBase);
     }
 
     test('is valid for its escrow, its payee and the payer key, with the copy, the period and the amount its total earns', () => {
         assert.equal(isValid(storageReceipt(5)), true);
-        assert.equal(escrow.isStorageReceipt(storageReceipt(5).receipt), true);
+        assert.equal(cloudStorage.isStorageReceipt(storageReceipt(5).receipt), true);
         // a first receipt, which names the copy and has earned nothing
         assert.equal(isValid(storageReceipt(0)), true);
         // all 10 portions, and a total beyond them: the amount stops at
@@ -346,10 +347,11 @@ describe('storage receipt', () => {
         assert.equal(isValid(storageReceipt(5, {total_bytes: 5 * terms.portion_bytes + 51200})), true);
     });
 
-    test('a receipt for data carried is still valid, and is not a storage receipt', () => {
-        assert.equal(isValid(receipt(512000)), true);
-        assert.equal(escrow.isStorageReceipt(receipt(512000).receipt), false);
-        assert.equal(escrow.isStorageReceipt(null), false);
+    test('a receipt for data carried is a valid escrow receipt, and is not a storage receipt', () => {
+        assert.equal(escrow.isValidReceipt(terms, receipt(512000).receipt, receipt(512000).receipt_signature, escrowAddress.address_base), true);
+        assert.equal(isValid(receipt(512000)), false);
+        assert.equal(cloudStorage.isStorageReceipt(receipt(512000).receipt), false);
+        assert.equal(cloudStorage.isStorageReceipt(null), false);
     });
 
     for (const [name, build] of [
@@ -424,6 +426,69 @@ describe('storage receipt', () => {
                 () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [other], entry: {action: 'claim', ...storageReceipt(5)}})],
             ['returns the rest to a wallet address instead of the escrow', false,
                 () => spend({outputList: [walletOutput(99000), walletOutput(100000, payerWallet)], signerList: [payee], entry: {action: 'claim', ...storageReceipt(5)}})]
+        ]) {
+            test(`${expected ? 'accepts' : 'refuses'} a claim: ${name}`, () => assert.equal(isValidTransaction(build()), expected));
+        }
+    });
+});
+
+describe('a receipt with fields an application adds', () => {
+    // an application's own fields, here what a rented machine might add: the
+    // escrow checks only its own fields, and the payer's signature covers all
+    const withFields = (overrides = {}, signer = payer) => receipt(5 * terms.portion_bytes, signer, {
+        rental_id   : 'a1b2c3d4e5f6',
+        total_hours : 5,
+        total_amount: 5 * terms.portion_amount,
+        ...overrides
+    });
+    const isValid    = ({receipt: body, receipt_signature}) => escrow.isValidReceipt(terms, body, receipt_signature, escrowAddress.address_base);
+
+    test('is valid: the escrow checks its own fields and the payer signature, not the application\'s', () => {
+        assert.equal(isValid(withFields()), true);
+        // the application's values are its own business: the escrow does not judge them
+        assert.equal(isValid(withFields({total_hours: 'five', total_amount: 1})), true);
+        assert.equal(isValid(withFields({period: {start: startDate, end: startDate + 3600}})), true);
+    });
+
+    test('the escrow has no application\'s receipt kinds', () => {
+        assert.equal(escrow.isStorageReceipt, undefined);
+        assert.equal(escrow.isMachineReceipt, undefined);
+    });
+
+    test('refuses one whose application field changed after signing', () => {
+        const changed               = withFields();
+        changed.receipt.total_hours = 10;
+        assert.equal(isValid(changed), false);
+    });
+
+    for (const [name, build] of [
+        ['signed by the payee itself', () => withFields({}, payee)],
+        ['for another escrow', () => withFields({escrow_address_base: other.address_base})],
+        ['for another payee wallet', () => withFields({address_key_identifier: other.address_base})],
+        ['with a sequence of 0', () => withFields({sequence: 0})],
+        ['with a negative total', () => withFields({total_bytes: -1})],
+        ['without the escrow\'s total', () => {
+            const {receipt: body} = withFields();
+            const missing         = _.omit(body, ['total_bytes']);
+            return {receipt: missing, receipt_signature: escrow.signReceipt(missing, payer.private_key)};
+        }],
+        ['without the receipt date', () => {
+            const {receipt: body} = withFields();
+            const missing         = _.omit(body, ['receipt_date']);
+            return {receipt: missing, receipt_signature: escrow.signReceipt(missing, payer.private_key)};
+        }]
+    ]) {
+        test(`refuses one ${name}`, () => assert.equal(isValid(build()), false));
+    }
+
+    describe('claim (walletUtils.isValidTransactionObject)', () => {
+        for (const [name, expected, build] of [
+            ['takes what its total earns, rest back to the escrow', true,
+                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [payee], entry: {action: 'claim', ...withFields()}})],
+            ['an application amount above what the total earns takes no more', false,
+                () => spend({outputList: [walletOutput(199000)], signerList: [payee], entry: {action: 'claim', ...withFields({total_amount: 200000, total_hours: 10})}})],
+            ['takes 1 portion more than its total', false,
+                () => spend({outputList: [walletOutput(119000), escrowOutput(80000)], signerList: [payee], entry: {action: 'claim', ...withFields()}})]
         ]) {
             test(`${expected ? 'accepts' : 'refuses'} a claim: ${name}`, () => assert.equal(isValidTransaction(build()), expected));
         }

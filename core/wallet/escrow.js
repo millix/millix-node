@@ -25,22 +25,15 @@ const MULTISIG_TERMS_KEY_LIST = [
     'unlock_date',
     'nonce'
 ].sort();
-const RECEIPT_KEY_LIST = [
+// the escrow's own receipt fields: every receipt has them, and an
+// application may add its own
+export const ESCROW_RECEIPT_KEY_LIST = [
     'version',
     'escrow_address_base',
     'address_key_identifier',
     'total_bytes',
     'sequence',
     'receipt_date'
-].sort();
-// a storage receipt is a receipt that also names the file copy, the period
-// it covers and the amount earned so far (net/cloud-storage.js)
-const STORAGE_RECEIPT_KEY_LIST = [
-    ...RECEIPT_KEY_LIST,
-    'copy_id',
-    'period_start',
-    'period_end',
-    'total_amount'
 ].sort();
 
 export const ESCROW_ACTION_CLAIM  = 'claim';
@@ -68,12 +61,15 @@ export const ESCROW_ACTION_SIGN   = 'sign';
  *
  * the payee key is the key of the payee wallet's key identifier, and a
  * receipt names the payee by that key identifier (address_key_identifier).
- * a receipt states the running total of bytes the payer acknowledges, and
- * earns whole portions of it. for data carried (the vpn) these are the bytes
- * received. for data kept (storage) they are the bytes the payee proved it
- * holds: a storage receipt is the same receipt with the file copy, the
- * period covered and the amount earned, which must be what its total earns
- * by the terms. both kinds release an escrow by the same claim.
+ * a receipt states the running total of units the payer acknowledges
+ * (total_bytes), and earns whole portions of it. the escrow is generic: an
+ * application decides what a unit is (bytes carried for the vpn, bytes kept
+ * for storage) and may add fields of its own to a receipt. the payer's
+ * signature covers every field, every node checks only the escrow's own
+ * (ESCROW_RECEIPT_KEY_LIST), and the application checks its own fields by
+ * its own rules (net/vpn/vpn-exit.js for the vpn, net/cloud-storage.js for
+ * storage). a claim takes only what total_bytes earns by the terms, whatever
+ * else the receipt says.
  *
  * these rules run in walletUtils.isValidTransactionObject, so every node
  * applies them when it verifies a transaction.
@@ -259,25 +255,16 @@ class Escrow {
         return signature.sign(objectHash.getHashBuffer(receipt), privateKeyBuffer);
     }
 
-    isStorageReceipt(receipt) {
-        return _.isPlainObject(receipt) && _.isEqual(_.keys(receipt).sort(), STORAGE_RECEIPT_KEY_LIST);
-    }
-
     /**
-     * the fields a storage receipt adds: the copy, a period that does not
-     * end before it starts, and the amount its total earns by the terms
+     * a receipt for these terms and this escrow, signed by the payer key:
+     * the escrow's own fields (ESCROW_RECEIPT_KEY_LIST) present and valid.
+     * fields an application adds are covered by the signature and left to
+     * that application to check.
      */
-    _isValidStorageReceipt(terms, receipt) {
-        return typeof receipt.copy_id === 'string' && /^[0-9a-f]{32}$/.test(receipt.copy_id) &&
-               this._isPositiveInteger(receipt.period_start) &&
-               Number.isInteger(receipt.period_end) && receipt.period_end >= receipt.period_start &&
-               receipt.total_amount === this.getEarnedAmount(terms, receipt.total_bytes);
-    }
-
     isValidReceipt(terms, receipt, receiptSignature, addressBase) {
         try {
             return _.isPlainObject(receipt) &&
-                   (_.isEqual(_.keys(receipt).sort(), RECEIPT_KEY_LIST) || (this.isStorageReceipt(receipt) && this._isValidStorageReceipt(terms, receipt))) &&
+                   _.every(ESCROW_RECEIPT_KEY_LIST, key => _.has(receipt, key)) &&
                    receipt.version === config.ESCROW_RECEIPT_VERSION &&
                    receipt.escrow_address_base === addressBase &&
                    receipt.address_key_identifier === this.getAddressFromPublicKey(terms.payee_public_key) &&
