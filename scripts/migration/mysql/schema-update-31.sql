@@ -1,0 +1,4 @@
+-- schema-update-31 (SQLite: renames the node_id column a first version of
+-- migrations 24 to 28 left in the escrow and tangled cloud tables). The MySQL
+-- schema (scripts/mysql/schema/) starts at version 29 with those columns named
+-- as the node uses them, so this version changes nothing.

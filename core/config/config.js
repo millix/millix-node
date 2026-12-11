@@ -1136,7 +1136,7 @@ DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_QUEUE        = 'millix_transactio
 DATABASE_CONNECTION.FILENAME_TRANSACTION_SPEND_WALLET_QUEUE = 'millix_transaction_spend_wallet_queue.sqlite';
 DATABASE_CONNECTION.FILENAME_TRANSACTION_UNRESOLVED_QUEUE   = 'millix_transaction_unresolved_queue.sqlite';
 DATABASE_CONNECTION.FILENAME_JOB_ENGINE                     = 'millix_job_engine.sqlite';
-DATABASE_CONNECTION.SCHEMA_VERSION                          = '30';
+DATABASE_CONNECTION.SCHEMA_VERSION                          = '31';
 
 /**
  * sets what differs between the engines in a DATABASE_CONNECTION: the
