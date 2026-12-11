@@ -8,6 +8,7 @@ import walletUtils from '../core/wallet/wallet-utils';
 import objectHash from '../core/crypto/object-hash';
 import escrow from '../core/wallet/escrow';
 import walletEscrow from '../core/wallet/wallet-escrow';
+import cloudStorage from '../net/cloud-storage';
 import {
     buildTransaction,
     escrowInput,
@@ -42,7 +43,6 @@ const terms         = {
 };
 const escrowAddress = escrow.getEscrowAddress(terms);
 const copyID        = newNonce();
-const rentalID      = 'a1b2c3d4e5f6'; // a machine id as the browser makes it (6 random bytes)
 
 function receipt(totalBytes, signer = payer, overrides = {}) {
     const body = {
@@ -76,32 +76,6 @@ function storageReceipt(portionCount, overrides = {}, signer = payer) {
         total_amount          : portionCount * terms.portion_amount,
         sequence              : portionCount + 1,
         receipt_date          : startDate + portionCount * 300,
-        ...overrides
-    };
-    Object.keys(body).forEach(key => body[key] === undefined && delete body[key]);
-    return {
-        receipt          : body,
-        receipt_signature: escrow.signReceipt(body, signer.private_key)
-    };
-}
-
-/**
- * a machine receipt for hourCount hours owed: the receipt with the rental,
- * the period covered, the hours and the amount earned; an hour is a portion
- */
-function machineReceipt(hourCount, overrides = {}, signer = payer) {
-    const body = {
-        version               : config.ESCROW_RECEIPT_VERSION,
-        escrow_address_base   : escrowAddress.address_base,
-        address_key_identifier: payee.address_base,
-        rental_id             : rentalID,
-        period_start          : startDate,
-        period_end            : startDate + hourCount * 3600,
-        total_hours           : hourCount,
-        total_bytes           : hourCount * terms.portion_bytes,
-        total_amount          : Math.min(terms.amount, hourCount * terms.portion_amount),
-        sequence              : hourCount + 1,
-        receipt_date          : startDate + hourCount * 3600,
         ...overrides
     };
     Object.keys(body).forEach(key => body[key] === undefined && delete body[key]);
@@ -355,14 +329,14 @@ describe('escrow spend rules (walletUtils.isValidTransactionObject)', () => {
     });
 });
 
-describe('storage receipt', () => {
+describe('storage receipt (cloudStorage.isValidStorageReceipt)', () => {
     function isValid({receipt: body, receipt_signature}, addressBase = escrowAddress.address_base, receiptTerms = terms) {
-        return escrow.isValidReceipt(receiptTerms, body, receipt_signature, addressBase);
+        return cloudStorage.isValidStorageReceipt(receiptTerms, body, receipt_signature, addressBase);
     }
 
     test('is valid for its escrow, its payee and the payer key, with the copy, the period and the amount its total earns', () => {
         assert.equal(isValid(storageReceipt(5)), true);
-        assert.equal(escrow.isStorageReceipt(storageReceipt(5).receipt), true);
+        assert.equal(cloudStorage.isStorageReceipt(storageReceipt(5).receipt), true);
         // a first receipt, which names the copy and has earned nothing
         assert.equal(isValid(storageReceipt(0)), true);
         // all 10 portions, and a total beyond them: the amount stops at
@@ -373,10 +347,11 @@ describe('storage receipt', () => {
         assert.equal(isValid(storageReceipt(5, {total_bytes: 5 * terms.portion_bytes + 51200})), true);
     });
 
-    test('a receipt for data carried is still valid, and is not a storage receipt', () => {
-        assert.equal(isValid(receipt(512000)), true);
-        assert.equal(escrow.isStorageReceipt(receipt(512000).receipt), false);
-        assert.equal(escrow.isStorageReceipt(null), false);
+    test('a receipt for data carried is a valid escrow receipt, and is not a storage receipt', () => {
+        assert.equal(escrow.isValidReceipt(terms, receipt(512000).receipt, receipt(512000).receipt_signature, escrowAddress.address_base), true);
+        assert.equal(isValid(receipt(512000)), false);
+        assert.equal(cloudStorage.isStorageReceipt(receipt(512000).receipt), false);
+        assert.equal(cloudStorage.isStorageReceipt(null), false);
     });
 
     for (const [name, build] of [
@@ -457,110 +432,63 @@ describe('storage receipt', () => {
     });
 });
 
-describe('machine receipt', () => {
-    function isValid({receipt: body, receipt_signature}, addressBase = escrowAddress.address_base, receiptTerms = terms) {
-        return escrow.isValidReceipt(receiptTerms, body, receipt_signature, addressBase);
-    }
+describe('a receipt with fields an application adds', () => {
+    // an application's own fields, here what a rented machine might add: the
+    // escrow checks only its own fields, and the payer's signature covers all
+    const withFields = (overrides = {}, signer = payer) => receipt(5 * terms.portion_bytes, signer, {
+        rental_id   : 'a1b2c3d4e5f6',
+        total_hours : 5,
+        total_amount: 5 * terms.portion_amount,
+        ...overrides
+    });
+    const isValid    = ({receipt: body, receipt_signature}) => escrow.isValidReceipt(terms, body, receipt_signature, escrowAddress.address_base);
 
-    test('is valid for its escrow, its payee and the payer key, with the rental, the period, the hours and the amount they earn', () => {
-        assert.equal(isValid(machineReceipt(5)), true);
-        assert.equal(escrow.isMachineReceipt(machineReceipt(5).receipt), true);
-        assert.equal(escrow.isStorageReceipt(machineReceipt(5).receipt), false);
-        // a first receipt, which names the rental and is owed nothing yet
-        assert.equal(isValid(machineReceipt(0)), true);
-        // all 10 hours, and hours beyond them: the amount stops at the
-        // escrow's
-        assert.equal(isValid(machineReceipt(10)), true);
-        assert.equal(isValid(machineReceipt(11)), true);
-        // hours from more than one start: more hours than the period spans
-        assert.equal(isValid(machineReceipt(3, {period_end: startDate + 7200})), true);
-        // a rental id of 32 hex characters, as a copy id
-        assert.equal(isValid(machineReceipt(5, {rental_id: newNonce()})), true);
+    test('is valid: the escrow checks its own fields and the payer signature, not the application\'s', () => {
+        assert.equal(isValid(withFields()), true);
+        // the application's values are its own business: the escrow does not judge them
+        assert.equal(isValid(withFields({total_hours: 'five', total_amount: 1})), true);
+        assert.equal(isValid(withFields({period: {start: startDate, end: startDate + 3600}})), true);
     });
 
-    test('a receipt for data carried or data kept is still valid, and is not a machine receipt', () => {
-        assert.equal(isValid(receipt(512000)), true);
-        assert.equal(isValid(storageReceipt(5)), true);
-        assert.equal(escrow.isMachineReceipt(receipt(512000).receipt), false);
-        assert.equal(escrow.isMachineReceipt(storageReceipt(5).receipt), false);
-        assert.equal(escrow.isMachineReceipt(null), false);
+    test('the escrow has no application\'s receipt kinds', () => {
+        assert.equal(escrow.isStorageReceipt, undefined);
+        assert.equal(escrow.isMachineReceipt, undefined);
+    });
+
+    test('refuses one whose application field changed after signing', () => {
+        const changed               = withFields();
+        changed.receipt.total_hours = 10;
+        assert.equal(isValid(changed), false);
     });
 
     for (const [name, build] of [
-        ['signed by another key', () => machineReceipt(5, {}, other)],
-        ['signed by the payee itself', () => machineReceipt(5, {}, payee)],
-        ['for another escrow', () => machineReceipt(5, {escrow_address_base: other.address_base})],
-        ['for another payee wallet (key identifier)', () => machineReceipt(5, {address_key_identifier: other.address_base})],
-        ['whose amount is more than its hours earn', () => machineReceipt(5, {total_amount: 6 * terms.portion_amount})],
-        ['whose amount is less than its hours earn', () => machineReceipt(5, {total_amount: 4 * terms.portion_amount})],
-        ['whose amount is more than the escrow', () => machineReceipt(11, {total_amount: 11 * terms.portion_amount})],
-        ['whose total is more portions than its hours', () => machineReceipt(5, {total_bytes: 6 * terms.portion_bytes, total_amount: 6 * terms.portion_amount})],
-        ['whose total is part of an hour more than its hours', () => machineReceipt(5, {total_bytes: 5 * terms.portion_bytes + 51200})],
-        ['whose hours are more than its total', () => machineReceipt(5, {total_hours: 6})],
-        ['with part of an hour', () => machineReceipt(5, {total_hours: 5.5})],
-        ['with negative hours', () => machineReceipt(0, {total_hours: -1, total_bytes: -terms.portion_bytes, total_amount: 0})],
-        ['without the hours', () => machineReceipt(5, {total_hours: undefined})],
-        ['without the rental', () => machineReceipt(5, {rental_id: undefined})],
-        ['without the amount', () => machineReceipt(5, {total_amount: undefined})],
-        ['without the period', () => machineReceipt(5, {period_start: undefined, period_end: undefined})],
-        ['naming a copy as well as the rental', () => machineReceipt(5, {copy_id: copyID})],
-        ['with a rental id that is not hex', () => machineReceipt(5, {rental_id: 'machine-1'})],
-        ['with a rental id shorter than 6 bytes', () => machineReceipt(5, {rental_id: 'a1b2c3d4e5'})],
-        ['with a rental id longer than 32 bytes', () => machineReceipt(5, {rental_id: 'a'.repeat(66)})],
-        ['with a rental id that is not text', () => machineReceipt(5, {rental_id: 15601})],
-        ['with a period that ends before it starts', () => machineReceipt(5, {period_end: startDate - 1})],
-        ['with a period start that is not a date', () => machineReceipt(5, {period_start: 0})],
-        ['with a sequence of 0', () => machineReceipt(5, {sequence: 0})],
-        ['with an extra field', () => machineReceipt(5, {note: 'x'})]
+        ['signed by the payee itself', () => withFields({}, payee)],
+        ['for another escrow', () => withFields({escrow_address_base: other.address_base})],
+        ['for another payee wallet', () => withFields({address_key_identifier: other.address_base})],
+        ['with a sequence of 0', () => withFields({sequence: 0})],
+        ['with a negative total', () => withFields({total_bytes: -1})],
+        ['without the escrow\'s total', () => {
+            const {receipt: body} = withFields();
+            const missing         = _.omit(body, ['total_bytes']);
+            return {receipt: missing, receipt_signature: escrow.signReceipt(missing, payer.private_key)};
+        }],
+        ['without the receipt date', () => {
+            const {receipt: body} = withFields();
+            const missing         = _.omit(body, ['receipt_date']);
+            return {receipt: missing, receipt_signature: escrow.signReceipt(missing, payer.private_key)};
+        }]
     ]) {
-        test(`refuses a receipt ${name}`, () => assert.equal(isValid(build()), false));
+        test(`refuses one ${name}`, () => assert.equal(isValid(build()), false));
     }
-
-    test('refuses a receipt changed after signing', () => {
-        const raised = machineReceipt(5);
-        Object.assign(raised.receipt, {
-            total_hours : 10,
-            total_bytes : 10 * terms.portion_bytes,
-            total_amount: 10 * terms.portion_amount
-        });
-        assert.equal(isValid(raised), false);
-        const moved             = machineReceipt(5);
-        moved.receipt.rental_id = 'f6e5d4c3b2a1';
-        assert.equal(isValid(moved), false);
-        const extended              = machineReceipt(5);
-        extended.receipt.period_end += 3600;
-        assert.equal(isValid(extended), false);
-    });
-
-    test('refuses a receipt under other terms', () => {
-        assert.equal(isValid(machineReceipt(5), escrowAddress.address_base, {...terms, payee_public_key: other.public_key}), false);
-        assert.equal(isValid(machineReceipt(5), escrowAddress.address_base, {...terms, payer_public_key: other.public_key}), false);
-        // twice the hour's price: the amount is no longer what the hours earn
-        assert.equal(isValid(machineReceipt(5), escrowAddress.address_base, {...terms, portion_amount: 40000, amount: 400000}), false);
-    });
 
     describe('claim (walletUtils.isValidTransactionObject)', () => {
         for (const [name, expected, build] of [
-            ['payee signs, 5 hours owed, rest back to the escrow', true,
-                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5)}})],
-            ['all 10 hours owed, nothing back to the escrow', true,
-                () => spend({outputList: [walletOutput(199000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(10)}})],
-            ['takes 1 hour more than the receipt', false,
-                () => spend({outputList: [walletOutput(119000), escrowOutput(80000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5)}})],
-            ['the first receipt, which is owed nothing, takes an hour', false,
-                () => spend({outputList: [walletOutput(19000), escrowOutput(180000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(0)}})],
-            ['a receipt whose period moved on while its hours did not takes the hours of that time', false,
-                () => spend({outputList: [walletOutput(159000), escrowOutput(40000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5, {period_end: startDate + 8 * 3600, sequence: 9})}})],
-            ['receipt hours raised above its total', false,
-                () => spend({outputList: [walletOutput(199000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5, {total_hours: 10, total_amount: 200000})}})],
-            ['receipt signed by the payee itself', false,
-                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5, {}, payee)}})],
-            ['receipt for another escrow', false,
-                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5, {escrow_address_base: other.address_base})}})],
-            ['signed by a third key, not the payee', false,
-                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [other], entry: {action: 'claim', ...machineReceipt(5)}})],
-            ['returns the rest to a wallet address instead of the escrow', false,
-                () => spend({outputList: [walletOutput(99000), walletOutput(100000, payerWallet)], signerList: [payee], entry: {action: 'claim', ...machineReceipt(5)}})]
+            ['takes what its total earns, rest back to the escrow', true,
+                () => spend({outputList: [walletOutput(99000), escrowOutput(100000)], signerList: [payee], entry: {action: 'claim', ...withFields()}})],
+            ['an application amount above what the total earns takes no more', false,
+                () => spend({outputList: [walletOutput(199000)], signerList: [payee], entry: {action: 'claim', ...withFields({total_amount: 200000, total_hours: 10})}})],
+            ['takes 1 portion more than its total', false,
+                () => spend({outputList: [walletOutput(119000), escrowOutput(80000)], signerList: [payee], entry: {action: 'claim', ...withFields()}})]
         ]) {
             test(`${expected ? 'accepts' : 'refuses'} a claim: ${name}`, () => assert.equal(isValidTransaction(build()), expected));
         }

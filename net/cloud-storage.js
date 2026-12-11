@@ -65,8 +65,11 @@ const COPY_ID_PATTERN = /^[0-9a-f]{32}$/;
  *   sequence             1 for the first receipt, one more for each next
  *   receipt_date         when it was signed
  *
- * every node checks it in a claim (escrow.isValidReceipt), so a claim
- * cannot take more than total_amount.
+ * every node checks the escrow's own fields in a claim
+ * (escrow.isValidReceipt), so a claim cannot take more than total_bytes
+ * earns; the fields storage adds, and that total_amount is what total_bytes
+ * earns, are checked here (isValidStorageReceipt), by the renter and the
+ * host.
  *
  * what this does not protect against:
  *
@@ -108,7 +111,41 @@ const COPY_ID_PATTERN = /^[0-9a-f]{32}$/;
  * something neither side picks (a later transaction's id), and a claim
  * would carry the proof in place of the renter's signature.
  */
+// a storage receipt is an escrow receipt that also names the file copy, the
+// period it covers and the amount earned so far
+const STORAGE_RECEIPT_KEY_LIST = [
+    'version',
+    'escrow_address_base',
+    'address_key_identifier',
+    'total_bytes',
+    'sequence',
+    'receipt_date',
+    'copy_id',
+    'period_start',
+    'period_end',
+    'total_amount'
+].sort();
+
 class CloudStorage {
+    isStorageReceipt(receipt) {
+        return _.isPlainObject(receipt) && _.isEqual(_.keys(receipt).sort(), STORAGE_RECEIPT_KEY_LIST);
+    }
+
+    /**
+     * a valid escrow receipt (escrow.isValidReceipt) with exactly the
+     * fields storage adds, and valid: the copy (32 hex characters), a
+     * period that does not end before it starts, and the amount its total
+     * earns by the terms
+     */
+    isValidStorageReceipt(terms, receipt, receiptSignature, addressBase) {
+        return this.isStorageReceipt(receipt) &&
+               typeof receipt.copy_id === 'string' && /^[0-9a-f]{32}$/.test(receipt.copy_id) &&
+               Number.isInteger(receipt.period_start) && receipt.period_start > 0 &&
+               Number.isInteger(receipt.period_end) && receipt.period_end >= receipt.period_start &&
+               receipt.total_amount === escrow.getEarnedAmount(terms, receipt.total_bytes) &&
+               escrow.isValidReceipt(terms, receipt, receiptSignature, addressBase);
+    }
+
 
     _now() {
         return Math.floor(ntp.now().getTime() / 1000);
@@ -277,7 +314,7 @@ class CloudStorage {
                                    }
                                    const terms    = escrowRecord.terms;
                                    const previous = escrowRecord.receipt;
-                                   if (!escrow.isStorageReceipt(previous)) {
+                                   if (!this.isStorageReceipt(previous)) {
                                        return Promise.reject('escrow_not_storage');
                                    }
                                    const now = this._now();
@@ -386,7 +423,7 @@ class CloudStorage {
         }
 
         const escrowAddress = escrow.getEscrowAddress(terms);
-        if (!escrow.isStorageReceipt(receipt) || !escrow.isValidReceipt(terms, receipt, receiptSignature, escrowAddress.address_base)) {
+        if (!this.isValidStorageReceipt(terms, receipt, receiptSignature, escrowAddress.address_base)) {
             return Promise.reject('receipt_not_accepted');
         }
 
