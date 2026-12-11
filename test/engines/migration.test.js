@@ -1,7 +1,7 @@
 // On MySQL the node runs its own migrations (scripts/migration/mysql/ and
 // scripts/migration/mysql/shard/) from version 29 and never SQLite's: a
-// planted schema-update-30.sql runs once on the main and on the shard
-// database, a second start skips it and schema_information says 30. Run on
+// planted migration one above the node's own runs once on the main and on the shard
+// database, a second start skips it and schema_information says its version. Run on
 // the Starlink mini through ~/keel/rig/node-mysql.sh, which sets
 // MILLIX_DATABASE_*.
 // babel and the test configuration, also when run with plain node --test
@@ -21,9 +21,11 @@ const {MYSQL_MIGRATION_DIR, MYSQL_MIGRATION_SHARD_DIR} = require('../../scripts/
 
 const DATABASE      = 'millix_migration_test';
 const SQLITE_THROWS = /SQLite statement sent to MySQL/;
+// one above the node's own migrations, so the test never writes over one
+const PLANTED_VERSION = String(parseInt(config.DATABASE_CONNECTION.SCHEMA_VERSION) + 1);
 const PLANTED       = [
-    path.join(MYSQL_MIGRATION_DIR, 'schema-update-30.sql'),
-    path.join(MYSQL_MIGRATION_SHARD_DIR, 'schema-update-30.sql')
+    path.join(MYSQL_MIGRATION_DIR, `schema-update-${PLANTED_VERSION}.sql`),
+    path.join(MYSQL_MIGRATION_SHARD_DIR, `schema-update-${PLANTED_VERSION}.sql`)
 ];
 // no IF NOT EXISTS: a second run would fail on the CREATE and add a row
 const PLANTED_SQL   = '-- planted by test/engines/migration.test.js\nCREATE TABLE planted_migration (run_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY);\nINSERT INTO planted_migration () VALUES ();\n';
@@ -117,17 +119,17 @@ after(async() => {
     fs.rmSync(folder, {recursive: true, force: true});
 });
 
-test('a planted schema-update-30.sql runs once on the main and the shard database', async(t) => {
+test('a planted migration above the node\'s own runs once on the main and the shard database', async(t) => {
     await start();
     const after = await state();
     t.diagnostic('after the first start: ' + JSON.stringify(after));
     assert.strictEqual(Object.keys(after).length, 2);
     for (const name of Object.keys(after)) {
-        assert.deepStrictEqual(after[name], {version: '30', runs: 1}, name);
+        assert.deepStrictEqual(after[name], {version: PLANTED_VERSION, runs: 1}, name);
     }
 });
 
-test('a second start skips it and schema_information still says 30', async(t) => {
+test('a second start skips it and schema_information still says its version', async(t) => {
     const before = await state();
     await start();
     const after = await state();
