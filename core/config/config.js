@@ -2,7 +2,7 @@ const const_value_default = {
     'MODE_DEBUG'                : false,
     'MODE_TEST_NETWORK'         : false,
     'NODE_MILLIX_BUILD_DATE'    : 1796744425,
-    'NODE_MILLIX_VERSION'       : '1.26.4',
+    'NODE_MILLIX_VERSION'       : '1.27.0',
     'DATA_BASE_DIR_MAIN_NETWORK': './millix',
     'DATA_BASE_DIR_TEST_NETWORK': './millix-testnet',
     'DEBUG_LOG_FILTER'          : [],
@@ -52,6 +52,8 @@ const const_value_default = {
     'ESCROW_CLAIM_BEFORE_UNLOCK': 30 * 60,
     // null: the network's default below
     'ESCROW_ACTIVATION_DATE'    : null,
+    // null: the network's default below
+    'ESCROW_MULTISIG_ACTIVATION_DATE': null,
 
     // brokers (net/broker/broker.js). CLOUD_BROKER_LIST holds the brokers
     // this node knows as {address, public_key}; the first one sells this
@@ -926,6 +928,16 @@ export const ESCROW_ACTIVATION_DATE_TEST_NETWORK               = 1795996800; // 
 export const ESCROW_ACTIVATION_DATE                            = getConstValue('ESCROW_ACTIVATION_DATE') ?? (MODE_TEST_NETWORK ? ESCROW_ACTIVATION_DATE_TEST_NETWORK : ESCROW_ACTIVATION_DATE_MAIN_NETWORK);
 export const ESCROW_NODE_VERSION_MIN                           = '1.26.0';
 export const ESCROW_TERMS_VERSION                              = 1;
+// a multisig escrow (terms version 2) names any number of signer keys and a
+// threshold. its spends are valid from this transaction date on, and from
+// then on nodes refuse nodes before ESCROW_MULTISIG_NODE_VERSION_MIN.
+export const ESCROW_MULTISIG_TERMS_VERSION                     = 2;
+export const ESCROW_MULTISIG_ACTIVATION_DATE_MAIN_NETWORK      = 1799971200; // 2027-01-15 00:00 utc
+export const ESCROW_MULTISIG_ACTIVATION_DATE_TEST_NETWORK      = 1797811200; // 2026-12-21 00:00 utc
+export const ESCROW_MULTISIG_ACTIVATION_DATE                   = getConstValue('ESCROW_MULTISIG_ACTIVATION_DATE') ?? (MODE_TEST_NETWORK ? ESCROW_MULTISIG_ACTIVATION_DATE_TEST_NETWORK : ESCROW_MULTISIG_ACTIVATION_DATE_MAIN_NETWORK);
+export const ESCROW_MULTISIG_NODE_VERSION_MIN                  = '1.27.0';
+// as many signers as a transaction carries signatures
+export const ESCROW_MULTISIG_SIGNER_MAX                        = TRANSACTION_SIGNATURE_MAX;
 export const MODE_CLOUD_BROKER                                 = getConstValue('MODE_CLOUD_BROKER');
 export const CLOUD_BROKER_LIST                                 = getConstValue('CLOUD_BROKER_LIST');
 export const CLOUD_BROKER_PASS_PRICE                           = getConstValue('CLOUD_BROKER_PASS_PRICE');
@@ -1269,6 +1281,10 @@ export default {
     ESCROW_ACTIVATION_DATE,
     ESCROW_NODE_VERSION_MIN,
     ESCROW_TERMS_VERSION,
+    ESCROW_MULTISIG_TERMS_VERSION,
+    ESCROW_MULTISIG_ACTIVATION_DATE,
+    ESCROW_MULTISIG_NODE_VERSION_MIN,
+    ESCROW_MULTISIG_SIGNER_MAX,
     MODE_CLOUD_BROKER,
     CLOUD_BROKER_LIST,
     CLOUD_BROKER_PASS_PRICE,
