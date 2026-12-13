@@ -165,3 +165,21 @@ for (const [query, key] of [['getWalletUnstableTransactions', walletKey], ['find
         assert.equal(consensus._validationReservations.size, 0);
     });
 }
+
+test('a wallet payment set aside comes back once its wait is over, while newer payments keep arriving (node-158)', async t => {
+    const {main, consensus, now} = await setup(t);
+    const clock = {now: now * 1000};
+    t.mock.method(Date, 'now', () => clock.now);
+    await addTransaction(main, 'set-aside', now - 600, now - 600, walletKey);
+    await addTransaction(main, 'newer', now - 60, now - 60, walletKey);
+    consensus._setAside('set-aside', 60 * 1000);
+
+    // before its wait is over the newer payment is picked, and the wallet is never empty enough to clear the set-aside list
+    let [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(selected.transaction_id, 'newer');
+
+    // once it is over, the older payment is picked again: before, it stayed aside until the node restarted
+    clock.now += 61 * 1000;
+    [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(selected.transaction_id, 'set-aside');
+});

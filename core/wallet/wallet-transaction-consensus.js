@@ -61,6 +61,8 @@ export class WalletTransactionConsensus {
              }*/
         };
         this._transactionRetryValidation            = {};
+        // how many times each payment was set aside in a row: its next wait doubles each time (_setAside)
+        this._transactionRetryAttempt               = {};
         this._transactionObjectCache                = {};
         this._lastTransactionValidatedTimestamp     = undefined;
         this.transactionValidationCount             = 0;
@@ -106,6 +108,22 @@ export class WalletTransactionConsensus {
 
     resetTransactionValidationRejected() {
         this._transactionValidationRejected = new Set();
+    }
+
+    /**
+     * sets a payment aside after a round that settled nothing, and says when it is asked again: the wait starts at
+     * baseWait and doubles each time the payment is set aside in a row, up to CONSENSUS_VALIDATION_RETRY_WAIT_MAX. A
+     * payment set aside used to stay aside until the wallet had nothing else pending or the node restarted; with a
+     * payment arriving every minute that was hours (node-158: 78 payments made over four days settled in the two
+     * minutes after a restart)
+     */
+    _setAside(transactionID, baseWait) {
+        const attempt = (this._transactionRetryAttempt[transactionID] || 0) + 1;
+        const wait    = Math.min(baseWait * Math.pow(2, attempt - 1), config.CONSENSUS_VALIDATION_RETRY_WAIT_MAX);
+        this._transactionRetryAttempt[transactionID]    = attempt;
+        this._transactionRetryValidation[transactionID] = Date.now() + wait;
+        this._transactionValidationRejected.add(transactionID);
+        console.log('[wallet-transaction-consensus-status] set aside', transactionID, 'try', attempt, 'asked again in', Math.round(wait / 1000), 's');
     }
 
     _getValidInputOnDoubleSpend(doubleSpendTransactionID, targetTransactionId, inputs, nodeID, transactionVisitedSet, doubleSpendSet, proxyTimeStart, proxyTimeLimit, startTime) {
@@ -644,8 +662,7 @@ export class WalletTransactionConsensus {
                     return Promise.reject();
                 }
                 console.log('[wallet-transaction-consensus-validation] transaction not found. unexpected behaviour.');
-                this._transactionValidationRejected.add(transactionID);
-                this._transactionRetryValidation[transactionID] = Date.now() + 5 * 60 * 1000; // allow retry in 5min
+                this._setAside(transactionID, 5 * 60 * 1000);
                 return database.applyShards(shardID => {
                     const transactionRepository = database.getRepository('transaction', shardID);
                     return transactionRepository.deleteTransaction(transactionID);
@@ -886,8 +903,7 @@ export class WalletTransactionConsensus {
         if (consensusData.consensus_round_count === config.CONSENSUS_ROUND_VALIDATION_MAX - 1) {
             console.log('[wallet-transaction-consensus-status] could not validate transaction', transactionID, ' using ', config.CONSENSUS_ROUND_VALIDATION_MAX, 'consensus rounds');
             consensusData.active = false;
-            this._transactionValidationRejected.add(transactionID);
-            this._transactionRetryValidation[transactionID] = Date.now() + 60 * 1000; // allow retry in 1min;
+            this._setAside(transactionID, 60 * 1000);
             consensusData.resolve && consensusData.resolve();
         }
         else {
@@ -1040,8 +1056,7 @@ export class WalletTransactionConsensus {
                 if (consensusData.consensus_round_double_spend_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
-                    this._transactionValidationRejected.add(transactionID);
-                    this._transactionRetryValidation[transactionID] = Date.now() + 5 * 60 * 1000; // if required, allow retry in 5min
+                    this._setAside(transactionID, 5 * 60 * 1000);
                     console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to double spend) during consensus round number', consensusData.consensus_round_count);
                     return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs)
                                .catch(error => console.error('[wallet-transaction-consensus-status] failed to finalize double-spend transaction', transactionID, error))
@@ -1055,8 +1070,7 @@ export class WalletTransactionConsensus {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
                     console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not found reply) during consensus round number', consensusData.consensus_round_count);
-                    this._transactionValidationRejected.add(transactionID);
-                    this._transactionRetryValidation[transactionID] = Date.now() + 60 * 1000; // allow retry in 1 min
+                    this._setAside(transactionID, 60 * 1000);
                     return Promise.resolve().then(() => database.applyShards(shardID => {
                         const transactionRepository = database.getRepository('transaction', shardID);
                         return transactionRepository.timeoutTransaction(transactionID)
@@ -1073,7 +1087,8 @@ export class WalletTransactionConsensus {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
                     console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not invalid tx) during consensus round number', consensusData.consensus_round_count);
-                    this._transactionValidationRejected.add(transactionID);
+                    // invalidated below only when every round was invalid; a payment the peers split on is asked again
+                    this._setAside(transactionID, 5 * 60 * 1000);
                     if (consensusData.consensus_round_double_spend_count === 0
                         && consensusData.consensus_round_validation_count === 0) { // only invalidate the transaction if all rounds are invalid
                         return database.applyShards((shardID) => {
@@ -1108,6 +1123,7 @@ export class WalletTransactionConsensus {
                 consensusData.active                    = false;
                 this._lastTransactionValidatedTimestamp = Date.now();
                 this.transactionValidationCount++;
+                delete this._transactionRetryAttempt[transactionID];
                 return (() => {
                     if (transaction) {
                         return Promise.resolve(transaction);
@@ -1435,9 +1451,11 @@ export class WalletTransactionConsensus {
                 if ((Date.now() - this._validationWatchDogState[transactionID].timestamp) >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX) { // max life is 1.5min
                     console.log('[wallet-transaction-consensus-watchdog] killed by watch dog txid: ', transactionID, ' - consensus round: ', consensusData.consensus_round_count);
                     if (consensusData.is_wallet_transaction) {
-                        this._transactionRetryValidation[transactionID] = Date.now() + 60 * 1000; // allow retry in 1min
+                        this._setAside(transactionID, 60 * 1000);
                     }
-                    this._transactionValidationRejected.add(transactionID);
+                    else {
+                        this._transactionValidationRejected.add(transactionID);
+                    }
                     consensusData.active = false;
                     consensusData.resolve?.();
                     delete this._consensusRoundState[transactionID];
@@ -1480,6 +1498,13 @@ export class WalletTransactionConsensus {
 
     _getPendingTransactionExclusions() {
         const now = Date.now();
+        // a payment set aside with a time to ask again comes back once that time has passed
+        for (const transactionID of [...this._transactionValidationRejected]) {
+            const retryAt = this._transactionRetryValidation[transactionID];
+            if (retryAt !== undefined && retryAt <= now) {
+                this._transactionValidationRejected.delete(transactionID);
+            }
+        }
         const excluded = new Set([...this._transactionValidationRejected, ...Object.keys(this._consensusRoundState)]);
         for (const [transactionID, retryAt] of Object.entries(this._transactionRetryValidation)) {
             if (retryAt > now) {
