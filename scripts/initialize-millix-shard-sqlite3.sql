@@ -136,4 +136,4 @@ CREATE TABLE schema_information
 );
 CREATE INDEX idx_schema_information_create_date ON schema_information (create_date);
 
-INSERT INTO schema_information (key, value) VALUES ("version", "30");
+INSERT INTO schema_information (key, value) VALUES ("version", "31");

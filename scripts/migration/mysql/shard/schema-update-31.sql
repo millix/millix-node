@@ -1,0 +1,2 @@
+-- schema-update-31 (SQLite: the main database's escrow and tangled cloud
+-- tables). The shard has none of them, so this version changes nothing.
