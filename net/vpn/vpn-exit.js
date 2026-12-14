@@ -4,7 +4,7 @@ import net from 'net';
 import crypto from 'crypto';
 import network from '../network';
 import config from '../../core/config/config';
-import escrow from '../../core/wallet/escrow';
+import escrow, {ESCROW_RECEIPT_KEY_LIST} from '../../core/wallet/escrow';
 import walletEscrow from '../../core/wallet/wallet-escrow';
 import wallet from '../../core/wallet/wallet';
 import database from '../../database/database';
@@ -532,7 +532,9 @@ class VPNExit {
             return Promise.reject('receipt_total_invalid');
         }
 
-        if (receipt.sequence <= state.receipt_sequence || receipt.total_bytes < state.receipt_total_bytes ||
+        // a vpn receipt holds the escrow's own fields only (bytes received)
+        if (!_.isEqual(_.keys(receipt).sort(), ESCROW_RECEIPT_KEY_LIST) ||
+            receipt.sequence <= state.receipt_sequence || receipt.total_bytes < state.receipt_total_bytes ||
             !escrow.isValidReceipt(state.escrow_record.terms, receipt, body.signature, state.escrow_record.address_base)) {
             return Promise.reject('receipt_not_accepted');
         }

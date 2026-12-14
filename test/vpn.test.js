@@ -399,8 +399,9 @@ describe('receipts and the unreceipted gap (exit node)', () => {
         assert.equal(escrow.isValidReceipt(vpnTerms({payee_public_key: other.public_key}), receipt, receiptSignature, escrowAddress.address_base), false);
         const byOther = signedReceipt(1000, 1, other);
         assert.equal(escrow.isValidReceipt(terms, byOther.receipt, byOther.signature, escrowAddress.address_base), false);
+        // a field an application adds is the application's to check (the exit node refuses it, below)
         const extra = signedReceipt(1000, 1, pass, {note: 'x'});
-        assert.equal(escrow.isValidReceipt(terms, extra.receipt, extra.signature, escrowAddress.address_base), false);
+        assert.equal(escrow.isValidReceipt(terms, extra.receipt, extra.signature, escrowAddress.address_base), true);
         const zero = signedReceipt(1000, 0);
         assert.equal(escrow.isValidReceipt(terms, zero.receipt, zero.signature, escrowAddress.address_base), false);
     });
@@ -411,6 +412,13 @@ describe('receipts and the unreceipted gap (exit node)', () => {
         assert.deepEqual(await vpnExit._onReceipt(state, signedReceipt(2000, 1)), {receipt_total_bytes: 2000, receipt_sequence: 1});
         assert.deepEqual(await vpnExit._onReceipt(state, signedReceipt(5000, 2)), {receipt_total_bytes: 5000, receipt_sequence: 2});
         assert.deepEqual(storedList.map(({receipt}) => receipt.total_bytes), [2000, 5000]);
+    });
+
+    test('refuses a receipt with a field a vpn receipt does not have', async() => {
+        const state      = authenticatedState();
+        state.bytes_sent = 5000;
+        await assert.rejects(vpnExit._onReceipt(state, signedReceipt(2000, 1, pass, {note: 'x'})), error => error === 'receipt_not_accepted');
+        assert.deepEqual(storedList, []);
     });
 
     test('refuses a receipt for more than the exit node sent', async() => {
