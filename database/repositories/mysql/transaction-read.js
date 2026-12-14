@@ -638,6 +638,15 @@ export default Base => class TransactionReadMysql extends Base {
                    .then(([row]) => amountOf(row.total));
     }
 
+    // the stats counts (get_stat_summary): MySQL keeps one transaction table, no shard_zero
+    countAllTransactions() {
+        return this.database.query('SELECT COUNT(*) AS total FROM `transaction`').then(([row]) => amountOf(row.total) || 0);
+    }
+
+    countAllUnstableTransactions() {
+        return this.database.query('SELECT COUNT(*) AS total FROM `transaction` WHERE is_stable = 0').then(([row]) => amountOf(row.total) || 0);
+    }
+
     // the transactions of the wallet's outputs no input spends: its outputs
     // by index transaction_output_wallet_balance, each looked for among the
     // inputs by transaction_input_spent_output (output_transaction_id,
