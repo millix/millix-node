@@ -389,6 +389,47 @@ export default class Transaction {
         });
     }
 
+    /**
+     * every transaction that pays to or spends from a wallet key identifier,
+     * spent or not, one page at a time in transaction id order: what a node
+     * that began following the wallet late asks for (wallet_transaction_sync
+     * with all). getTransactionToSyncWallet answers only those still holding
+     * an unspent output to the wallet
+     * @return {Promise<[{transaction_id}]>} at most pageSize + 1, so the
+     * caller can tell whether there is another page
+     */
+    getTransactionToSyncWalletAll(addressKeyIdentifier, page = 0, pageSize = 1000) {
+        return new Promise((resolve, reject) => {
+            this.database.all(`select distinct transaction_id
+                               from (select transaction_id
+                                     from shard_zero.transaction_output
+                                     where address_key_identifier = ?1
+                                     union
+                                     select transaction_id
+                                     from transaction_output
+                                     where address_key_identifier = ?1
+                                     union
+                                     select transaction_id
+                                     from transaction_input
+                                     where address_key_identifier = ?1
+                                     union
+                                     select transaction_id
+                                     from shard_zero.transaction_input
+                                     where address_key_identifier = ?1)
+                               order by transaction_id
+                               limit ?2 offset ?3`, [
+                addressKeyIdentifier,
+                pageSize + 1,
+                page * pageSize
+            ], (err, data) => {
+                if (err) {
+                    return reject(err);
+                }
+                return resolve(data);
+            });
+        });
+    }
+
     getTransactionByAddressKeyIdentifier(addressKeyIdentifier, returnValidTransactions = false) {
         return new Promise((resolve, reject) => {
             this.database.all(`WITH transaction_wallet

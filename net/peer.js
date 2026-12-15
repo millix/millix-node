@@ -923,11 +923,12 @@ class Peer {
         });
     }
 
-    walletTransactionSyncResponse(transactions, ws) {
+    walletTransactionSyncResponse(transactions, ws, page = null) {
         const payload = {
             type   : 'wallet_transaction_sync_response',
             content: {
-                transaction_id_list: transactions
+                transaction_id_list: transactions,
+                ...(page || {})
             }
         };
 
@@ -945,17 +946,27 @@ class Peer {
         }
     }
 
-    walletTransactionSync(addressKeyIdentifier, ws) {
+    /**
+     * asks a peer for the transactions of a wallet key identifier. with all,
+     * the peer answers every one it holds, spent or not, a page at a time
+     * (page counts from 0); without it, only those still holding an unspent
+     * output to the wallet, as before
+     */
+    walletTransactionSync(addressKeyIdentifier, ws, all = false, page = 0) {
 
         if (network.registeredClients.length === 0) {
             return;
         }
 
-        console.log('[peer] requesting transaction sync for wallet: ', addressKeyIdentifier);
+        console.log('[peer] requesting transaction sync for wallet: ', addressKeyIdentifier, all ? `(all, page ${page})` : '');
         let payload = {
             type   : 'wallet_transaction_sync',
             content: {
-                address_key_identifier: addressKeyIdentifier
+                address_key_identifier: addressKeyIdentifier,
+                ...(all ? {
+                    all : true,
+                    page
+                } : {})
             }
         };
 

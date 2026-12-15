@@ -1448,8 +1448,23 @@ class Wallet {
         });
     }
 
+    /**
+     * asks every connected peer for every transaction of a wallet key
+     * identifier, spent or not (wallet_transaction_sync with all); further
+     * pages are asked as each answer says there is more
+     */
+    syncWalletTransactionsAll(addressKeyIdentifier) {
+        const wsList = network.registeredClients;
+        _.each(wsList, ws => peer.walletTransactionSync(addressKeyIdentifier, ws, true, 0));
+        return wsList.length;
+    }
+
     _onSyncWalletBalanceResponse(data, ws) {
         clearTimeout(this.walletSyncTimeoutHandler);
+        if (data.all === true && data.more === true && Number.isInteger(data.page) && data.page >= 0 && data.page < config.WALLET_TRANSACTION_SYNC_ALL_PAGE_MAX - 1 &&
+            walletUtils.isValidAddress(data.address_key_identifier)) {
+            peer.walletTransactionSync(data.address_key_identifier, ws, true, data.page + 1);
+        }
         mutex.lock(['sync-wallet-balance-response'], unlock => {
             const transactions = data.transaction_id_list || [];
             async.eachSeries(transactions, (transactionID, callback) => {
@@ -1479,6 +1494,9 @@ class Wallet {
     }
 
     _onSyncWalletBalance(data, ws) {
+        if (data.all === true) {
+            return this._onSyncWalletBalanceAll(data, ws);
+        }
 
         const addressKeyIdentifier = data.address_key_identifier;
         const cachedTransactions   = cache.getCacheItem('wallet', 'wallet_transaction_sync_' + addressKeyIdentifier);
@@ -1516,6 +1534,49 @@ class Wallet {
         }, undefined, Date.now() + config.NETWORK_LONG_TIME_WAIT_MAX * 20);
     }
 
+
+    /**
+     * answers a wallet_transaction_sync with all: one page of every
+     * transaction this node holds that pays to or spends from the wallet key
+     * identifier, spent or not, and whether there is another page
+     */
+    _onSyncWalletBalanceAll(data, ws) {
+        const addressKeyIdentifier = data.address_key_identifier;
+        const page                 = data.page;
+        if (!walletUtils.isValidAddress(addressKeyIdentifier) || !Number.isInteger(page) || page < 0 || page >= config.WALLET_TRANSACTION_SYNC_ALL_PAGE_MAX) {
+            return;
+        }
+        const pageSize = config.WALLET_TRANSACTION_SYNC_ALL_PAGE_SIZE;
+        const answer   = (transactions, socket) => {
+            const more = transactions.length > pageSize;
+            peer.walletTransactionSyncResponse(_.take(transactions, pageSize), socket, {
+                address_key_identifier: addressKeyIdentifier,
+                all                   : true,
+                page,
+                more
+            });
+        };
+        const cacheKey = `wallet_transaction_sync_all_${addressKeyIdentifier}_${page}`;
+        const cached   = cache.getCacheItem('wallet', cacheKey);
+        if (cached) {
+            return answer(cached, ws);
+        }
+        else if (mutex.getKeyQueuedSize(['transaction']) >= (config.NODE_CONNECTION_OUTBOUND_MAX + config.NODE_CONNECTION_INBOUND_MAX)) {
+            return;
+        }
+
+        const connectionID = ws.connectionID;
+        mutex.lock(['sync-wallet-balance'], unlock => {
+            const transactionRepository = database.getRepository('transaction', genesisConfig.genesis_shard_id);
+            return transactionRepository.getTransactionToSyncWalletAll(addressKeyIdentifier, page, pageSize).then(transactions => {
+                transactions = _.map(transactions, t => t.transaction_id);
+                cache.setCacheItem('wallet', cacheKey, transactions, 120000);
+                const socket = network.getWebSocketByID(connectionID);
+                socket && answer(transactions, socket);
+                unlock();
+            }).catch(() => unlock());
+        }, undefined, Date.now() + config.NETWORK_LONG_TIME_WAIT_MAX * 20);
+    }
 
     _onSyncTransactionSpendTransaction(data, ws) {
 

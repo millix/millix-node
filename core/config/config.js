@@ -883,6 +883,8 @@ export const TRANSACTION_RETRY_SYNC_MAX                        = 100;
 export const TRANSACTION_INPUT_MAX                             = 128;
 export const TRANSACTION_OUTPUT_MAX                            = 128;
 export const TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX             = 2048;
+export const WALLET_TRANSACTION_SYNC_ALL_PAGE_SIZE            = 1000; // transactions in one answer to a wallet sync that asks for all
+export const WALLET_TRANSACTION_SYNC_ALL_PAGE_MAX             = 100; // pages one such sync asks for at most
 export const TRANSACTION_PARENT_MAX                            = 16;
 export const TRANSACTION_SIGNATURE_MAX                         = 128;
 export const WALLET_TRANSACTION_CHANGE_MIN                      = TRANSACTION_FEE_DEFAULT; /* change smaller than this is not made: it goes into the fee */
@@ -1352,6 +1354,8 @@ export default {
     TRANSACTION_INPUT_MAX,
     TRANSACTION_OUTPUT_MAX,
     TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX,
+    WALLET_TRANSACTION_SYNC_ALL_PAGE_SIZE,
+    WALLET_TRANSACTION_SYNC_ALL_PAGE_MAX,
     TRANSACTION_PARENT_MAX,
     TRANSACTION_SIGNATURE_MAX,
     WALLET_TRANSACTION_CHANGE_MIN,

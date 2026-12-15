@@ -1079,6 +1079,15 @@
       "version_released": "1.27.0",
       "permission": "{\"require_identity\": true, \"private\": true}",
       "enable": true
+    },
+    {
+      "id": "9lhABqaSzAO3w0LR",
+      "name": "sync_wallet_transaction_all",
+      "description": "asks every connected peer for every transaction of a wallet key identifier, spent or not, a page at a time",
+      "method": "GET",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }
