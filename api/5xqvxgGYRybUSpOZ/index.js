@@ -19,7 +19,9 @@ class _5xqvxgGYRybUSpOZ extends Endpoint {
      * back to the escrow's own address
      * @param app
      * @param req (p0: {terms<required>, transaction_output_list<required>:
-     *     [{address_base, address_version, address_key_identifier, amount}]})
+     *     [{address_base, address_version, address_key_identifier, amount}],
+     *     transaction_output_attribute?: what rides beside the payment, as
+     *     send_transaction_with_data_from_wallet takes it})
      * @param res
      */
     handler(app, req, res) {
@@ -30,7 +32,7 @@ class _5xqvxgGYRybUSpOZ extends Endpoint {
         if (!wallet.initialized || _.isEmpty(wallet.getActiveWallets())) {
             return fail(res, 'wallet not loaded');
         }
-        walletEscrow.payFromSharedEscrow(p.terms, p.transaction_output_list)
+        walletEscrow.payFromSharedEscrow(p.terms, p.transaction_output_list, p.transaction_output_attribute || {})
                     .then(r => res.send({api_status: 'success', transaction_id: r.transaction?.transaction_id, amount_paid: r.amount_paid, amount_left: r.amount_left}))
                     .catch(e => fail(res, String(e?.message || e)));
     }

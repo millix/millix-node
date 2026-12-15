@@ -31,8 +31,8 @@ describe('shared escrow from the wallet (wallet-escrow)', () => {
         stubMethod(wallet, 'getActiveWallets', () => ({wallet: 'extended private key'}));
         stubMethod(wallet, 'getKeyIdentifierKey', () => walletKey(signer));
         stubMethod(walletEscrow, 'getEscrowInputList', () => Promise.resolve(inputList));
-        stubMethod(walletEscrow, '_sendEscrowTransaction', (inputs, outputList, by, escrowEntry) => {
-            sent = {inputs, outputList, by, escrowEntry};
+        stubMethod(walletEscrow, '_sendEscrowTransaction', (inputs, outputList, by, escrowEntry, attribute) => {
+            sent = {inputs, outputList, by, escrowEntry, attribute};
             return Promise.resolve({transaction_id: 'T'.repeat(50)});
         });
     });
@@ -66,6 +66,15 @@ describe('shared escrow from the wallet (wallet-escrow)', () => {
         assert.deepEqual(_.pick(sent.escrowEntry, ['address_base', 'action']), {address_base: address.address_base, action: 'sign'});
         assert.deepEqual(sent.escrowEntry.terms, terms);
         assert.equal(sent.by.public_key, signer.public_key);
+    });
+
+    test('what rides beside the payment goes with it, beside the escrow\'s own entry; too large, or naming escrow, it is refused', async() => {
+        const {terms} = walletEscrow.newSharedEscrow(null, 1, now() + 86400);
+        inputList     = [escrowInput(escrow.getEscrowAddress(terms), 100000)];
+        await walletEscrow.payFromSharedEscrow(terms, [{...walletAddress(receiver), amount: 1000}], {about: '{"object_guid":"task.row"}'});
+        assert.equal(sent.attribute.about, '{"object_guid":"task.row"}');
+        await assert.rejects(walletEscrow.payFromSharedEscrow(terms, [{...walletAddress(receiver), amount: 1000}], {about: 'x'.repeat(config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX)}), e => e === 'escrow_output_attribute_invalid');
+        await assert.rejects(walletEscrow.payFromSharedEscrow(terms, [{...walletAddress(receiver), amount: 1000}], {escrow: []}), e => e === 'escrow_output_attribute_invalid');
     });
 
     test('a wallet that does not sign for it, one that needs more signatures, or too little in it is refused', async() => {

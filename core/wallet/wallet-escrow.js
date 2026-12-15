@@ -146,9 +146,15 @@ class WalletEscrow {
      * @param terms the escrow's terms, as newSharedEscrow gave them
      * @param outputList [{address_base, address_version,
      *     address_key_identifier, amount}]
+     * @param outputAttribute what rides beside the payment, as
+     *     send_transaction_with_data_from_wallet takes it (its escrow key is
+     *     the escrow's own)
      * @return {Promise<{transaction, amount_paid, amount_left}>}
      */
-    payFromSharedEscrow(terms, outputList) {
+    payFromSharedEscrow(terms, outputList, outputAttribute = {}) {
+        if (!_.isPlainObject(outputAttribute) || _.has(outputAttribute, 'escrow') || JSON.stringify(outputAttribute).length > config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX) {
+            return Promise.reject('escrow_output_attribute_invalid');
+        }
         if (!escrow.isValidMultisigTerms(terms)) {
             return Promise.reject('escrow_terms_invalid');
         }
@@ -189,7 +195,7 @@ class WalletEscrow {
                             address_base: addressBase,
                             action      : ESCROW_ACTION_SIGN,
                             terms
-                        }).then(transaction => ({
+                        }, outputAttribute).then(transaction => ({
                             transaction,
                             amount_paid: amountPaid,
                             amount_left: amountLeft
@@ -305,11 +311,11 @@ class WalletEscrow {
         return escrow.getEarnedAmount(escrowRecord.terms, escrowRecord.receipt_total_bytes) - amountReleased;
     }
 
-    _sendEscrowTransaction(inputList, outputList, signer, escrowEntry) {
+    _sendEscrowTransaction(inputList, outputList, signer, escrowEntry, outputAttribute = {}) {
         const addressAttributeMap = {[signer.address_base]: {key_public: signer.public_key}};
         const privateKeyMap       = {[signer.address_base]: signer.private_key.toString('hex')};
         return wallet.processTransaction(() => wallet.signAndStoreTransaction(inputList, outputList, this._getOutputFee(), addressAttributeMap, privateKeyMap,
-            this._getTransactionVersion(), {escrow: [escrowEntry]}, false, [signer.address_base]))
+            this._getTransactionVersion(), {...outputAttribute, escrow: [escrowEntry]}, false, [signer.address_base]))
                      .then(transactionList => _.last(transactionList));
     }
 
