@@ -10,12 +10,16 @@
 // database that already holds ledger rows, and ends by comparing each table's
 // row count on both sides. The server and database name come from
 // MILLIX_DATABASE_* as for the node; run it with babel-node.
+// While it copies a table it prints a line every 10,000 rows:
+//   [import-sqlite] millix.transaction: 10,000 of 12,000,000 inserted
 import fs from 'fs';
 import path from 'path';
 import sqlite3 from 'sqlite3';
 import config, {setDatabaseEngine} from '../../core/config/config';
 
 const BATCH_SIZE  = 1000;
+const PROGRESS_ROWS = 10000;
+const thousands = number => String(number).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 const SCHEMA_DIR  = './scripts/mysql/schema';
 const KIND_SCHEMA = {
     'main'      : 'main.sql',
@@ -116,7 +120,7 @@ async function refuseLedgerRows(source) {
 // the column that stands for SQLite's rowid where the API hands it out as a cursor
 const ROW_CURSOR = 'row_cursor';
 
-async function copyTable(sqlite, pool, table) {
+async function copyTable(sqlite, pool, table, log) {
     const columns    = (await sqliteAll(sqlite, `PRAGMA table_info("${table}")`)).map(column => column.name);
     // a table with row_cursor takes each row's rowid in it
     const rowCursor  = (await pool.query('SELECT 1 AS found FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?', [pool.databaseName, table, ROW_CURSOR])).length > 0;
@@ -126,6 +130,7 @@ async function copyTable(sqlite, pool, table) {
     await pool.query(`DELETE FROM \`${table}\``);
     let copied = 0;
     let lastRowID = null;
+    const [{count: total}] = await sqliteAll(sqlite, `SELECT COUNT(*) AS count FROM "${table}"`);
     for (; ;) {
         const rows = lastRowID === null
                      ? await sqliteAll(sqlite, `SELECT rowid AS _import_rowid, ${selectList} FROM "${table}" ORDER BY rowid LIMIT ?`, [BATCH_SIZE])
@@ -137,6 +142,9 @@ async function copyTable(sqlite, pool, table) {
         const values = rows.map(row => [...columns.map(column => row[column]), ...(rowCursor ? [row._import_rowid] : [])]);
         await pool.transaction(session => session.query(`INSERT INTO \`${table}\` (${columnList}) VALUES ?`, [values]));
         copied += rows.length;
+        if (copied % PROGRESS_ROWS === 0) {
+            log(`[import-sqlite] ${pool.databaseName}.${table}: ${thousands(copied)} of ${thousands(Number(total))} inserted`);
+        }
     }
     return copied;
 }
@@ -174,7 +182,7 @@ export async function importSqlite({folder, log = () => undefined}) {
                     if (!mysqlTableSet.has(table)) {
                         throw new Error(`${source.file}: table ${table} has no MySQL twin in ${source.pool.databaseName}`);
                     }
-                    const copied                         = await copyTable(sqlite, source.pool, table);
+                    const copied                         = await copyTable(sqlite, source.pool, table, log);
                     const [{count: sqliteCount}]         = await sqliteAll(sqlite, `SELECT COUNT(*) AS count FROM "${table}"`);
                     const [{count: mysqlCount}]          = await source.pool.query(`SELECT COUNT(*) AS count FROM \`${table}\``);
                     counts[table]                        = {
