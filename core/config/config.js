@@ -882,11 +882,7 @@ export const TRANSACTION_PRUNE_COUNT                           = 1000;
 export const TRANSACTION_RETRY_SYNC_MAX                        = 100;
 export const TRANSACTION_INPUT_MAX                             = 128;
 export const TRANSACTION_OUTPUT_MAX                            = 128;
-// the largest transaction_output_attribute the wallet's send api takes, as
-// json. 4096 holds one sealed record of 1800 bytes of text: the text in its
-// json (2200), sealed with aes-256-gcm (2228), written as base64 (2972), in
-// the record that names its table and its writer (3300).
-export const TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX             = 4096;
+export const TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX             = 2048;
 export const TRANSACTION_PARENT_MAX                            = 16;
 export const TRANSACTION_SIGNATURE_MAX                         = 128;
 export const WALLET_TRANSACTION_CHANGE_MIN                      = TRANSACTION_FEE_DEFAULT; /* change smaller than this is not made: it goes into the fee */
