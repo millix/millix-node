@@ -16,6 +16,7 @@ import walletSync from './wallet-sync';
 import mutex from '../mutex';
 import {NodeVersion} from '../utils/utils';
 import escrow from './escrow';
+import fs from 'fs';
 
 
 export class WalletTransactionConsensus {
@@ -67,11 +68,94 @@ export class WalletTransactionConsensus {
     initialize() {
         this.clearState();
         task.scheduleTask('wallet_transaction_consensus_do_transaction_validation', () => this.doValidateTransaction(), 15000);
+        task.scheduleTask('wallet_transaction_consensus_recheck_invalid', () => this.recheckInvalidOnPeersWord(), 60000);
         return Promise.resolve();
     }
 
     stop() {
         task.removeTask('wallet_transaction_consensus_do_transaction_validation');
+        task.removeTask('wallet_transaction_consensus_recheck_invalid');
+    }
+
+    /**
+     * payments ruled invalid on their peers' word alone, never by this
+     * node's own check: {[transaction_id]: {checks, recheck_at}}, read from
+     * CONSENSUS_INVALID_RECHECK_PATH the first time, so they outlive a restart
+     * and clearState
+     */
+    get _invalidOnPeersWord() {
+        return this._invalidOnPeersWordKept ??= this._readInvalidOnPeersWord();
+    }
+
+    set _invalidOnPeersWord(value) {
+        this._invalidOnPeersWordKept = value;
+    }
+
+    _readInvalidOnPeersWord() {
+        try {
+            const kept = JSON.parse(fs.readFileSync(config.CONSENSUS_INVALID_RECHECK_PATH, 'utf8'));
+            return _.isPlainObject(kept) ? kept : {};
+        }
+        catch (e) {
+            return {};
+        }
+    }
+
+    _saveInvalidOnPeersWord() {
+        fs.writeFile(config.CONSENSUS_INVALID_RECHECK_PATH, JSON.stringify(this._invalidOnPeersWord), 'utf8', err => err && console.log('[wallet-transaction-consensus-status] could not keep the payments to check again', err.message));
+    }
+
+    /**
+     * a payment ruled invalid by peers' rounds alone: checked again after a
+     * wait that doubles each time, until it has been checked
+     * CONSENSUS_INVALID_RECHECK_MAX times; then it stays invalid
+     */
+    _keepInvalidOnPeersWord(transactionID) {
+        const checks = this._invalidOnPeersWord[transactionID]?.checks || 0;
+        this._invalidOnPeersWord[transactionID] = {
+            checks,
+            recheck_at: checks < config.CONSENSUS_INVALID_RECHECK_MAX ? Date.now() + config.CONSENSUS_INVALID_RECHECK_WAIT * Math.pow(2, checks) : null
+        };
+        this._saveInvalidOnPeersWord();
+    }
+
+    /**
+     * this node's own check found the fault, or the payment settled: nothing
+     * more to check again
+     */
+    _forgetInvalidOnPeersWord(transactionID) {
+        if (this._invalidOnPeersWord[transactionID]) {
+            delete this._invalidOnPeersWord[transactionID];
+            this._saveInvalidOnPeersWord();
+        }
+    }
+
+    /**
+     * puts each payment whose wait is over back to validation, as
+     * resetValidation does by hand: this node checks it itself first, then
+     * asks its peers again
+     */
+    recheckInvalidOnPeersWord() {
+        const now = Date.now();
+        const due = _.keys(this._invalidOnPeersWord).filter(transactionID => {
+            const recheckAt = this._invalidOnPeersWord[transactionID].recheck_at;
+            return recheckAt !== null && recheckAt <= now;
+        });
+        if (due.length === 0) {
+            return Promise.resolve([]);
+        }
+        due.forEach(transactionID => {
+            this._invalidOnPeersWord[transactionID].checks++;
+            this._invalidOnPeersWord[transactionID].recheck_at = null;
+            this.removeFromRetryTransactions(transactionID);
+            this.removeFromRejectedTransactions(transactionID);
+            delete this._transactionRetryAttempt[transactionID];
+        });
+        this._saveInvalidOnPeersWord();
+        return Promise.all(due.map(transactionID => {
+            console.log('[wallet-transaction-consensus-status] checking again', transactionID, 'ruled invalid on its peers\' word, check', this._invalidOnPeersWord[transactionID].checks);
+            return database.applyShards(shardID => database.getRepository('transaction', shardID).resetTransaction(transactionID)).catch(_ => _);
+        })).then(() => due);
     }
 
     isRunningValidationForWalletTransaction() {
@@ -482,6 +566,7 @@ export class WalletTransactionConsensus {
                     // A failed read or hash check never reaches this branch.
                     cache.removeCacheItem('validation', transactionID);
                     await this._persistInvalidation(transactionID);
+                    this._forgetInvalidOnPeersWord(transactionID);
                     wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
                     wallet.notifyTransactionChanged([transaction], 'transaction_validation:invalid');
                 }
@@ -862,6 +947,7 @@ export class WalletTransactionConsensus {
                     if (consensusData.consensus_round_double_spend_count === 0
                         && consensusData.consensus_round_validation_count === 0) { // only invalidate the transaction if all rounds are invalid
                         return this._persistInvalidation(transactionID).then(async () => {
+                            this._keepInvalidOnPeersWord(transactionID);
                             const payment = transaction || (await this._loadVerifiedTransaction(transactionID, false)).transaction;
                             await this.resetInputsSpentByTransaction(payment);
                             await this.resetValidTransactionSpendingFromInvalidTransaction(payment);
@@ -881,6 +967,7 @@ export class WalletTransactionConsensus {
             console.log('[wallet-transaction-consensus-status] increase number of valid rounds to', consensusData.consensus_round_validation_count, 'tx:', transactionID);
             if (consensusData.consensus_round_validation_count >= config.CONSENSUS_ROUND_VALIDATION_REQUIRED) {
                 console.log('[wallet-transaction-consensus-status] transaction', transactionID, 'validated during consensus round number', consensusData.consensus_round_count);
+                this._forgetInvalidOnPeersWord(transactionID);
                 cache.removeCacheItem('validation', transactionID);
                 consensusData.active                    = false;
                 this._lastTransactionValidatedTimestamp = Date.now();

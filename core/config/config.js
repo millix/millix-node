@@ -869,6 +869,8 @@ export const CONSENSUS_WATCHDOG_WAIT_TIME_MAX                  = getConstValue('
 export const CONSENSUS_VALIDATION_RETRY_WAIT_TIME              = 10 * 1000;
 // the longest wait before a payment set aside is asked again (wallet-transaction-consensus.js _setAside)
 export const CONSENSUS_VALIDATION_RETRY_WAIT_MAX               = 6 * 60 * 60 * 1000;
+export const CONSENSUS_INVALID_RECHECK_WAIT                    = 10 * 60 * 1000; // a payment ruled invalid on its peers' word alone is checked again after this, the wait doubling each time
+export const CONSENSUS_INVALID_RECHECK_MAX                     = 3; // times it is checked again before it stays invalid
 export const CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX         = 2;
 export const CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX         = 2;
 export const CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET      = true;
@@ -1106,6 +1108,7 @@ export const NODE_CERTIFICATE_KEY_PATH                         = DATA_BASE_DIR +
 export const NODE_CERTIFICATE_PATH                             = DATA_BASE_DIR + '/node_certificate.pem';
 export const WALLET_KEY_PATH                                   = DATA_BASE_DIR + '/millix_private_key.json';
 export const JOB_CONFIG_PATH                                   = DATA_BASE_DIR + '/job.json';
+export const CONSENSUS_INVALID_RECHECK_PATH                    = DATA_BASE_DIR + '/invalid-recheck.json'; // payments ruled invalid on peers' word alone, kept across restarts
 export const JOB_CONFIG_VERSION                                = 7;
 export const SHARD_ZERO_NAME                                   = 'shard_zero';
 export const DEBUG_LOG_FILTER                                  = getConstValue('DEBUG_LOG_FILTER');
@@ -1261,6 +1264,8 @@ export default {
     CONSENSUS_WATCHDOG_WAIT_TIME_MAX,
     CONSENSUS_VALIDATION_RETRY_WAIT_TIME,
     CONSENSUS_VALIDATION_RETRY_WAIT_MAX,
+    CONSENSUS_INVALID_RECHECK_WAIT,
+    CONSENSUS_INVALID_RECHECK_MAX,
     CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX,
     CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX,
     CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET,
@@ -1383,6 +1388,7 @@ export default {
     PEER_ROTATION_MORE_THAN_ALL,
     PEER_ROTATION_CONFIG,
     JOB_CONFIG_PATH,
+    CONSENSUS_INVALID_RECHECK_PATH,
     JOB_CONFIG_VERSION,
     DEBUG_LOG_FILTER,
     CHUNK_SIZE,
