@@ -1079,6 +1079,33 @@
       "version_released": "1.27.0",
       "permission": "{\"require_identity\": true, \"private\": true}",
       "enable": true
+    },
+    {
+      "id": "CfeKDm8A7ZmuqRUL",
+      "name": "new_shared_escrow",
+      "description": "makes the terms of a shared escrow (its signer keys, how many must sign, its unlock date) and answers its address; nothing is sent or kept",
+      "method": "POST",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "NQpm4CGYLWvYZ2BJ",
+      "name": "get_shared_escrow_balance",
+      "description": "a shared escrow's unspent outputs and their sum, from its terms",
+      "method": "POST",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "5xqvxgGYRybUSpOZ",
+      "name": "send_from_shared_escrow",
+      "description": "pays out of a shared escrow the active wallet signs for, when one signature is enough: the outputs given, the fee, the rest back to the escrow",
+      "method": "POST",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }

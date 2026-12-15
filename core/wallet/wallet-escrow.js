@@ -6,7 +6,7 @@ import config from '../config/config';
 import database from '../../database/database';
 import wallet from './wallet';
 import walletUtils from './wallet-utils';
-import escrow, {ESCROW_ACTION_CLAIM, ESCROW_ACTION_REFUND} from './escrow';
+import escrow, {ESCROW_ACTION_CLAIM, ESCROW_ACTION_REFUND, ESCROW_ACTION_SIGN} from './escrow';
 import mutex from '../mutex';
 import cache from '../cache';
 import ntp from '../ntp';
@@ -102,6 +102,109 @@ class WalletEscrow {
                            address_key_identifier : output.address_key_identifier,
                            amount                 : output.amount
                        })));
+    }
+
+    /**
+     * a shared escrow: its terms and address, signed for by these keys
+     * (signer_public_key_list, threshold of them must sign; this wallet's
+     * own key when none is given) and refundable to whoever paid in after
+     * unlockDate (unix seconds). nothing is sent and nothing is kept: the
+     * caller keeps the terms, and anyone pays into the address
+     * @return {{terms, escrow_address}}
+     */
+    newSharedEscrow(signerPublicKeyList, threshold, unlockDate) {
+        const signers = _.isEmpty(signerPublicKeyList) ? [wallet.getKeyIdentifierKey().public_key] : signerPublicKeyList;
+        const terms   = escrow.newMultisigTerms(signers, threshold || 1, unlockDate);
+        if (!escrow.isValidMultisigTerms(terms)) {
+            throw 'escrow_terms_invalid';
+        }
+        return {
+            terms,
+            escrow_address: escrow.getEscrowAddress(terms).address
+        };
+    }
+
+    /**
+     * a shared escrow's unspent outputs and their sum
+     * @return {Promise<{escrow_address, balance, output_list}>}
+     */
+    getSharedEscrowBalance(terms) {
+        if (!escrow.isValidMultisigTerms(terms)) {
+            return Promise.reject('escrow_terms_invalid');
+        }
+        return this.getEscrowInputList(terms).then(inputList => ({
+            escrow_address: escrow.getEscrowAddress(terms).address,
+            balance       : _.sum(_.map(inputList, input => input.amount)),
+            output_list   : inputList
+        }));
+    }
+
+    /**
+     * pays out of a shared escrow this wallet signs for, when one signature
+     * is enough: to the outputs given, the fee (TRANSACTION_FEE_PROXY), and
+     * what is left back to the escrow's own address
+     * @param terms the escrow's terms, as newSharedEscrow gave them
+     * @param outputList [{address_base, address_version,
+     *     address_key_identifier, amount}]
+     * @return {Promise<{transaction, amount_paid, amount_left}>}
+     */
+    payFromSharedEscrow(terms, outputList) {
+        if (!escrow.isValidMultisigTerms(terms)) {
+            return Promise.reject('escrow_terms_invalid');
+        }
+        const walletKey = wallet.getKeyIdentifierKey();
+        if (!_.includes(terms.signer_public_key_list, walletKey.public_key)) {
+            return Promise.reject('escrow_not_a_signer');
+        }
+        if (terms.threshold !== 1) {
+            return Promise.reject('escrow_needs_more_signatures');
+        }
+        if (!Array.isArray(outputList) || outputList.length === 0 || outputList.length > config.TRANSACTION_OUTPUT_MAX - 1 ||
+            !_.every(outputList, output => Number.isInteger(output.amount) && output.amount > 0 && _.isString(output.address_base) && _.isString(output.address_version) && _.isString(output.address_key_identifier))) {
+            return Promise.reject('escrow_output_invalid');
+        }
+        const {address_base: addressBase} = escrow.getEscrowAddress(terms);
+        return new Promise((resolve, reject) => {
+            mutex.lock([`escrow_${addressBase}`], unlock => {
+                this.getEscrowInputList(terms)
+                    .then(inputList => {
+                        const amountLocked = _.sum(_.map(inputList, input => input.amount));
+                        const amountPaid   = _.sum(_.map(outputList, output => output.amount));
+                        const amountLeft   = amountLocked - amountPaid - config.TRANSACTION_FEE_PROXY;
+                        if (inputList.length === 0 || amountLeft < 0) {
+                            return Promise.reject('escrow_balance_too_small');
+                        }
+                        const outputs = _.map(outputList, output => _.pick(output, ['address_base', 'address_version', 'address_key_identifier', 'amount']));
+                        if (amountLeft > 0) {
+                            outputs.push({
+                                ..._.pick(escrow.getEscrowAddress(terms), ['address_base', 'address_version', 'address_key_identifier']),
+                                amount: amountLeft
+                            });
+                        }
+                        return this._sendEscrowTransaction(inputList, outputs, {
+                            address_base: walletKey.address_key_identifier,
+                            public_key  : walletKey.public_key,
+                            private_key : walletKey.private_key
+                        }, {
+                            address_base: addressBase,
+                            action      : ESCROW_ACTION_SIGN,
+                            terms
+                        }).then(transaction => ({
+                            transaction,
+                            amount_paid: amountPaid,
+                            amount_left: amountLeft
+                        }));
+                    })
+                    .then(result => {
+                        unlock();
+                        resolve(result);
+                    })
+                    .catch(e => {
+                        unlock();
+                        reject(e?.error || e);
+                    });
+            });
+        });
     }
 
     /**
