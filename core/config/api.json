@@ -1079,6 +1079,15 @@
       "version_released": "1.27.0",
       "permission": "{\"require_identity\": true, \"private\": true}",
       "enable": true
+    },
+    {
+      "id": "ZF7gdxVLWfzufugw",
+      "name": "sign_message_from_wallet",
+      "description": "signs a message with the active wallet's own key, over a prefix that no transaction carries, and answers the key identifier, its public key and the signature",
+      "method": "POST",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }
