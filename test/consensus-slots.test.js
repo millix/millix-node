@@ -278,6 +278,7 @@ function setupPeerConsensus(t, inputs = []) {
     repository.normalizeTransactionObject = value => value;
     repository.findInvalidInputSource = async() => undefined;
     t.mock.method(database, 'firstShards', async callback => callback('shard_zero'));
+    t.mock.method(walletUtils, 'isValidTransactionHash', () => true);
     t.mock.method(walletUtils, 'verifyTransaction', async() => [true]);
     const socket = {nodeID: 'peer'};
     t.mock.method(consensus, '_selectNodesForConsensusRound', () => [socket]);
@@ -322,99 +323,41 @@ test('a peer request completing after reset only belongs to its original round',
 const invalidInput = {output_transaction_id: 'invalid-source', output_position: 1, output_shard_id: 'shard_zero'};
 const healthyInput = {output_transaction_id: 'healthy-source', output_position: 0, output_shard_id: 'shard_zero'};
 
-for (const writeFails of [false, true]) {
-    const name = writeFails ? 'advances after an invalidation write fails' : 'invalidates a target with an invalid input and advances';
-    test(name, {timeout: 5000}, async t => {
-        const {consensus, reads, repository, requests, timers} = setupPeerConsensus(t, [healthyInput, invalidInput]);
-        const fetch = t.mock.method(repository, 'getTransactionObject');
-        repository.findInvalidInputSource = async inputs => inputs.find(input => input === invalidInput);
-        const storedStatus = new Map();
-        repository.invalidateTransaction = async transactionID => {
-            if (writeFails) {
-                throw new Error('invalidation write failed');
-            }
-            storedStatus.set(transactionID, 3);
-        };
-        const clearedCache = t.mock.method(repository, 'clearTransactionObjectCache');
-        const validSource = {status: 1, is_stable: 1, stable_date: Math.floor(Date.now() / 1000) - 601};
-        repository.getTransaction = async id => id === healthyInput.output_transaction_id ? validSource : undefined;
-        repository.getTransactionOutputs = async id => id === healthyInput.output_transaction_id ?
-            [{...validSource, output_position: healthyInput.output_position, is_double_spend: 0}] : [];
-        repository.listTransactionSpendingOutput = async() => [];
-        repository.listTransactionInput = async() => [];
-        repository.resetTransaction = async() => {};
-        const resetSource = t.mock.method(repository, 'resetTransaction');
-        t.mock.method(database, 'applyShardZeroAndShardRepository', async(name, shardID, callback) => callback(repository));
-        const notify = t.mock.method(wallet, 'notifyTransactionChanged', () => {});
-        const logError = t.mock.method(console, 'error', () => {});
-
-        const validation = consensus.doValidateTransaction();
-        await select(reads[0], 'target');
-        assert.deepEqual(requests, []);
-        await validation;
-        assertSlots(consensus, 0, 0);
-        assert.equal(consensus.getRejectedTransactionList().has('target'), true);
-        assert.ok(consensus.getRetryTransactionList().target > Date.now());
-        assert.equal(fetch.mock.callCount(), 1, 'reuse the transaction already read by this round');
-        assert.equal(clearedCache.mock.calls[0].arguments[0], 'target');
-
-        if (writeFails) {
-            assert.equal(storedStatus.has('target'), false);
-            assert.equal(resetSource.mock.callCount(), 0);
-            assert.equal(notify.mock.callCount(), 0);
-            assert.match(logError.mock.calls[0].arguments[2].message, /shard_zero/);
-            assert.ok(timers.mock.calls.some(call => call.arguments[1] > 0));
-        }
-        else {
-            assert.equal(storedStatus.get('target'), 3);
-            assert.deepEqual(resetSource.mock.calls.map(call => call.arguments[0]), ['healthy-source']);
-            assert.equal(notify.mock.calls[0].arguments[1], 'transaction_validation:invalid');
-            assert.equal(logError.mock.callCount(), 0);
-        }
-
-        repository.findInvalidInputSource = async() => undefined;
-        const nextCalls = timers.mock.calls.filter(call => call.arguments[1] === 0);
-        assert.equal(nextCalls.length, 1);
-        const [runNext] = nextCalls[0].arguments;
-        runNext();
-        await select(reads[1], 'next-target');
-        assert.deepEqual(requests.map(request => request.transactionID), ['next-target']);
-
-        if (writeFails) {
-            const [endBackoff] = timers.mock.calls.find(call => call.arguments[1] > 0).arguments;
-            endBackoff();
-            assert.equal(consensus.getRejectedTransactionList().has('target'), false);
-        }
-        consensus.clearState();
-        await flush();
-    });
-}
-
-test('a local input read error lets the round proceed to peers', {timeout: 5000}, async t => {
-    const {consensus, reads, repository, requests} = setupPeerConsensus(t, [healthyInput]);
-    repository.findInvalidInputSource = async() => {
-        throw new Error('local input read failed');
-    };
+test('a local invalid input flag cannot bypass independent peer validation', {timeout: 5000}, async t => {
+    const {consensus, reads, repository, requests} = setupPeerConsensus(t, [healthyInput, invalidInput]);
+    repository.findInvalidInputSource = t.mock.fn(async () => invalidInput);
+    repository.invalidateTransaction = t.mock.fn();
     const validation = consensus.doValidateTransaction();
-
     await select(reads[0], 'target');
     assert.deepEqual(requests.map(request => request.transactionID), ['target']);
-
+    assert.equal(repository.invalidateTransaction.mock.callCount(), 0);
+    assert.equal(consensus.getRejectedTransactionList().has('target'), false);
     consensus.clearState();
     await validation;
 });
 
-test('a pending input lookup blocks early votes and cannot invalidate a replacement round', {timeout: 5000}, async t => {
+test('an unavailable transaction releases its slot without invalidation or a peer request', {timeout: 5000}, async t => {
+    const {consensus, reads, repository, requests} = setupPeerConsensus(t);
+    repository.getTransactionObject = async () => { throw Error('local read failed'); };
+    repository.invalidateTransaction = t.mock.fn();
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'unavailable');
+    await validation;
+    assert.deepEqual(requests, []);
+    assert.equal(repository.invalidateTransaction.mock.callCount(), 0);
+    assertSlots(consensus, 0, 0);
+});
+
+test('a pending verification blocks early votes and cannot invalidate a replacement round', {timeout: 5000}, async t => {
     const {consensus, reads, repository, requests} = setupPeerConsensus(t, [invalidInput]);
     const lookup = deferred();
-    const findInvalid = t.mock.method(repository, 'findInvalidInputSource');
-    findInvalid.mock.mockImplementationOnce(() => lookup.promise);
+    walletUtils.verifyTransaction.mock.mockImplementationOnce(() => lookup.promise);
     repository.invalidateTransaction = t.mock.fn();
 
     const original = consensus.doValidateTransaction();
     await select(reads[0], 'target');
     const originalRound = consensus._consensusRoundState.target;
-    assert.equal(findInvalid.mock.callCount(), 1);
+    assert.equal(walletUtils.verifyTransaction.mock.callCount(), 1);
     assert.deepEqual(requests, []);
     consensus.processTransactionValidationResponse({transaction_id: 'target', valid: true}, {nodeID: 'early'});
     assert.deepEqual(originalRound.consensus_round_response, [{}]);
@@ -425,7 +368,7 @@ test('a pending input lookup blocks early votes and cannot invalidate a replacem
     const replacementRound = consensus._consensusRoundState.target;
     assert.deepEqual(requests.map(request => request.transactionID), ['target']);
 
-    lookup.resolve(invalidInput);
+    lookup.resolve([false, 'transaction_object_invalid']);
     await original;
     assert.equal(repository.invalidateTransaction.mock.callCount(), 0);
     assert.equal(consensus._consensusRoundState.target, replacementRound);

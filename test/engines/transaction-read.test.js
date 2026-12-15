@@ -836,11 +836,9 @@ test('getTransactionByOffset', async(t) => {
     assert.strictEqual(await equal(SHARD_ZERO, 'getTransactionByOffset', 100000), undefined);
 });
 
-test('pruneShardZero', async(t) => {
-    // every fixture transaction is older than the prune age: shard zero's are
-    // moved to the ledger's shard (held by this node) or deleted. The
-    // transaction objects are kept in a cache both engines share by name:
-    // each engine reads them fresh
+test('pruneShardZero retains the benchmark ledger with synthetic payload hashes on both engines', async(t) => {
+    // The generator assigns unrelated payload hashes and transaction IDs.
+    // Real signed copies are exercised in transaction-integrity.test.js.
     const fresh = async function(keys) {
         Object.keys(cache.cache).filter(store => store.startsWith('transaction_')).forEach(store => delete cache.cache[store]);
         return this.pruneShardZero(new Set(keys));
@@ -853,7 +851,8 @@ test('pruneShardZero', async(t) => {
             ['transaction', 'transaction_input', 'transaction_output', 'transaction_signature', 'transaction_parent', 'transaction_output_attribute']);
         const others = await sameAfter(SHARD_ZERO, 'selfTestFresh', [['no-such-wallet']], ['transaction', 'transaction_input', 'transaction_output']);
         t.diagnostic(`shard zero's transactions: ${before} before, ${rows.transaction.length} after keeping the busy wallet's, ${others.transaction.length} after keeping none`);
-        assert.ok(rows.transaction.length < before && others.transaction.length <= rows.transaction.length);
+        assert.strictEqual(rows.transaction.length, before);
+        assert.strictEqual(others.transaction.length, before);
     }
     finally {
         delete TransactionSqlite.prototype.selfTestFresh;

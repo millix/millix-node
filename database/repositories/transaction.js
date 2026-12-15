@@ -793,9 +793,11 @@ export default class Transaction {
                     if (err) {
                         return reject(err.message);
                     }
-                    rows.forEach(row => row['attribute_type'] = this.normalizationRepository.getType(row.attribute_type_id));
                     resolve(rows);
                 });
+        }).then(rows => {
+            rows.forEach(row => row['attribute_type'] = this.normalizationRepository.getType(row.attribute_type_id));
+            return rows;
         });
     }
 
@@ -1270,12 +1272,12 @@ export default class Transaction {
         cache.setCacheItem(this._getCacheStoreName(), 'transaction_object_' + transaction.transaction_id, _.cloneDeep(transaction));
     }
 
-    _handleMissingSignatures(transaction, {onMissingSignatures, scheduleRecovery = true}) {
+    _handleMissingSignatures(transaction, {readOnly, onMissingSignatures, scheduleRecovery = true}) {
         if (transaction.transaction_id === genesisConfig.genesis_transaction || transaction.transaction_signature_list?.length) {
             return false;
         }
 
-        const recovery = scheduleRecovery ? this._scheduleMissingSignatureRecovery(transaction.transaction_id) : undefined;
+        const recovery = !readOnly && scheduleRecovery ? this._scheduleMissingSignatureRecovery(transaction.transaction_id) : undefined;
         onMissingSignatures?.(recovery);
         return true;
     }
@@ -1327,7 +1329,78 @@ export default class Transaction {
         });
     }
 
+    _lockTransactionForRecovery() {
+        return new Promise(resolve => mutex.lock(this._getTransactionLockKeys(), resolve));
+    }
+
+    // Test the same conversions as a store followed by a read. If e.g. the
+    // local address definitions are missing, replacing the rows cannot help.
+    _canRestoreTransaction(transactionID, replacement) {
+        if (replacement?.transaction_id !== transactionID || !walletUtils.isValidTransactionHash(replacement) ||
+            !replacement.transaction_signature_list.length || !replacement.transaction_parent_list.length ||
+            !replacement.transaction_input_list.length || !replacement.transaction_output_list.length) {
+            return false;
+        }
+        try {
+            const copy = _.cloneDeep(replacement);
+            copy.transaction_date = walletUtils.getTransactionDateFromNormalizedObject(copy);
+            for (const row of [...copy.transaction_input_list, ...copy.transaction_output_list]) {
+                row.address = row.address_base + row.address_version + row.address_key_identifier;
+            }
+            for (const signer of copy.transaction_signature_list) {
+                signer.signer_data = JSON.stringify(_.omit(signer, ['address_base', 'signature']));
+            }
+            for (const type of Object.keys(copy.transaction_output_attribute || {})) {
+                const id = this.normalizationRepository.get(type);
+                if (!id || this.normalizationRepository.getType(id) !== type) {
+                    return false;
+                }
+            }
+            return !!walletUtils.normalizeStoredTransaction(this, copy, transactionID);
+        }
+        catch (error) {
+            return false;
+        }
+    }
+
+    // A previous read may have raced a store or returned a stale cache entry.
+    // Recheck this shard under its writer lock before removing any rows.
+    async deleteCorruptTransaction(transactionID, replacement) {
+        if (!transactionID || transactionID === genesisConfig.genesis_transaction || !this._canRestoreTransaction(transactionID, replacement)) {
+            return false;
+        }
+
+        const unlock = await this._lockTransactionForRecovery(transactionID);
+        try {
+            let incomplete = false;
+            const transaction = await this.getTransactionObjectFromDB(transactionID, {
+                readOnly               : true,
+                // A pending recovery can be reported even after the header is gone.
+                onMissingSignatures    : pending => incomplete = !pending,
+                onIncompleteTransaction: () => incomplete = true,
+                onMalformedTransaction : () => incomplete = true,
+                onReadError            : error => { throw error; }
+            });
+            if (!transaction && !incomplete) {
+                return false;
+            }
+            if (transaction && (transaction.transaction_id !== transactionID ||
+                walletUtils.normalizeStoredTransaction(this, transaction, transactionID))) {
+                return false;
+            }
+            await this.deleteTransaction(transactionID, {strict: true});
+            return true;
+        }
+        finally {
+            this.clearTransactionObjectCache(transactionID);
+            unlock();
+        }
+    }
+
     getTransactionObject(transactionID, options = {}) {
+        if (options.readOnly) {
+            return this.getTransactionObjectFromDB(transactionID, options);
+        }
         return new Promise(resolve => {
             const cachedTransaction = cache.getCacheItem(this._getCacheStoreName(), 'transaction_object_' + transactionID);
             if (cachedTransaction) {
@@ -1402,6 +1475,7 @@ export default class Transaction {
                                          (!transaction.transaction_output_list || transaction.transaction_output_list.length === 0 ||
                                           !transaction.transaction_input_list || transaction.transaction_input_list.length === 0 ||
                                           !transaction.transaction_parent_list || transaction.transaction_parent_list.length === 0)) {
+                                         options.onIncompleteTransaction?.();
                                          console.log('[transaction-object] invalid transaction from database with id', transaction);
                                          return Promise.reject('transaction_not_found');
                                      }
@@ -1463,9 +1537,18 @@ export default class Transaction {
                            return this.getTransactionOutputAttributes(transactionID)
                                       .then(outputAttributes => {
                                           transaction['transaction_output_attribute'] = {};
-                                          outputAttributes.forEach(outputAttribute => {
-                                              transaction.transaction_output_attribute[outputAttribute.attribute_type] = JSON.parse(outputAttribute.value);
-                                          });
+                                          try {
+                                              outputAttributes.forEach(outputAttribute => {
+                                                  transaction.transaction_output_attribute[outputAttribute.attribute_type] = JSON.parse(outputAttribute.value);
+                                              });
+                                          }
+                                          catch (error) {
+                                              if (!(error instanceof SyntaxError) || !options.onMalformedTransaction) {
+                                                  throw error;
+                                              }
+                                              options.onMalformedTransaction(error);
+                                              return Promise.reject('transaction_not_found');
+                                          }
                                           return transaction;
                                       });
                        }
@@ -1483,6 +1566,7 @@ export default class Transaction {
                                           (!transaction.transaction_output_list || transaction.transaction_output_list.length === 0 ||
                                            !transaction.transaction_input_list || transaction.transaction_input_list.length === 0 ||
                                            !transaction.transaction_parent_list || transaction.transaction_parent_list.length === 0)) {
+                                          options.onIncompleteTransaction?.();
                                           console.log('[transaction-object] invalid transaction from database with id', transaction);
                                           return Promise.reject('transaction_not_found');
                                       }
@@ -1490,18 +1574,22 @@ export default class Transaction {
                                       return transaction;
                                   });
                    })
-                   .then(transaction => this._verifyTransactionDataConsistency(transaction))
+                   .then(transaction => options.readOnly ? transaction : this._verifyTransactionDataConsistency(transaction))
                    .catch(error => this._handleTransactionReadError(error, options));
     }
 
     _verifyTransactionDataConsistency(transaction) {
         // check transaction data
         if (transaction) {
+            // A read cannot establish invalidity or a double spend. Leave any
+            // such disagreement for consensus and never repair another shard
+            // using this shard's unsigned ledger flags.
+            if (walletUtils.hasDisputedTransactionStatus(transaction)) {
+                return transaction;
+            }
             const status            = transaction.status;
             const isStable          = transaction.is_stable;
             const stableDate        = transaction.stable_date;
-            const isDoubleSpend     = transaction.transaction_output_list[0].is_double_spend;
-            const doubleSpendDate   = transaction.transaction_output_list[0].double_spend_date;
             let updateCache         = false;
             const inputListToUpdate = [];
             for (const input of transaction.transaction_input_list) {
@@ -1514,12 +1602,10 @@ export default class Transaction {
 
             const outputListToUpdate = [];
             for (const output of transaction.transaction_output_list) {
-                if (output.status !== status || output.is_stable !== isStable || output.is_double_spend !== isDoubleSpend) {
+                if (output.status !== status || output.is_stable !== isStable) {
                     output.status            = status;
                     output.is_stable         = isStable;
                     output.stable_date       = stableDate;
-                    output.is_double_spend   = isDoubleSpend;
-                    output.double_spend_date = doubleSpendDate;
                     updateCache              = true;
                     outputListToUpdate.push(output);
                 }
@@ -1529,20 +1615,16 @@ export default class Transaction {
                 this.updateTransactionObjectCache(transaction);
                 async.eachSeries(inputListToUpdate, (input, callback) => {
                     console.log(`[transaction-object] fix transaction input status ${input.transaction_id}:${input.input_position}`);
-                    database.applyShards(shardID => {
-                        const transactionRepository = database.getRepository('transaction', shardID);
-                        return transactionRepository.updateTransactionInput(input.transaction_id, input.input_position, undefined, input.status);
-                    }).then(() => callback());
+                    this.updateTransactionInput(input.transaction_id, input.input_position, undefined, input.status)
+                        .then(() => callback(), callback);
                 }, () => {
                     // the object's dates are unix seconds, as its rows hold
                     // them; updateTransactionOutput takes a Date (null clears)
                     const asDate = seconds => seconds ? new Date(seconds * 1000) : null;
                     async.eachSeries(outputListToUpdate, (output, callback) => {
                         console.log(`[transaction-object] fix transaction output status ${output.transaction_id}:${output.output_position}`);
-                        database.applyShards(shardID => {
-                            const transactionRepository = database.getRepository('transaction', shardID);
-                            return transactionRepository.updateTransactionOutput(output.transaction_id, output.output_position, undefined, asDate(output.stable_date), asDate(output.double_spend_date), output.status);
-                        }).then(() => callback());
+                        this.updateTransactionOutput(output.transaction_id, output.output_position, undefined, asDate(output.stable_date), undefined, output.status)
+                            .then(() => callback(), callback);
                     });
                 });
             }
@@ -1778,36 +1860,28 @@ export default class Transaction {
         });
     }
 
-    invalidateTransaction(transactionID) {
-        return new Promise((resolve, reject) => {
-            let sql = `
-                update transaction_output
-                set status            = 3,
-                    is_stable         = 1,
-                    stable_date       = CAST(strftime('%s', 'now') AS INTEGER),
-                    is_double_spend   = 0,
-                    double_spend_date = NULL,
-                    is_spent          = 0,
-                    spent_date        = NULL
-                where transaction_id = "${transactionID}";
+    _writeVerdict(statements) {
+        return this.database.runTransaction ? this.database.runTransaction(statements) : runTransaction(this.database, statements);
+    }
 
-                update transaction_input
-                set status            = 3,
-                    is_double_spend   = 0,
-                    double_spend_date = NULL
-                where transaction_id = "${transactionID}";
-
-                update 'transaction'
-                set status = 3, is_stable = 1, stable_date = CAST (strftime('%s', 'now') AS INTEGER)
-                where transaction_id = "${transactionID}";
-            `;
-            this.database.exec(sql, (err) => {
-                if (err) {
-                    return reject();
-                }
-                return resolve();
-            });
-        });
+    async invalidateTransaction(transactionID) {
+        const now = Math.floor(Date.now() / 1000);
+        await this._writeVerdict([
+            {
+                sql: `UPDATE transaction_output SET status = 3, is_stable = 1, stable_date = ?,
+                      is_double_spend = 0, double_spend_date = NULL, is_spent = 0, spent_date = NULL
+                      WHERE transaction_id = ?`,
+                parameters: [now, transactionID]
+            },
+            {
+                sql: 'UPDATE transaction_input SET status = 3, is_double_spend = 0, double_spend_date = NULL WHERE transaction_id = ?',
+                parameters: [transactionID]
+            },
+            {
+                sql: 'UPDATE `transaction` SET status = 3, is_stable = 1, stable_date = ? WHERE transaction_id = ?',
+                parameters: [now, transactionID]
+            }
+        ]);
     }
 
     findInvalidInputSource(inputs, includeSiblingOutputs = false) {
@@ -3052,59 +3126,84 @@ export default class Transaction {
         }));
     }
 
-    pruneShardZero(keyIdentifierSet) {
-        // shard zero
-        return new Promise((resolve, reject) => {
-            let date = moment().subtract(config.TRANSACTION_PRUNE_AGE_MIN, 'minute').toDate();
-            this.database.all('SELECT * FROM `transaction` WHERE `transaction`.transaction_date < ? LIMIT ' + config.TRANSACTION_PRUNE_COUNT, [Math.floor(date.getTime() / 1000)],
-                (err, transactionList) => {
-                    if (err) {
-                        return reject();
-                    }
-                    async.eachSeries(transactionList, (data, callback) => {
-                        if (data.shard_id === 'AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M') { /* do not prune this special shard id. TODO: refactor and activate shard */
-                            return callback();
-                        }
-                        let preserveTransaction = false;
-                        const deferDeletion = () => preserveTransaction = true;
-                        const readOptions = {onMissingSignatures: deferDeletion, onReadError: deferDeletion};
-                        this.getTransactionObject(data.transaction_id, readOptions)
-                            .then(transaction => {
-                                if (!transaction) {
-                                    return preserveTransaction ? undefined : this.deleteTransaction(data.transaction_id);
-                                }
+    _readPruneBatch(before, limit, after) {
+        return this._allRows(`SELECT transaction_id, shard_id, transaction_date, rowid AS row_cursor
+                              FROM \`transaction\` WHERE transaction_date < ?
+                              ${after ? 'AND (transaction_date, rowid) > (?, ?)' : ''}
+                              ORDER BY transaction_date, rowid LIMIT ?`,
+            after ? [before, after.transaction_date, after.row_cursor, limit] : [before, limit]);
+    }
 
-                                if (database.getShard(transaction.shard_id)) {
-                                    // is supported shard? move transaction to
-                                    // shard
-                                    const transactionRepository = database.getRepository('transaction', transaction.shard_id);
-                                    return transactionRepository.addTransactionFromShardObject(transaction, wallet.transactionHasKeyIdentifier(transaction, keyIdentifierSet))
-                                                                .then(() => transactionRepository.getTransactionObject(transaction.transaction_id, readOptions))
-                                                                .then((transactionCopy) => {
-                                                                    if (preserveTransaction) {
-                                                                        return;
-                                                                    }
-                                                                    if (!transactionCopy || !this.isSameTransactionObject(transaction, transactionCopy)) {
-                                                                        return transactionRepository.deleteTransaction(transaction.transaction_id)
-                                                                                                    .then(() => Promise.reject());
-                                                                    }
-                                                                    return this.deleteTransaction(transaction.transaction_id);
-                                                                });
-                                }
-                                else {
-                                    if (!wallet.transactionHasKeyIdentifier(transaction, keyIdentifierSet)) {
-                                        return this.deleteTransaction(transaction.transaction_id);
-                                    }
-                                }
-                            })
-                            .then(() => callback())
-                            .catch((err) => {
-                                console.error(err);
-                                callback();
-                            });
-                    }, () => resolve());
-                });
+    async pruneShardZero(keyIdentifierSet) {
+        const before = moment().subtract(config.TRANSACTION_PRUNE_AGE_MIN, 'minute').unix();
+        const limit = Number(config.TRANSACTION_PRUNE_COUNT);
+        const transactionList = await this._readPruneBatch(before, limit, this._pruneCursor);
+        // Retained or damaged records must not permanently occupy the first batch.
+        this._pruneCursor = transactionList.length === limit ? transactionList[limit - 1] : undefined;
+        for (const {transaction_id: id, shard_id: shardID} of transactionList) {
+            if (shardID === 'AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M') { // inactive shard
+                continue;
+            }
+            try {
+                await this._pruneShardZeroTransaction(id, shardID, keyIdentifierSet);
+            }
+            catch (error) {
+                console.error('[transaction-prune] could not prune transaction', id, error);
+            }
+        }
+    }
+
+    async _pruneShardZeroTransaction(id, shardID, keyIdentifierSet) {
+        // Only a missing header permits creating a copy. Failed or incomplete
+        // reads must leave both shards untouched.
+        let unavailable = false;
+        const defer = () => unavailable = true;
+        const read = repository => repository.getTransactionObjectFromDB(id, {
+            readOnly               : true,
+            onMissingSignatures    : defer,
+            onIncompleteTransaction: defer,
+            onReadError            : defer
         });
+        // Shard writes also copy the raw address, whose suffix is otherwise
+        // reconstructed from the separate key identifier column for hashing.
+        const inconsistentAddress = row => row.address !== row.address_base + row.address_version + row.address_key_identifier;
+        const verify = (repository, stored) => {
+            const transaction = walletUtils.normalizeStoredTransaction(repository, stored, id);
+            if (!transaction || transaction.shard_id !== shardID || walletUtils.hasDisputedTransactionStatus(stored) ||
+                stored.transaction_input_list.some(inconsistentAddress) || stored.transaction_output_list.some(inconsistentAddress)) {
+                return null;
+            }
+            return transaction;
+        };
+
+        const source = await read(this);
+        const transaction = verify(this, source);
+        if (!transaction) {
+            return;
+        }
+        const touchesWallet = wallet.transactionHasKeyIdentifier(transaction, keyIdentifierSet);
+        if (!database.getShard(shardID)) {
+            if (!touchesWallet) {
+                await this.deleteTransaction(id, {strict: true});
+            }
+            return;
+        }
+
+        const destination = database.getRepository('transaction', shardID);
+        if (!destination || destination === this) {
+            return;
+        }
+        let copy = await read(destination);
+        if (!copy && !unavailable) {
+            await destination.addTransactionFromShardObject(source, touchesWallet);
+            // The writer caches its argument. Only the persisted rows can
+            // establish that the copy succeeded.
+            destination.clearTransactionObjectCache(id);
+            copy = await read(destination);
+        }
+        if (!unavailable && _.isEqual(verify(destination, copy), transaction)) {
+            await this.deleteTransaction(id, {strict: true});
+        }
     }
 
     isSameTransactionObject(transaction, transactionOther) {
@@ -3164,12 +3263,21 @@ export default class Transaction {
 
         this.clearTransactionObjectCache(transactionID);
         try {
+            if (strict) {
+                const statements = rowsByTable.map(([table, column]) => ({
+                    sql: `DELETE FROM ${table} WHERE ${column} = ?`, parameters: [transactionID]
+                }));
+                if (this.database.runTransaction) {
+                    await this.database.runTransaction(statements);
+                }
+                else {
+                    await runTransaction(this.database, statements);
+                }
+                return;
+            }
             for (const [table, column] of rowsByTable) {
-                await new Promise((resolve, reject) => {
+                await new Promise(resolve => {
                     this.database.run(`DELETE FROM ${table} WHERE ${column} = ?`, [transactionID], error => {
-                        if (error && strict) {
-                            return reject(error);
-                        }
                         if (error) {
                             console.log('[Database] failed deleting transaction rows', transactionID, table, error);
                         }

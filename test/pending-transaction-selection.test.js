@@ -60,8 +60,11 @@ async function addTransaction(repository, id, transactionDate, createDate, key =
                               VALUES (?, ?, 0, 'address', ?, 1)`, [id, connection.shardID, key]);
 }
 
-test('picks the oldest wallet candidate across shards and keys ahead of an older non-wallet transaction', async t => {
+test('with local wallet priority disabled, picks the oldest wallet candidate across shards and keys', async t => {
     const {main, other, consensus, now} = await setup(t);
+    const previousPriority = config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET;
+    t.after(() => config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = previousPriority);
+    config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = false;
     const fallback = t.mock.method(main, 'findUnstableTransaction');
     await addTransaction(main, 'older-non-wallet', now - 240, now - 60);
     await addTransaction(main, 'newer-wallet', now - 60, now, walletKey);
@@ -80,6 +83,16 @@ test('picks the oldest wallet candidate across shards and keys ahead of an older
     assert.equal(selected.transaction_id, 'wallet-a');
     assert.equal(isWalletTransaction, true);
     assert.equal(fallback.mock.callCount(), 0);
+});
+
+test('missing local keychain information cannot invalidate a pending wallet payment', async t => {
+    const {main, consensus, now} = await setup(t);
+    await addTransaction(main, 'pending', now - 60, now, walletKey);
+    const invalidate = t.mock.method(main, 'invalidateTransaction');
+    wallet.updateTransactionOutputWithAddressInformation.mock.mockImplementation(async () => []);
+    const [payment] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(payment.transaction_id, 'pending');
+    assert.equal(invalidate.mock.callCount(), 0);
 });
 
 test('with local wallet priority enabled, selects local, external, then general transactions', async t => {

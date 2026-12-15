@@ -52,7 +52,9 @@ class WalletUtils {
     }
 
     isValidAddress(address) {
-
+        if (typeof address !== 'string') {
+            return false;
+        }
         if (!config.MODE_TEST_NETWORK && !address.startsWith('1')) { // check if valid main net address
             return false;
         }
@@ -60,7 +62,11 @@ class WalletUtils {
             return false;
         }
 
-        let addressHex      = base58.decode(address).toString('hex');
+        const decoded = base58.decodeUnsafe(address);
+        if (!decoded) {
+            return false;
+        }
+        let addressHex      = decoded.toString('hex');
         let addressChecksum = addressHex.substring(addressHex.length - 8);
         let encryptedPubKey = addressHex.substring(0, addressHex.length - 8);
         let checksum        = crypto.createHash('sha256').update(encryptedPubKey, 'hex').digest();
@@ -647,6 +653,14 @@ class WalletUtils {
         return Array.isArray(signers) && signers.some(signer => signer?.status === UNBOUND_SIGNER_STATUS);
     }
 
+    // These columns are not covered by the transaction ID. An adverse
+    // value requires independent confirmation before acting on it.
+    hasDisputedTransactionStatus(stored) {
+        const disputed = row => row.status === 3 || row.is_double_spend || row.double_spend_date;
+        return stored && (stored.status === 3 || stored.transaction_input_list.some(disputed) ||
+            stored.transaction_output_list.some(disputed) || this.hasUnboundTransactionSigner(stored));
+    }
+
     isValidTransactionObject(transaction) {
         if (!this._hasSupportedVersionAndListSizes(transaction)) {
             return false;
@@ -757,6 +771,21 @@ class WalletUtils {
         }
 
         return this._matchesTransactionHashes(transaction, signingTransaction);
+    }
+
+    // Reconstruct the original wire object, including signer fields hidden by
+    // a local status marker. The requested ID must come from outside this row.
+    normalizeStoredTransaction(repository, stored, transactionID) {
+        if (!stored || stored.transaction_id !== transactionID) {
+            return null;
+        }
+        try {
+            const transaction = repository.normalizeTransactionObject(stored, {includeUnboundSigners: true});
+            return transaction?.transaction_id === transactionID && this.isValidTransactionHash(transaction) ? transaction : null;
+        }
+        catch (error) {
+            return null;
+        }
     }
 
     /**

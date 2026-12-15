@@ -52,6 +52,10 @@ export default Base => class TransactionWriteMysql extends Base {
         });
     }
 
+    _lockTransactionForRecovery(transactionID) {
+        return ledgerLock.acquire({exclusive: ['transaction:' + transactionID], shared: [LEDGER_KEY]});
+    }
+
     /**
      * one CALL transaction_store, sent again when the server ended it for a
      * deadlock or a lock wait
@@ -494,6 +498,14 @@ export default Base => class TransactionWriteMysql extends Base {
         return updated > 0;
     }
 
+    _writeVerdict(statements) {
+        return this.database.transaction(async session => {
+            for (const {sql, parameters} of statements) {
+                await session.query(sql, parameters);
+            }
+        });
+    }
+
     async resetTransaction(transactionID, cause) {
         console.log(`[transaction-object] reset transaction (${transactionID}${cause ? `: cause ${cause}` : ''})`);
         try {
@@ -565,14 +577,15 @@ export default Base => class TransactionWriteMysql extends Base {
         ];
         this.clearTransactionObjectCache(transactionID);
         try {
+            if (strict) {
+                await this.database.call('transaction_delete_transactions', [JSON.stringify([transactionID])]);
+                return;
+            }
             for (const sql of statements) {
                 try {
                     await this.database.query(sql, [transactionID]);
                 }
                 catch (error) {
-                    if (strict) {
-                        throw error;
-                    }
                     console.log('[Database] failed deleting transaction rows', transactionID, sql, error);
                 }
             }

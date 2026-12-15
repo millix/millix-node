@@ -46,6 +46,7 @@ class Wallet {
         this._transactionOnRoute             = {};
         this._transactionRequested           = {};
         this._missingSignatureResyncs        = new Map();
+        this._transactionIntegrityRecoveries = new Map();
         this._transactionFundingActiveWallet = {};
         this.defaultKeyIdentifier            = undefined;
         this.walletSyncTimeoutHandler        = undefined;
@@ -810,12 +811,102 @@ class Wallet {
             .catch(_ => _);
     }
 
+    // firstShards skips failed reads. Remember them so an unavailable copy
+    // produces an abstention rather than a not-found or invalid vote.
+    async readVerifiedTransaction(transactionID) {
+        let unavailable = false;
+        const damaged = new Set();
+        const result = await database.firstShards(async shardID => {
+            const repository = database.getRepository('transaction', shardID);
+            const incomplete = () => damaged.add(repository);
+            try {
+                const stored = await repository.getTransactionObject(transactionID, {
+                    readOnly               : true,
+                    onMissingSignatures    : pending => pending ? unavailable = true : incomplete(),
+                    onIncompleteTransaction: incomplete,
+                    onMalformedTransaction : incomplete,
+                    onReadError            : () => unavailable = true
+                });
+                if (stored) {
+                    const transaction = walletUtils.normalizeStoredTransaction(repository, stored, transactionID);
+                    if (transaction) {
+                        return {transaction, stored};
+                    }
+                    incomplete();
+                }
+            }
+            catch (error) {
+                unavailable = true;
+            }
+        }).catch(() => {
+            unavailable = true;
+        });
+
+        if (damaged.size || unavailable) {
+            cache.removeCacheItem('validation', transactionID);
+            for (const repository of damaged) {
+                repository.clearTransactionObjectCache(transactionID);
+            }
+            if (damaged.size) {
+                this.recoverTransaction(transactionID, damaged, result?.transaction);
+            }
+            if (!result) {
+                throw {cause: 'peer_error', transaction_id_fail: transactionID};
+            }
+        }
+        if (!result) {
+            throw {cause: 'transaction_not_found', transaction_id_fail: transactionID};
+        }
+        return result;
+    }
+
+    // Keep a damaged sole copy until a verified replacement arrives. The
+    // caller has already tried every shard before requesting network data.
+    recoverTransaction(transactionID, damaged, replacement) {
+        if (!this._transactionIntegrityRecoveries.has(transactionID)) {
+            const recovery = (async () => {
+                for (const repository of damaged) {
+                    if (replacement) {
+                        await repository.deleteCorruptTransaction(transactionID, replacement);
+                        continue;
+                    }
+                    // The initial read can have overlapped an unfinished store.
+                    const unlock = await repository._lockTransactionForRecovery(transactionID);
+                    try {
+                        const stored = await repository.getTransactionObjectFromDB(transactionID, {
+                            readOnly              : true,
+                            onMalformedTransaction: () => {},
+                            onReadError           : error => { throw error; }
+                        });
+                        if (walletUtils.normalizeStoredTransaction(repository, stored, transactionID)) {
+                            return;
+                        }
+                    }
+                    finally {
+                        unlock();
+                    }
+                }
+                if (!replacement && !this._missingSignatureResyncs.has(transactionID)) {
+                    await walletSync.clearUnresolvedTransactionSync(transactionID);
+                    await this.requestTransactionFromNetwork(transactionID, {
+                        priority          : 1,
+                        dispatch_request  : true,
+                        force_request_sync: true
+                    });
+                }
+            })().catch(error => console.error('[wallet] transaction recovery failed', transactionID, error))
+                .finally(() => this._transactionIntegrityRecoveries.delete(transactionID));
+            this._transactionIntegrityRecoveries.set(transactionID, recovery);
+        }
+        return this._transactionIntegrityRecoveries.get(transactionID);
+    }
+
     resyncTransactionWithMissingSignatures(transactionID) {
         if (!this._missingSignatureResyncs.has(transactionID)) {
             const resync = database.firstShards(async shardID => {
                 const repository = database.getRepository('transaction', shardID);
-                const transaction = await repository.getTransactionObjectFromDB(transactionID, {scheduleRecovery: false});
-                if (transaction && walletUtils.isValidTransactionHash(repository.normalizeTransactionObject(transaction, {includeUnboundSigners: true}))) {
+                const transaction = await repository.getTransactionObjectFromDB(transactionID, {readOnly: true});
+                if (walletUtils.normalizeStoredTransaction(repository, transaction, transactionID)) {
                     return true;
                 }
             }).then(async hasCompleteCopy => {
@@ -1010,14 +1101,17 @@ class Wallet {
         let node        = ws.node;
         let transaction = _.cloneDeep(data.transaction);
 
+        // A malformed response must not cancel an outstanding repair or reach
+        // wallet/address processing with incomplete lists.
+        if (!transaction || data.transaction_not_found || !walletUtils.isValidTransactionHash(transaction)) {
+            return;
+        }
+
         if (data.routing && data.routing_request_node_id !== network.nodeID) {
             eventBus.emit('transactionRoutingResponse:' + data.routing_request_node_id + ':' + transaction.transaction_id, data);
         }
 
-        if (!transaction || data.transaction_not_found) {
-            return;
-        }
-        else if (this._transactionReceivedFromNetwork[transaction.transaction_id]) {
+        if (this._transactionReceivedFromNetwork[transaction.transaction_id]) {
             delete this._transactionRequested[transaction.transaction_id];
             return;
         }
@@ -1053,28 +1147,18 @@ class Wallet {
                        return database.firstShardZeroORShardRepository('transaction', transaction.shard_id, async transactionRepository => {
                            if (await transactionRepository.hasTransaction(transaction.transaction_id)) {
                                incompleteRepository ??= transactionRepository;
-                               const storedTransaction = await transactionRepository.getTransactionObject(transaction.transaction_id, {scheduleRecovery: false});
-                               if (storedTransaction && walletUtils.isValidTransactionHash(transactionRepository.normalizeTransactionObject(storedTransaction, {includeUnboundSigners: true}))) {
+                               const storedTransaction = await transactionRepository.getTransactionObject(transaction.transaction_id, {readOnly: true});
+                               if (walletUtils.normalizeStoredTransaction(transactionRepository, storedTransaction, transaction.transaction_id)) {
                                    return true;
                                }
                            }
-                       }).then(hasTransaction => {
+                       }).then(async hasTransaction => {
 
                            if (hasTransaction) {
                                delete this._transactionReceivedFromNetwork[transaction.transaction_id];
                                delete this._transactionRequested[transaction.transaction_id];
                                delete this._transactionFundingActiveWallet[transaction.transaction_id];
                                return eventBus.emit('transaction_new:' + transaction.transaction_id, transaction);
-                           }
-
-                           const validTransaction = walletUtils.isValidTransactionHash(transaction);
-                           if (!validTransaction) {
-                               console.log('[wallet] invalid transaction received from network');
-                               delete this._transactionReceivedFromNetwork[transaction.transaction_id];
-                               delete this._transactionRequested[transaction.transaction_id];
-                               delete this._transactionFundingActiveWallet[transaction.transaction_id];
-                               walletSync.removeTransactionSync(transaction.transaction_id);
-                               return null;
                            }
 
                            const isFundingWallet = !!this._transactionFundingActiveWallet[transaction.transaction_id];
@@ -1085,7 +1169,16 @@ class Wallet {
                                console.log(`[wallet] wallet-key-identifier >> transaction found ${transaction.transaction_id}`);
                            }
 
-                           let transactionRepository = database.getRepository('transaction');
+                           let transactionRepository = incompleteRepository || database.getRepository('transaction');
+
+                           if (incompleteRepository) {
+                               // Recheck the suspect copy under the writer lock.
+                               const deleted = await incompleteRepository.deleteCorruptTransaction(transaction.transaction_id, transaction);
+                               if (!deleted && await incompleteRepository.hasTransaction(transaction.transaction_id)) {
+                                   throw Error('transaction_repair_deferred');
+                               }
+                               cache.removeCacheItem('validation', transaction.transaction_id);
+                           }
 
                            if (![
                                '0a0',
@@ -1096,7 +1189,7 @@ class Wallet {
                                transaction.transaction_date = new Date(transaction.transaction_date * 1000).toISOString();
                            }
 
-                           if (new Date(transaction.transaction_date).getTime() <= (Date.now() - config.TRANSACTION_PRUNE_AGE_MIN * 60000)) {
+                           if (!incompleteRepository && new Date(transaction.transaction_date).getTime() <= (Date.now() - config.TRANSACTION_PRUNE_AGE_MIN * 60000)) {
                                let shardTransactionRepository = database.getRepository('transaction', transaction.shard_id);
                                if (shardTransactionRepository || hasKeyIdentifier || transaction.shard_id === this.INACTIVE_SHARD_ID) {
                                    transactionRepository = shardTransactionRepository || transactionRepository;
@@ -1108,29 +1201,25 @@ class Wallet {
                                }
                            }
 
-                           transactionRepository = incompleteRepository || transactionRepository;
                            console.log('New Transaction from network ', transaction.transaction_id);
                            if (transaction.transaction_signature_list.every(signer => walletUtils.isValidTransactionSignerKey(signer))) {
                                transaction.transaction_input_list.forEach(input => cache.setCacheItem('wallet', `is_spend_${input.output_transaction_id}_${input.output_position}`, true, 660000));
                            }
                            return transactionRepository.addTransactionFromObject(transaction, hasKeyIdentifier)
                                                        .then(() => {
-                                                           // check stored
-                                                           // transaction
-                                                           // object
-                                                           return transactionRepository.getTransactionObjectFromDB(transaction.transaction_id, {scheduleRecovery: false})
-                                                                                       .then((dbTransaction) => {
-                                                                                           const normalizedTransaction = transactionRepository.normalizeTransactionObject(dbTransaction, {includeUnboundSigners: true});
-                                                                                           if (!walletUtils.isValidTransactionHash(normalizedTransaction)) {
+                                                           // Verify a fresh read before announcing or retrying the payment.
+                                                           return transactionRepository.getTransactionObjectFromDB(transaction.transaction_id, {readOnly: true})
+                                                                                       .then(dbTransaction => {
+                                                                                           if (!walletUtils.normalizeStoredTransaction(transactionRepository, dbTransaction, transaction.transaction_id)) {
                                                                                                throw Error('invalid_transaction_object');
                                                                                            }
-                                                                                       })
-                                                                                       .catch((e) => {
-                                                                                           return transactionRepository.deleteTransaction(transaction.transaction_id)
-                                                                                                                       .then(() => Promise.reject(e));
                                                                                        });
                                                        })
                                                        .then(() => {
+                                                           if (incompleteRepository && walletTransactionConsensus.getRetryTransactionList()) {
+                                                               walletTransactionConsensus.removeFromRetryTransactions(transaction.transaction_id);
+                                                               walletTransactionConsensus.removeFromRejectedTransactions(transaction.transaction_id);
+                                                           }
                                                            console.log('[Wallet] Removing ', transaction.transaction_id, ' from network transaction cache');
                                                            eventBus.emit('transaction_new:' + transaction.transaction_id, transaction);
                                                            this._checkIfWalletUpdate(new Set(_.map(transaction.transaction_output_list, o => o.address_key_identifier)));
@@ -1251,63 +1340,28 @@ class Wallet {
         }
 
         mutex.lock(['transaction-sync-request'], (unlockTransactionSync) => {
-            let missingSignatures = false;
             eventBus.emit('wallet_event_log', {
                 type   : 'transaction_sync',
                 content: data,
                 from   : node
             });
-            database.firstShards((shardID) => {
-                return new Promise((resolve, reject) => {
-                    const transactionRepository = database.getRepository('transaction', shardID);
-                    transactionRepository.getTransactionObject(data.transaction_id, {onMissingSignatures: () => missingSignatures = true})
-                                         .then(transaction => transaction ? resolve([
-                                             transaction,
-                                             transactionRepository
-                                         ]) : reject());
-                });
-            }).then(firstShardData => {
-                const [transaction, transactionRepository] = firstShardData || [];
+            const read = this.readVerifiedTransaction(data.transaction_id)
+                             .catch(error => ({unavailable: error.cause !== 'transaction_not_found'}));
+            read.then(({transaction, unavailable}) => {
                 unlockTransactionSync();
                 if (transaction) {
-                    let ws = network.getWebSocketByID(connectionID);
-                    if (ws) {
-                        try {
-                            const normalizedTransaction = transactionRepository.normalizeTransactionObject(transaction, {includeUnboundSigners: true});
-                            if (walletUtils.isValidTransactionHash(normalizedTransaction)) {
-                                peer.transactionSyncResponse({
-                                    transaction            : normalizedTransaction,
-                                    depth                  : data.depth,
-                                    routing                : data.routing,
-                                    routing_request_node_id: data.routing_request_node_id
-                                }, ws);
-                                console.log(`[wallet] sending transaction ${data.transaction_id} to node ${ws.nodeID} (response time: ${Date.now() - startTimestamp}ms)`);
-                                return;
-                            }
-                            else if (!normalizedTransaction && !missingSignatures && transaction.status !== 3 && !walletUtils.hasUnboundTransactionSigner(transaction)) {
-                                console.log('[wallet] it is not possible to normalize the transaction', data.transaction_id);
-                                database.applyShards(shardID => {
-                                    const transactionRepository = database.getRepository('transaction', shardID);
-                                    return transactionRepository.deleteTransaction(transaction.transaction_id);
-                                }).then(_ => this.requestTransactionFromNetwork(transaction.transaction_id, {
-                                    priority        : 1,
-                                    dispatch_request: true
-                                }));
-                            }
-                        }
-                        catch (e) {
-                            console.log('[wallet] error sending transaction sync response. transaction normalization issue. ' + e.message);
-                        }
+                    const socket = network.getWebSocketByID(connectionID);
+                    if (socket) {
                         peer.transactionSyncResponse({
-                            transaction            : {transaction_id: data.transaction_id},
-                            transaction_not_found  : true,
+                            transaction,
                             depth                  : data.depth,
                             routing                : data.routing,
                             routing_request_node_id: data.routing_request_node_id
-                        }, ws);
+                        }, socket);
+                        console.log(`[wallet] sending transaction ${data.transaction_id} to node ${socket.nodeID} (response time: ${Date.now() - startTimestamp}ms)`);
                     }
                 }
-                else if (missingSignatures || config.MODE_NODE_SYNC_FULL) {
+                else if (unavailable || config.MODE_NODE_SYNC_FULL) {
                     console.log(`[wallet] sending transaction ${data.transaction_id} not found to node ${ws.nodeID} (response time: ${Date.now() - startTimestamp}ms)`);
                     peer.transactionSyncResponse({
                         transaction            : {transaction_id: data.transaction_id},
@@ -1317,7 +1371,7 @@ class Wallet {
                         routing_request_node_id: data.routing_request_node_id
                     }, ws);
 
-                    if (missingSignatures) {
+                    if (unavailable) {
                         return;
                     }
                     walletSync.getTransactionSyncData(data.transaction_id)
@@ -1546,27 +1600,12 @@ class Wallet {
                 })).then(spendingTransactions => {
                 // get transaction objects
                 async.mapSeries(spendingTransactions, (spendingTransaction, callback) => {
-                    database.firstShardZeroORShardRepository('transaction', spendingTransaction.shard_id, transactionRepository => {
-                        return transactionRepository.getTransactionObject(spendingTransaction.transaction_id)
-                                                    .then(transaction => {
-                                                        if (!transaction || walletUtils.hasUnboundTransactionSigner(transaction)) {
-                                                            return Promise.reject();
-                                                        }
-
-                                                        transaction = transactionRepository.normalizeTransactionObject(transaction);
-                                                        if (!transaction) {
-                                                            return database.applyShards(shardID => {
-                                                                const transactionRepository = database.getRepository('transaction', shardID);
-                                                                return transactionRepository.deleteTransaction(spendingTransaction.transaction_id);
-                                                            }).then(_ => this.requestTransactionFromNetwork(spendingTransaction.transaction_id, {
-                                                                priority        : 1,
-                                                                dispatch_request: true
-                                                            })).then(() => Promise.reject());
-                                                        }
-
-                                                        return transaction;
-                                                    });
-                    }).then(transaction => callback(null, transaction));
+                    this.readVerifiedTransaction(spendingTransaction.transaction_id)
+                        .then(({transaction}) => {
+                            const matches = transaction.transaction_input_list.some(input =>
+                                input.output_transaction_id === transactionID && input.output_position === transactionOutputPosition);
+                            callback(null, matches && transaction.transaction_signature_list.every(signer => walletUtils.isValidTransactionSignerKey(signer)) ? transaction : null);
+                        }, () => callback(null, null));
                 }, (err, transactions) => {
                     // get peers' current web socket
                     let ws = network.getWebSocketByID(connectionID);

@@ -389,13 +389,9 @@ for (const {name, reportedInputs, inputFlags} of [
         const storedTransaction = await repositories.shard_zero.getTransaction('spender');
         storedTransaction.transaction_input_list = await repositories.shard_zero.getTransactionInputs('spender');
         storedTransaction.transaction_output_list = await repositories.shard_zero.getTransactionOutputs('spender');
-        await assert.rejects(consensus._validateTransaction(storedTransaction), error => {
-            assert.equal(error.cause, 'transaction_double_spend');
-            assert.deepEqual(error.transaction_input_double_spend, inputFlags[1] ? {
-                output_transaction_id: 'second-funding', output_position: 0, output_shard_id: 'second-shard'
-            } : undefined);
-            return true;
-        });
+        // The quorum establishes the local verdict above. Persisted flags
+        // alone cannot justify sending a double-spend vote to another node.
+        await assert.rejects(consensus._validateTransaction(storedTransaction), {cause: 'peer_error'});
         assert.equal(round.resolve.mock.callCount(), 1);
         assert.equal(logError.mock.callCount(), 0);
     });
