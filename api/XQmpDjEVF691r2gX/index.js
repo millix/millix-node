@@ -111,10 +111,10 @@ class _XQmpDjEVF691r2gX extends Endpoint {
                         }
                         else {
                             const size = JSON.stringify(transactionPartialPayload.transaction_output_attribute).length;
-                            if (size > 2048) {
+                            if (size > config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX) {
                                 return res.send({
                                     api_status : 'fail',
-                                    api_message: `invalid transaction: must contain a valid transaction_output_attribute (max size = 2048 | current size = ${size})`
+                                    api_message: `invalid transaction: must contain a valid transaction_output_attribute (max size = ${config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX} | current size = ${size})`
                                 });
                             }
                         }
