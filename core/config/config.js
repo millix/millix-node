@@ -1,7 +1,7 @@
 const const_value_default = {
     'MODE_DEBUG'                : false,
     'MODE_TEST_NETWORK'         : false,
-    'NODE_MILLIX_BUILD_DATE'    : 1796744425,
+    'NODE_MILLIX_BUILD_DATE'    : 1797434707,
     'NODE_MILLIX_VERSION'       : '1.27.0',
     'DATA_BASE_DIR_MAIN_NETWORK': './millix',
     'DATA_BASE_DIR_TEST_NETWORK': './millix-testnet',
