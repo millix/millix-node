@@ -158,43 +158,22 @@ describe('send_transaction_with_data_from_wallet: the size of transaction_output
         mutex.lock = lock;
     });
 
-    test('the limit is 4096', () => {
-        assert.equal(config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX, 4096);
+    test('the limit is 2048', () => {
+        assert.equal(config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX, 2048);
     });
 
-    test('one sealed record of 1800 bytes of text fits', () => {
-        // the text in its json, sealed with aes-256-gcm (a 12 byte iv, a 16
-        // byte tag), as base64, in the record that names its table and writer
-        const text   = crypto.randomBytes(900).toString('hex');
-        const sealed = Buffer.concat([
-            crypto.randomBytes(12),
-            Buffer.from(JSON.stringify({i: 'a'.repeat(32), b: 'b'.repeat(120), a: Date.now(), k: 'job', j: 'c'.repeat(32), d: {title: text.slice(0, 200), what: text.slice(200)}})),
-            crypto.randomBytes(16)
-        ]).toString('base64');
-        const about  = JSON.stringify({object_guid: 'mlxdb.row', object_key: 'd'.repeat(64), blob: {t: 'e'.repeat(120), n: 123456789, by: 'f'.repeat(120), s: sealed}});
-        const size   = JSON.stringify({about}).length;
-        assert.ok(size > 2048, `the record is larger than the old limit (${size})`);
-        assert.ok(size <= config.TRANSACTION_OUTPUT_ATTRIBUTE_SIZE_MAX, `the record fits (${size})`);
-    });
-
-    test('an attribute of 4096 characters is taken', async () => {
-        const res = await send(4096);
+    test('an attribute of 2048 characters is taken', async () => {
+        const res = await send(2048);
         assert.equal(res.body, undefined);
         assert.equal(locked, 1);
     });
 
-    test('an attribute over the old limit of 2048 is taken', async () => {
+    test('an attribute of 2049 characters is refused with both sizes', async () => {
         const res = await send(2049);
-        assert.equal(res.body, undefined);
-        assert.equal(locked, 1);
-    });
-
-    test('an attribute of 4097 characters is refused with both sizes', async () => {
-        const res = await send(4097);
         assert.equal(locked, 0);
         assert.deepEqual(res.body, {
             api_status : 'fail',
-            api_message: 'invalid transaction: must contain a valid transaction_output_attribute (max size = 4096 | current size = 4097)'
+            api_message: 'invalid transaction: must contain a valid transaction_output_attribute (max size = 2048 | current size = 2049)'
         });
     });
 });
