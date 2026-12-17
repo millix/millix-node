@@ -13,8 +13,8 @@ export default class ValidationWork {
         this.durations = {read: 0, lookup: 0, payload: 0};
         this.competitors = new Set();
         this.counts = {
-            reads: 0, sharedReads: 0, joinedReads: 0, readBatches: 0, reusedProofs: 0,
-            lookups: 0, inputs: 0, contestedInputs: 0,
+            reads: 0, sharedReads: 0, joinedReads: 0, readBatches: 0, prefetchedAncestors: 0, reusedProofs: 0,
+            lookups: 0, pairedLookups: 0, inputs: 0, contestedInputs: 0,
             signatures: 0, sharedSignatures: 0, maxDepth: 0
         };
         this.signatureMs = 0;

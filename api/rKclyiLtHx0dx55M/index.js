@@ -218,7 +218,8 @@ class _rKclyiLtHx0dx55M extends Endpoint {
                                                                           transaction_wallet_count         : transactionCount,
                                                                           transaction_wallet_unstable_count: pendingTransactionCount,
                                                                           transaction_wallet_unspent_count : unspentOutputCount,
-                                                                          transaction_validation_count     : walletTransactionConsensus.transactionValidationCount
+                                                                          transaction_validation_count     : walletTransactionConsensus.transactionValidationCount,
+                                                                          backlog                          : walletTransactionConsensus.getBacklogStats()
                                                                       }
                                                                   });
                                                               });

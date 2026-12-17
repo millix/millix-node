@@ -5,6 +5,8 @@
 import _ from 'lodash';
 import ntp from '../../../core/ntp';
 import eventBus from '../../../core/event-bus';
+import backlogMetrics from '../../../core/backlog-metrics';
+import genesisConfig from '../../../core/genesis/genesis-config';
 import config from '../../../core/config/config';
 import console from '../../../core/console';
 import wallet from '../../../core/wallet/wallet';
@@ -186,7 +188,10 @@ export default Base => class TransactionWriteMysql extends Base {
 
         const release = await locked;
         try {
-            await this._callStore(stored, false);
+            const [[{inserted}]] = await this._callStore(stored, false);
+            if (inserted && transaction.transaction_id !== genesisConfig.genesis_transaction) {
+                backlogMetrics.received();
+            }
             // the signers' keys: the address repository checks a key before it
             // replaces one it holds (address.js saveVerifiedAddressPublicKey)
             for (const [signerAddress, publicKey] of signerKeys) {
@@ -488,36 +493,54 @@ export default Base => class TransactionWriteMysql extends Base {
         if (!transactionID) {
             return false;
         }
-        const [[{updated}]] = await this.database.call('transaction_update_transaction_as_double_spend', [
+        const [[{updated, stabilized}]] = await this.database.call('transaction_update_transaction_as_double_spend', [
             transactionID,
             doubleSpendInput?.output_transaction_id ?? null,
             doubleSpendInput?.output_shard_id ?? null,
             doubleSpendInput?.output_position ?? null,
             Math.floor(Date.now() / 1000)
         ]);
+        backlogMetrics.finalized('double_spend', stabilized);
         return updated > 0;
     }
 
     _writeVerdict(statements) {
         return this.database.transaction(async session => {
+            const changes = [];
             for (const {sql, parameters} of statements) {
-                await session.query(sql, parameters);
+                changes.push((await session.query(sql, parameters)).affectedRows);
             }
+            return changes;
         });
     }
 
     async resetTransaction(transactionID, cause) {
         console.log(`[transaction-object] reset transaction (${transactionID}${cause ? `: cause ${cause}` : ''})`);
         try {
-            await this.database.call('transaction_reset_transaction', [transactionID]);
+            const [[{reopened}]] = await this.database.call('transaction_reset_transaction', [transactionID]);
+            backlogMetrics.reopened(reopened);
         }
         catch (err) {
             console.log('[Database] reset transaction. [message] ', err);
         }
     }
 
-    async updateTransactionAsStable(transactionID) {
-        await this.database.call('transaction_update_transaction_as_stable', [transactionID, Math.floor(Date.now() / 1000)]);
+    updateTransactionAsStable(transactionID, expectedPositions) {
+        // Keep the single CALL for direct maintenance writes. Consensus
+        // supplies the signed positions and verifies them after the CALL.
+        return expectedPositions === undefined ? this._writeStable(transactionID) :
+               super.updateTransactionAsStable(transactionID, expectedPositions);
+    }
+
+    async _writeStable(transactionID, positions) {
+        const [result] = await this.database.call('transaction_update_transaction_as_stable', [
+            transactionID, Math.floor(Date.now() / 1000), positions ? JSON.stringify(positions) : null
+        ]);
+        const changes = result?.[0];
+        if (!changes) {
+            throw new Error('transaction_update_transaction_as_stable returned no write acknowledgment');
+        }
+        return changes.stabilized === null ? false : changes;
     }
 
     async setPathAsStableFrom(transactionID) {

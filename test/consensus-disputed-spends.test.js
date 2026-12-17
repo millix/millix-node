@@ -294,6 +294,68 @@ test('a locally invalid earlier refresh wins when the signed inputs prove its cl
     assert.equal((await main.getTransaction(target.transaction_id)).status, 1);
 });
 
+test('a finalized double spend still needs independent evidence on the next validator request', {timeout: 30000}, async t => {
+    const {main, consensus, funding, input, refresh, payment, markInvalid, request} = await setup(t);
+    const earlier = await refresh([input(funding)]);
+    const target = await payment();
+    await markInvalid(earlier);
+    const id = target.transaction_id;
+    const log = t.mock.method(console, 'log', () => {});
+    t.mock.method(wallet, '_checkIfWalletUpdate', () => {});
+    const notify = t.mock.method(wallet, 'notifyTransactionChanged', () => {});
+    const round = consensus._consensusRoundState[id] = {
+        transaction: target, active: true, consensus_round_count: 0, consensus_round_double_spend_count: 0,
+        consensus_round_response: [{}], requestPeerValidation: () => {}, resolve: t.mock.fn()
+    };
+    const voters = config.CONSENSUS_ROUND_NODE_COUNT;
+    const required = config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX;
+    for (let i = 0; i < voters * required; i++) {
+        await consensus.processTransactionValidationResponse({
+            transaction_id: id, valid: false, cause: 'transaction_double_spend',
+            transaction_input_double_spend: target.transaction_input_list[0]
+        }, {nodeID: 'voter-' + i});
+        if (i === voters * required - 2) {
+            assert.equal((await main.getTransaction(id)).is_stable, 0);
+            assert.equal(notify.mock.callCount(), 0);
+        }
+    }
+
+    assert.equal(round.resolve.mock.callCount(), 1);
+    assert.equal(round.consensus_round_double_spend_count, required);
+    assert.equal(consensus.getRetryTransactionList()[id], undefined);
+    assert.equal(consensus.getRejectedTransactionList().has(id), false);
+    const persisted = log.mock.calls.find(call => call.arguments[0].endsWith('] double spend persisted'));
+    const [{outputs}] = JSON.parse(persisted.arguments[2]).shards;
+    assert.equal(outputs.length, target.transaction_output_list.length);
+    assert.ok(outputs.every(row => row.status === 1 && row.is_stable === 1 && row.is_double_spend === 1 && row.is_spent === 1));
+    assert.equal(notify.mock.calls[0].arguments[1], 'transaction_validation:double_spend');
+
+    // Neither the target's persisted verdict nor a local invalid marker on
+    // the earlier spender is proof for a new validator request.
+    const lookups = t.mock.method(main, 'listCompetingTransactionInputs');
+    const checks = t.mock.method(signature, 'verify');
+    const reply = await request(target);
+    assert.equal(reply.cause, 'transaction_double_spend');
+    assert.ok(lookups.mock.calls.some(call => call.arguments[0] === id));
+    for (const tx of [target, earlier]) {
+        assert.ok(checks.mock.calls.some(call => call.arguments[1] === tx.transaction_signature_list[0].signature));
+    }
+});
+
+test('a verified stable write cannot hide an earlier competing spend from a new validator request', {timeout: 30000}, async t => {
+    const {main, consensus, funding, input, refresh, payment, markInvalid, request} = await setup(t);
+    const target = await payment();
+    await consensus._persistValid(target.transaction_id, target);
+    assert.equal((await main.getTransaction(target.transaction_id)).is_stable, 1);
+    const earlier = await refresh([input(funding)], 0, target.transaction_date - 1);
+    await markInvalid(earlier);
+    const checks = t.mock.method(signature, 'verify');
+    assert.equal((await request(target)).cause, 'transaction_double_spend');
+    for (const tx of [target, earlier]) {
+        assert.ok(checks.mock.calls.some(call => call.arguments[1] === tx.transaction_signature_list[0].signature));
+    }
+});
+
 test('a prior positive reply cannot hide a recently discovered earlier spend', {timeout: 30000}, async t => {
     const {funding, input, refresh, payment, markInvalid, request} = await setup(t);
     const earlier = await refresh([input(funding)]);

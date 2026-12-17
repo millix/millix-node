@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import _ from 'lodash';
 import database from '../database/database';
 import wallet from '../core/wallet/wallet';
+import consensus from '../core/wallet/wallet-transaction-consensus';
 import cache from '../core/cache';
 import statSummary from '../api/rKclyiLtHx0dx55M/index';
 import {stubRepositories} from './helper';
@@ -74,6 +75,18 @@ describe('the stat summary\'s wallet balance', () => {
         const after = await ask();
         assert.deepEqual(after.balance, {stable: 101147749, unstable: 0});
         assert.equal(after.transaction.transaction_wallet_unspent_count, 2);
+    });
+
+    test('the latest backlog sample and live counters accompany the cached totals without extra reads', async t => {
+        wallet.defaultKeyIdentifier = KEY;
+        const stats = {sampled_at_ms: 123, unstable: 12, eligible: 4, net_reduction_per_minute: 3, last_minute: {reopened: 1}};
+        const read = t.mock.method(consensus, 'getBacklogStats', () => stats);
+        assert.deepEqual((await ask()).transaction.backlog, stats);
+        read.mock.mockImplementation(() => ({...stats, eligible: 2}));
+        const second = await ask();
+        assert.equal(second.transaction.transaction_unstable_count, 7);
+        assert.equal(second.transaction.backlog.eligible, 2);
+        assert.equal(state.ledgerCalls, 2);
     });
 
     test('a key that changes clears the wallet\'s cache', async() => {

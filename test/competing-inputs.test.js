@@ -1,12 +1,30 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp, rm} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {promisify} from 'node:util';
 import config from '../core/config/config';
+import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
+import ValidationWork from '../core/wallet/validation-work';
 import {Database} from '../database/database';
 import TransactionMysql from '../database/repositories/mysql/transaction';
 import {isMysql, openTestDatabase} from './database';
+import {buildTransaction, escrowInput, newKey, walletAddress} from './helper';
+import {openLedger} from './transaction-ledger';
 
 const source = (id, position) => ({output_transaction_id: id, output_position: position});
+
+// The SQLite test ledger uses private in-memory databases. Attach a
+// snapshot of the root with its real tables and indexes.
+async function attachRoot(t, main, shard) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'millix-spenders-'));
+    const file = path.join(dir, 'root.sqlite');
+    t.after(() => rm(dir, {recursive: true, force: true}));
+    await promisify(main.database.run).call(main.database, 'VACUUM INTO ?', [file]);
+    await promisify(shard.database.run).call(shard.database, 'ATTACH DATABASE ? AS shard_zero', [file]);
+    shard.database.shardZero = 'shard_zero';
+}
 
 test('one shard lookup returns every matching spender, including flagged rows, for the exact output pairs', async t => {
     const db = await openTestDatabase(t, 'shard');
@@ -42,6 +60,92 @@ test('SQLite probes the composite spend index once per output in a full batch', 
     const [sql, parameters] = query.mock.calls[0].arguments;
     const plan = await promisify(db.all).call(db, 'EXPLAIN QUERY PLAN ' + sql, parameters);
     assert.ok(plan.some(row => /SEARCH i USING INDEX .*\(output_transaction_id=\? AND output_position=\?\)/.test(row.detail)));
+});
+
+test('one fresh indexed probe covers shard zero and the first attached shard without skipping later shards', async t => {
+    const {main, openShard} = await openLedger(t);
+    async function add(repository, id, funding, position) {
+        const db = repository.database;
+        const write = isMysql ? db.query.bind(db) : promisify(db.run).bind(db);
+        await write('INSERT INTO `transaction` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, status) ' +
+            "VALUES (?, 's', 1, 'n', 'h', 3)", [id]);
+        await write('INSERT INTO transaction_input (transaction_id, shard_id, input_position, output_transaction_id, output_position, status, is_double_spend) ' +
+            "VALUES (?, 's', 0, ?, ?, 3, 1)", [id, funding, position]);
+    }
+    await add(main, 'first', 'a', 0);
+    await add(main, 'target', 'a', 0);
+    const shard = await openShard('attached');
+    if (!isMysql) {
+        await attachRoot(t, main, shard);
+    }
+    await add(shard, 'target', 'a', 0);
+    await add(shard, 'second', 'a', 0);
+    await add(shard, 'wrong-position', 'a', 1);
+    const consensus = new WalletTransactionConsensus();
+    const work = new ValidationWork();
+    const lookup = (inputs, skip) => consensus._loadCompetingInputs({transaction_id: 'target', transaction_input_list: inputs}, skip, work);
+    const method = isMysql ? 'query' : 'all';
+    const rootQueries = t.mock.method(main.database, method);
+    const probes = t.mock.method(shard.database, method);
+    const a = source('a', 0);
+    const b = source('b', 1);
+    const first = {transaction_id: 'first', ...a};
+    const second = {transaction_id: 'second', ...a};
+    assert.deepEqual(await lookup([a]), {'a:0': [first, second]});
+
+    // The next request must discover new spenders and newly opened shards.
+    await add(shard, 'late', 'b', 1);
+    const other = await openShard('other');
+    await add(other, 'third', 'a', 0);
+    const inputs = [a, b, ...Array.from({length: config.TRANSACTION_INPUT_MAX - 2}, (_, i) => source('unspent-' + i, 0))];
+    const late = {transaction_id: 'late', ...b};
+    assert.deepEqual(await lookup(inputs), {'a:0': [first, second, {transaction_id: 'third', ...a}], 'b:1': [late]});
+    assert.deepEqual(await lookup([a, b], a), {'b:1': [late]});
+    assert.equal(rootQueries.mock.callCount(), 0);
+    const queries = probes.mock.calls.filter(call => call.arguments[0].includes('UNION ALL'));
+    assert.equal(queries.length, 3);
+    assert.equal(work.snapshot().pairedLookups, 3);
+    if (!isMysql) {
+        for (const {arguments: [sql, parameters]} of queries) {
+            const plan = await promisify(shard.database.all).call(shard.database, 'EXPLAIN QUERY PLAN ' + sql, parameters);
+            assert.equal(plan.filter(row => /SEARCH i USING INDEX .*\(output_transaction_id=\? AND output_position=\?\)/.test(row.detail)).length, 2);
+            assert.equal(plan.filter(row => /SEARCH t USING COVERING INDEX .*\(transaction_id=\?\)/.test(row.detail)).length, 2);
+        }
+    }
+    t.mock.method(other, 'listCompetingTransactionInputs', async () => { throw Error('unreadable index'); });
+    await assert.rejects(lookup(inputs), {cause: 'peer_error', transaction_id_fail: 'target'});
+});
+
+test('a spend moving between SQLite snapshots is probed again in source-first order', {skip: isMysql}, async t => {
+    const {main, openShard} = await openLedger(t);
+    const owner = newKey();
+    const transaction = buildTransaction({
+        inputList: [escrowInput(walletAddress(owner), 5000)],
+        outputList: [{...walletAddress(newKey()), amount: 1000}],
+        signerList: [owner]
+    });
+    const {transaction_id: id, shard_id: shardID, transaction_input_list: [input]} = transaction;
+    const shard = await openShard(shardID);
+    t.after(() => [main, shard].forEach(repository => repository.clearTransactionObjectCache(id)));
+    await main.addTransactionFromObject({
+        ...structuredClone(transaction),
+        transaction_date: new Date(transaction.transaction_date * 1000).toISOString()
+    }, true);
+
+    // Simulate SQLite observing the old destination, then the new root.
+    // The real pruning path moves the spend between these snapshots.
+    const reads = t.mock.method(shard, '_allRows');
+    reads.mock.mockImplementationOnce(async sql => {
+        assert.match(sql, /UNION ALL/);
+        await main._pruneShardZeroTransaction(id, shardID, new Set());
+        assert.equal(await main.getTransaction(id), undefined);
+        await attachRoot(t, main, shard);
+        return [];
+    });
+    assert.deepEqual(await shard.listCompetingTransactionInputs('target', [input], true),
+        [{transaction_id: id, ...source(input.output_transaction_id, input.output_position)}]);
+    assert.match(reads.mock.calls.at(-2).arguments[0], /FROM shard_zero\.transaction_input/);
+    assert.match(reads.mock.calls.at(-1).arguments[0], /FROM main\.transaction_input/);
 });
 
 test('MySQL binds bounded batches and a failed batch rejects the whole competing-spend lookup', async t => {

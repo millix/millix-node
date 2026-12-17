@@ -176,3 +176,67 @@ test('a validator cannot send a stale timeout after clearState or a disconnected
     assert.equal(consensus._transactionValidationState[ws.nodeID], undefined);
     assert.deepEqual(messages.map(message => message.content.type), ['validation_start', 'validation_start']);
 });
+
+test('a saturated validator wakes one opted-in requester per release without admitting it or retaining a transaction', async t => {
+    const {consensus, ws, messages} = setup(config.NODE_MILLIX_VERSION);
+    const recipients = new Map();
+    t.mock.method(network, 'getWebSocketByID', id => recipients.get(id));
+    const completed = [];
+    t.mock.method(consensus, '_validateTransaction', () => new Promise(resolve => completed.push(resolve)));
+    for (let i = 0; i < config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX; i++) {
+        const current = {...ws, nodeID: 'active-' + i, connectionID: 'active-' + i};
+        recipients.set(current.connectionID, current);
+        consensus.processTransactionValidationRequest({transaction_id: current.nodeID}, current);
+    }
+    const waiting = id => {
+        const recipient = {...ws, nodeID: id, connectionID: id};
+        recipients.set(id, recipient);
+        return (attempt, optIn = true) => consensus.processTransactionValidationRequest({
+            transaction_id: 'waiting', request_id: attempt, notify_available: optIn
+        }, recipient);
+    };
+    waiting('legacy')('legacy', false);
+    waiting('malformed')('x'.repeat(65));
+    waiting('disconnected')('offline');
+    recipients.delete('disconnected');
+    const first = waiting('first');
+    first('superseded');
+    first('first-attempt');
+    waiting('second')('second-attempt');
+    assert.equal(consensus._capacityWaiters.size, 3);
+    assert.equal(messages.at(-1).content.notify_available, true);
+    assert.equal(messages.at(-1).content.reason, 'capacity');
+    const notices = () => messages.filter(message => message.type === 'transaction_validation_available');
+    assert.equal(notices().length, 0);
+    completed[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(notices(), [{type: 'transaction_validation_available', content: {request_id: 'first-attempt'}}]);
+    assert.equal(consensus._transactionValidationState.first, undefined);
+    assert.equal(completed.length, config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX);
+    const old = consensus._transactionValidationState['active-1'];
+    consensus._timeoutValidation('active-1', old);
+    assert.equal(notices().length, 2);
+    assert.equal(notices()[1].content.request_id, 'second-attempt');
+    assert.equal(consensus._capacityWaiters.size, 0);
+    first('new-attempt');
+    assert.equal(messages.at(-1).content.type, 'validation_start');
+    assert.equal(completed.length, config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX + 1);
+    consensus.clearState();
+});
+
+test('capacity notifications have bounded storage and expire without waking disconnected peers', async t => {
+    const {consensus, ws} = setup(config.NODE_MILLIX_VERSION);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const limit = config.NODE_CONNECTION_INBOUND_MAX + config.NODE_CONNECTION_OUTBOUND_MAX;
+    for (let i = 0; i < limit; i++) {
+        assert.ok(consensus._watchCapacity({...ws, nodeID: 'waiting-' + i}, 'current'));
+    }
+    assert.equal(consensus._watchCapacity(ws, 'extra'), false);
+    now += 60000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(consensus._capacityWaiters.size, 0);
+    assert.ok(consensus._watchCapacity(ws, 'fresh'));
+    consensus.clearState();
+    assert.equal(consensus._capacityWaiters.size, 0);
+});

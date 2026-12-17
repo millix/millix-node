@@ -814,25 +814,59 @@ class Wallet {
 
     // firstShards skips failed reads. Remember them so an unavailable copy
     // produces an abstention rather than a not-found or invalid vote.
-    async readVerifiedTransaction(transactionID) {
+    async readVerifiedTransaction(transactionID, work) {
         let unavailable = false;
         const damaged = new Set();
+        const previous = work?.funding;
+        if (work) {
+            work.funding = undefined;
+        }
         const result = await database.firstShards(async shardID => {
             const repository = database.getRepository('transaction', shardID);
             const incomplete = () => damaged.add(repository);
             try {
+                // Follow only the single next input of the last verified
+                // body. Never let a hint bypass a higher-priority shard.
+                const match = previous?.repository === repository && previous.next === transactionID;
+                let funding = match ? previous.rows : work && new Map();
+                const verified = stored => {
+                    const transaction = walletUtils.normalizeStoredTransaction(repository, stored, transactionID);
+                    if (!transaction) {
+                        return;
+                    }
+                    if (funding?.size && transaction.transaction_input_list.length === 1) {
+                        const next = transaction.transaction_input_list[0].output_transaction_id;
+                        if (funding.has(next)) {
+                            work.funding = {repository, next, rows: funding};
+                        }
+                    }
+                    return {transaction, stored};
+                };
+                if (match) {
+                    const stored = funding.get(transactionID);
+                    funding.delete(transactionID);
+                    const pair = verified(stored);
+                    if (pair) {
+                        work.counts.prefetchedAncestors++;
+                        return pair;
+                    }
+                    // A damaged hint cannot affect error classification or
+                    // recovery. Re-read the requested copy on the usual path.
+                    funding = undefined;
+                }
                 const stored = await repository.getTransactionObject(transactionID, {
                     readOnly               : true,
                     forValidation          : true,
+                    funding,
                     onMissingSignatures    : pending => pending ? unavailable = true : incomplete(),
                     onIncompleteTransaction: incomplete,
                     onMalformedTransaction : incomplete,
                     onReadError            : () => unavailable = true
                 });
                 if (stored) {
-                    const transaction = walletUtils.normalizeStoredTransaction(repository, stored, transactionID);
-                    if (transaction) {
-                        return {transaction, stored};
+                    const pair = verified(stored);
+                    if (pair) {
+                        return pair;
                     }
                     incomplete();
                 }
@@ -2298,6 +2332,7 @@ class Wallet {
         eventBus.on('wallet_transaction_sync_response', this._onSyncWalletBalanceResponse.bind(this));
         eventBus.on('transaction_validation_start', this._onTransactionValidationRequest.bind(this));
         eventBus.on('transaction_validation_response', this._onTransactionValidationResponse.bind(this));
+        eventBus.on('transaction_validation_available', (data, ws) => walletTransactionConsensus.processTransactionValidationAvailable(data, ws));
         eventBus.on('transaction_spend_request', this._onSyncTransactionSpendTransaction.bind(this));
         eventBus.on('transaction_output_spend_request', this._onSyncOutputSpendTransaction.bind(this));
         eventBus.on('transaction_output_spend_response', this._onSyncOutputSpendTransactionResponse.bind(this));
@@ -2394,6 +2429,7 @@ class Wallet {
         eventBus.removeAllListeners('wallet_transaction_sync_response');
         eventBus.removeAllListeners('transaction_validation_start');
         eventBus.removeAllListeners('transaction_validation_response');
+        eventBus.removeAllListeners('transaction_validation_available');
         eventBus.removeAllListeners('transaction_spend_request');
         eventBus.removeAllListeners('transaction_output_spend_request');
         eventBus.removeAllListeners('transaction_output_spend_response');

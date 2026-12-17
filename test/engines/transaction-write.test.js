@@ -776,7 +776,7 @@ test('updateTransactionAsStable sends one CALL and leaves the same rows as on SQ
     const transactionID = await fixtureTransaction();
     const sources       = (await readFixture('SELECT DISTINCT output_transaction_id FROM transaction_input WHERE transaction_id = ?', [transactionID])).map(row => row.output_transaction_id);
     const tables        = ['transaction', 'transaction_input', 'transaction_output'];
-    const stable        = 'CALL `transaction_update_transaction_as_stable`(?, ?)';
+    const stable        = 'CALL `transaction_update_transaction_as_stable`(?, ?, ?)';
     const doubleSpend   = 'CALL `transaction_update_transaction_as_double_spend`(?, ?, ?, ?, ?)';
     let rows            = await equalCalls([['updateTransactionAsStable', [transactionID]]], tables, [stable]);
     const of            = (table, ids) => rows[table].filter(row => ids.includes(row.transaction_id));

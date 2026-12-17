@@ -15,8 +15,12 @@ module.exports = async function runTransaction(database, statements) {
     await run('BEGIN IMMEDIATE');
     try {
         const changes = [];
-        for (const {sql, parameters} of statements) {
-            changes.push(await run(sql, parameters));
+        for (const {sql, parameters, expectedChanges} of statements) {
+            const count = await run(sql, parameters);
+            if (expectedChanges !== undefined && count !== expectedChanges) {
+                throw new Error(`SQLite transaction statement ${changes.length + 1} expected ${expectedChanges} rows, updated ${count}`);
+            }
+            changes.push(count);
         }
         await run('COMMIT');
         return changes;

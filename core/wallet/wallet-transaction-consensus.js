@@ -4,7 +4,7 @@ import network from '../../net/network';
 import peer from '../../net/peer';
 import peerRotation from '../../net/peer-rotation';
 import genesisConfig from '../genesis/genesis-config';
-import config from '../config/config';
+import config, {SHARD_ZERO_NAME} from '../config/config';
 import async from 'async';
 import _ from 'lodash';
 import wallet from './wallet';
@@ -17,12 +17,16 @@ import mutex from '../mutex';
 import {NodeVersion} from '../utils/utils';
 import escrow from './escrow';
 import ValidationWork from './validation-work';
+import backlogMetrics from '../backlog-metrics';
+import {countBacklog} from '../../database/repositories/eligible-backlog';
 
 
 const MAX_VALIDATOR_RETRY_WAIT = 60 * 1000;
 const VALIDATOR_REQUEST_WAIT = 15 * 1000;
 const VALIDATOR_RESERVE = 2;
 const ROUND_PROGRESS_INTERVAL = 30 * 1000;
+const BACKLOG_INTERVAL = 60 * 1000;
+const BACKLOG_TASK = 'wallet_transaction_consensus_backlog';
 
 function outputKey(input) {
     return input.output_transaction_id + ':' + input.output_position;
@@ -65,6 +69,7 @@ export class WalletTransactionConsensus {
         this._walletBacklogCheck                    = null;
         this._nextWalletBacklogCheck                = 0;
         this._validatorBackoff                      = new Map();
+        this._capacityWaiters                       = new Map();
         this._validationPrepareState                = {
             /*[transaction.transaction_id] : {
              transaction_not_found_count: int
@@ -86,11 +91,62 @@ export class WalletTransactionConsensus {
     initialize() {
         this.clearState();
         task.scheduleTask('wallet_transaction_consensus_do_transaction_validation', () => this.doValidateTransaction(), 15000);
+        this._backlogSample = null;
+        this._sampleBacklog();
+        task.scheduleTask(BACKLOG_TASK, () => this._sampleBacklog(), BACKLOG_INTERVAL);
         return Promise.resolve();
     }
 
     stop() {
         task.removeTask('wallet_transaction_consensus_do_transaction_validation');
+        task.removeTask(BACKLOG_TASK);
+        this._backlogRead = null;
+        this._capacityWaiters?.clear();
+    }
+
+    // Keep SQL out of the stats request, wallet selection and watchdog. The
+    // observed change includes all writers, including maintenance and imports.
+    async _sampleBacklog() {
+        if (this._backlogRead) {
+            return;
+        }
+        const read = this._backlogRead = {};
+        try {
+            const keys = [wallet.defaultKeyIdentifier, ...config.EXTERNAL_WALLET_KEY_IDENTIFIER];
+            const excluded = this._getPendingTransactionExclusions(false);
+            const counts = await this._readPendingTransactionShards(repository => countBacklog(repository, keys, excluded));
+            if (read !== this._backlogRead || wallet.defaultKeyIdentifier !== keys[0]) {
+                return;
+            }
+            const now = Date.now();
+            const last = this._backlogSample;
+            const elapsed = last ? now - last.sampled_at_ms : 0;
+            const unstable = _.sumBy(counts, 'unstable');
+            this._backlogSample = {
+                sampled_at_ms           : now,
+                unstable,
+                eligible                : _.sumBy(counts, 'eligible'),
+                net_reduction_per_minute: elapsed > 0 ? _.round((last.unstable - unstable) * 60000 / elapsed, 2) : null
+            };
+            console.log('[wallet-transaction-consensus-status] consensus backlog', JSON.stringify(this.getBacklogStats()));
+        }
+        catch (error) {
+            // A failed shard read must not look like a drop in the backlog.
+            console.error('[wallet-transaction-consensus-status] failed to sample consensus backlog', error);
+        }
+        finally {
+            if (read === this._backlogRead) {
+                this._backlogRead = null;
+            }
+        }
+    }
+
+    getBacklogStats() {
+        return {
+            ...(this._backlogSample ?? {sampled_at_ms: null, unstable: null, eligible: null, net_reduction_per_minute: null}),
+            active     : this.getActiveConsensusRoundCount(),
+            last_minute: backlogMetrics.snapshot()
+        };
     }
 
     isRunningValidationForWalletTransaction() {
@@ -161,7 +217,7 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _prefetchForValidation(transactionID, context, siblings) {
+    async _prefetchForValidation(transactionID, context, siblings, fundingDepth) {
         const {work, prefetched, transactions} = context;
         const ids = [transactionID];
         // Keep proxy objects on their existing independent integrity path.
@@ -179,8 +235,14 @@ export class WalletTransactionConsensus {
         const results = await work.measure('read', () => work.read(ids, async (batch, bodies) => {
             // Waiting for another request's pending read may use up our slot.
             this._checkValidationTime(context, 0);
+            // Only look ahead on a single funding path. A proxy, competing
+            // spend, sibling batch or shared proof starts a new path.
+            const chain = fundingDepth >= 2 && siblings.size === 1 && !proxy && !bodies.has(transactionID);
+            if (!chain) {
+                work.funding = undefined;
+            }
             if (batch.length === 1 && (proxy || !bodies.has(transactionID))) {
-                return new Map([[transactionID, await this._loadVerifiedTransaction(transactionID)]]);
+                return new Map([[transactionID, await this._loadVerifiedTransaction(transactionID, true, chain ? work : undefined)]]);
             }
             return wallet.readVerifiedTransactions(batch, bodies);
         }));
@@ -189,10 +251,10 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _readForValidation(transactionID, context, siblings) {
+    async _readForValidation(transactionID, context, siblings, fundingDepth) {
         if (!context.transactions.has(transactionID)) {
             if (!context.prefetched.has(transactionID)) {
-                await this._prefetchForValidation(transactionID, context, siblings);
+                await this._prefetchForValidation(transactionID, context, siblings, fundingDepth);
             }
             // A prefetched failure matters only when we reach that input.
             // Index signed inputs in exactly the original traversal order.
@@ -209,6 +271,8 @@ export class WalletTransactionConsensus {
     }
 
     async _getValidInputOnDoubleSpend(sourceID, targetID, inputs, context, depth) {
+        // A competing proof must start with its own fresh funding path.
+        context.work.funding = undefined;
         const unavailable = transactionID => ({response_type: 'peer_error', data: {transaction_id: transactionID}});
         const target = inputs.find(input => input.transaction_id === targetID);
         if (!target || target.output_transaction_id !== sourceID || target.output_position == null) {
@@ -282,7 +346,7 @@ export class WalletTransactionConsensus {
 
     // A row, a proxy cache entry and an index lookup are all untrusted until
     // the original wire object hashes to the independently requested ID.
-    async _loadVerifiedTransaction(transactionID, useProxyCache = true) {
+    async _loadVerifiedTransaction(transactionID, useProxyCache = true, work) {
         const cached = useProxyCache && this._transactionObjectCache?.[transactionID];
         if (cached) {
             if (cached.transaction_id === transactionID && walletUtils.isValidTransactionHash(cached)) {
@@ -295,7 +359,7 @@ export class WalletTransactionConsensus {
             });
         }
 
-        return wallet.readVerifiedTransaction(transactionID);
+        return wallet.readVerifiedTransaction(transactionID, work);
     }
 
     async _verifyTransactionPayload(transaction, work) {
@@ -431,29 +495,39 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _loadCompetingInputs(transaction, contestedInput) {
+    async _loadCompetingInputs(transaction, contestedInput, work) {
         // The parent already checked this exact output. Every sibling still
         // needs a fresh lookup, even for simultaneous requests for the same ID.
         const inputs = contestedInput ? transaction.transaction_input_list.filter(input =>
             input.output_transaction_id !== contestedInput.output_transaction_id ||
             input.output_position !== contestedInput.output_position) : transaction.transaction_input_list;
-        // applyShards normally drops failed reads. A partial set of
-        // competitors cannot establish which spend won.
-        let failed = false;
-        const rows = await database.applyShards(async shardID => {
-            try {
-                return await database.getRepository('transaction', shardID)
-                                     .listCompetingTransactionInputs(transaction.transaction_id, inputs);
+        // A shard with access to shard zero can probe both indexes in a
+        // single read. Keep zero first, before any destination of pruning.
+        // Neither the candidates nor the lookup are shared between requests.
+        try {
+            const repositories = Object.keys(database.shards)
+                .filter(id => id !== SHARD_ZERO_NAME)
+                .map(id => database.getRepository('transaction', id));
+            const paired = !!repositories[0]?.database?.shardZero;
+            if (!paired) {
+                repositories.unshift(database.getRepository('transaction', SHARD_ZERO_NAME));
             }
-            catch (error) {
-                failed = true;
-                return [];
+            else if (work) {
+                work.counts.pairedLookups++;
             }
-        });
-        if (failed) {
+            const byOutput = {};
+            for (const [index, repository] of repositories.entries()) {
+                const rows = await repository.listCompetingTransactionInputs(transaction.transaction_id, inputs, paired && index === 0);
+                for (const row of rows) {
+                    (byOutput[outputKey(row)] ??= []).push(row);
+                }
+            }
+            return byOutput;
+        }
+        catch (error) {
+            // A partial set of competitors cannot establish which spend won.
             throw {cause: 'peer_error', transaction_id_fail: transaction.transaction_id};
         }
-        return _.groupBy(rows, outputKey);
     }
 
     async _validateSpendInputs(transaction, context, depth, contestedInput) {
@@ -467,7 +541,7 @@ export class WalletTransactionConsensus {
             this._checkValidationTime(context, depth);
             context.work.counts.inputs++;
             const sourceID = input.output_transaction_id;
-            const {transaction: source} = await this._readForValidation(sourceID, context, sourceIDs);
+            const {transaction: source} = await this._readForValidation(sourceID, context, sourceIDs, depth);
             sources.set(sourceID, input);
             const output = source.transaction_output_list.find(item => item.output_position === input.output_position);
             if (!output) {
@@ -488,7 +562,7 @@ export class WalletTransactionConsensus {
             if (!byOutput) {
                 this._checkValidationTime(context, depth);
                 context.work.counts.lookups++;
-                byOutput = await context.work.measure('lookup', () => this._loadCompetingInputs(transaction, contestedInput));
+                byOutput = await context.work.measure('lookup', () => this._loadCompetingInputs(transaction, contestedInput, context.work));
             }
             const spenders = byOutput[outputKey(input)];
             if (spenders?.length) {
@@ -533,13 +607,43 @@ export class WalletTransactionConsensus {
         }
     }
 
+    // A decline is final for that attempt. Keep just a short-lived return
+    // address, never a transaction, reserved slot or queued validation.
+    _watchCapacity(ws, requestID) {
+        const limit = config.NODE_CONNECTION_INBOUND_MAX + config.NODE_CONNECTION_OUTBOUND_MAX;
+        if (!this._capacityWaiters.has(ws.nodeID) && this._capacityWaiters.size >= limit) {
+            return false;
+        }
+        this._capacityWaiters.set(ws.nodeID, {
+            requestID, connectionID: ws.connectionID, expiresAt: Date.now() + MAX_VALIDATOR_RETRY_WAIT
+        });
+        return true;
+    }
+
+    _releaseValidationSlot(nodeID) {
+        delete this._transactionValidationState[nodeID];
+        // Wake at most one waiting requester per released slot. Broadcasting
+        // a vacancy would send every waiting peer back at the same time.
+        for (const [id, waiter] of this._capacityWaiters) {
+            this._capacityWaiters.delete(id);
+            if (waiter.expiresAt <= Date.now() || this._transactionValidationState[id]) {
+                continue;
+            }
+            const ws = network.getWebSocketByID(waiter.connectionID);
+            if (ws?.nodeConnectionReady && ws.nodeID === id) {
+                peer.transactionValidationAvailable(waiter.requestID, ws);
+                break;
+            }
+        }
+    }
+
     _timeoutValidation(nodeID, slot) {
         // The validation loop and the watchdog can observe the same deadline.
         // Only the owner of the current slot can send its final response.
         if (this._transactionValidationState[nodeID] !== slot) {
             return;
         }
-        delete this._transactionValidationState[nodeID];
+        this._releaseValidationSlot(nodeID);
         console.log('[wallet-transaction-consensus-status] validator timeout', slot.transaction_id, 'for', nodeID,
             JSON.stringify(slot.work?.snapshot()));
         const ws = network.getWebSocketByID(slot.connectionID);
@@ -608,7 +712,7 @@ export class WalletTransactionConsensus {
                     };
                     peer.transactionValidationResponse(validationResult, ws, true);
                 }
-                delete this._transactionValidationState[nodeID];
+                this._releaseValidationSlot(nodeID);
             })
             .catch((err) => {
                 if (this._transactionValidationState[nodeID] !== slot) {
@@ -619,7 +723,7 @@ export class WalletTransactionConsensus {
                 }
                 console.log('[wallet-transaction-consensus-oracle] consensus error: ', err);
 
-                delete this._transactionValidationState[nodeID];
+                this._releaseValidationSlot(nodeID);
                 const ws = network.getWebSocketByID(connectionID);
                 if (!err?.cause || err instanceof Error) {
                     err = {cause: 'peer_error', transaction_id_fail: transactionID};
@@ -655,7 +759,7 @@ export class WalletTransactionConsensus {
 
     // Share declines across payments. Keep temporary unavailability separate
     // from peers discarded for the rest of a transaction after an abstention.
-    _backOffValidator(nodeID, reason) {
+    _backOffValidator(nodeID, reason, notice) {
         const now = Date.now();
         const previous = this._validatorBackoff.get(nodeID);
         if (previous?.retryAt > now) {
@@ -664,12 +768,40 @@ export class WalletTransactionConsensus {
 
         // Equal jitter spreads retries over the upper half of a doubling window.
         // A version mismatch is unlikely to change before the next handshake.
-        const nextDelay = previous ? previous.delay * 2 : config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME;
+        // A peer that can announce a vacancy needs fewer probes. For older
+        // peers, wait longer only after they repeatedly report saturation.
+        let nextDelay = previous ? previous.delay * 2 : config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME;
+        if (reason === 'capacity' && (notice || previous?.reason === 'capacity')) {
+            nextDelay = Math.max(nextDelay, 3 * config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME,
+                config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+        }
         const delay = Math.min(nextDelay, MAX_VALIDATOR_RETRY_WAIT);
         const versionMismatch = reason === 'missing_version' || reason === 'incompatible_version';
         const wait = versionMismatch ? MAX_VALIDATOR_RETRY_WAIT : Math.ceil(delay * (1 + Math.random()) / 2);
-        this._validatorBackoff.set(nodeID, {delay, retryAt: now + wait});
+        this._validatorBackoff.set(nodeID, {delay, reason, notice, retryAt: now + wait});
         return wait;
+    }
+
+    processTransactionValidationAvailable(data, ws) {
+        const backoff = this._validatorBackoff?.get(ws?.nodeID);
+        const notice = backoff?.notice;
+        const now = Date.now();
+        if (!notice || !ws?.nodeConnectionReady || notice.connectionID !== ws.connectionID ||
+            notice.requestID !== data?.request_id || backoff.retryAt <= now) {
+            return;
+        }
+        // One matching hint can only shorten this validator's own capacity
+        // delay. Rate-limit even peers that immediately announce availability.
+        backoff.notice = undefined;
+        backoff.reason = undefined;
+        backoff.retryAt = Math.max(now, notice.earliestRetryAt);
+        const round = this._consensusRoundState[notice.transactionID];
+        if (round?.active && round.roundStats === notice.stats) {
+            notice.stats.capacityNotifications++;
+            if (backoff.retryAt <= now) {
+                round.requestPeerValidation();
+            }
+        }
     }
 
     _selectNodesForConsensusRound(numberOfNodes = config.CONSENSUS_ROUND_NODE_COUNT, excludeNodeSet = new Set(), transaction = null) {
@@ -677,7 +809,7 @@ export class WalletTransactionConsensus {
         // escrow rules
         const minSupportedNodeVersion = new NodeVersion(1, 22, 1);
         const now = Date.now();
-        return _.sampleSize(_.filter(network.registeredClients, ws => {
+        const eligible = _.filter(network.registeredClients, ws => {
             if (this._validatorBackoff?.get(ws.nodeID)?.retryAt > now) {
                 return false;
             }
@@ -685,7 +817,12 @@ export class WalletTransactionConsensus {
             return ws.nodeConnectionReady && this._isConsensusPeerAllowed(ws) && !excludeNodeSet.has(ws.nodeID) &&
                    nodeVersion && nodeVersion.compareTo(minSupportedNodeVersion) >= 0 &&
                    (!transaction || escrow.isNodeVersionAccepted(ws, transaction.transaction_input_list, transaction.transaction_output_list));
-        }), numberOfNodes);
+        });
+        // Try other eligible peers before re-probing recently saturated
+        // ones. Keep random selection within each group and allow fallback.
+        const [ready, retry] = _.partition(eligible, ws => this._validatorBackoff?.get(ws.nodeID)?.reason !== 'capacity');
+        const selected = _.sampleSize(ready, numberOfNodes);
+        return selected.concat(_.sampleSize(retry, numberOfNodes - selected.length));
     }
 
     // Keep diagnostic counts separate from votes. Requests may be retried and
@@ -696,7 +833,7 @@ export class WalletTransactionConsensus {
             declineReasons: {busy: 0, capacity: 0, missing_version: 0, incompatible_version: 0, unknown: 0},
             peerErrors: 0, validatorTimeouts: 0, depthLimit: 0, otherAbstentions: 0,
             missingTransaction: 0, discardedMissingInputs: 0,
-            emptyPeerSelections: 0, expiredPending: 0
+            emptyPeerSelections: 0, expiredPending: 0, capacityWatches: 0, capacityNotifications: 0
         };
     }
 
@@ -872,7 +1009,9 @@ export class WalletTransactionConsensus {
                         consensusData.consensus_round_response[consensusData.consensus_round_count] === replies &&
                         replies[selectedWS.nodeID] === pending;
                     stats.requests++;
-                    peer.transactionValidationRequest({transaction_id: transactionID, request_id: pending.requestID}, selectedWS)
+                    peer.transactionValidationRequest({
+                        transaction_id: transactionID, request_id: pending.requestID, notify_available: true
+                    }, selectedWS)
                         .then(data => {
                             if (!isPending()) {
                                 return;
@@ -884,7 +1023,16 @@ export class WalletTransactionConsensus {
                                 stats.declined++;
                                 stats.declineReasons[reason]++;
                                 delete replies[selectedWS.nodeID];
-                                const retryInMs = this._backOffValidator(selectedWS.nodeID, reason);
+                                let notice;
+                                if (reason === 'capacity' && data.notify_available === true && data.request_id === pending.requestID) {
+                                    stats.capacityWatches++;
+                                    notice = {
+                                        transactionID, stats,
+                                        requestID: pending.requestID, connectionID: pending.connectionID,
+                                        earliestRetryAt: Date.now() + 1000
+                                    };
+                                }
+                                const retryInMs = this._backOffValidator(selectedWS.nodeID, reason, notice);
                                 console.log('[wallet-transaction-consensus-validation] node', selectedWS.nodeID, 'declined', transactionID, {reason, retryInMs});
                             }
                             else {
@@ -974,9 +1122,13 @@ export class WalletTransactionConsensus {
             return decline('busy');
         }
         if (_.keys(this._transactionValidationState).length >= config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX) {
+            if (data.notify_available === true && request.request_id && this._watchCapacity(ws, request.request_id)) {
+                request.notify_available = true;
+            }
             return decline('capacity');
         }
 
+        this._capacityWaiters.delete(ws.nodeID);
         this._transactionValidationState[ws.nodeID] = {...request, connectionID: ws.connectionID};
         peer.transactionValidationResponse({
             ...request,
@@ -1197,11 +1349,15 @@ export class WalletTransactionConsensus {
                 console.log('[wallet-transaction-consensus-status] increase number of double spend rounds to', consensusData.consensus_round_double_spend_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_double_spend_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
                     this._recordConsensusDecision(transactionID, consensusData);
-                    this._setAside(transactionID, 5 * 60 * 1000);
-                    console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to double spend) during consensus round number', consensusData.consensus_round_count);
+                    // The round itself excludes this ID until the writes finish.
+                    // Remove the temporary retry time set when selection began.
+                    this.removeFromRetryTransactions(transactionID);
                     return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs)
-                               .catch(error => console.error('[wallet-transaction-consensus-status] failed to finalize double-spend transaction', transactionID, error))
-                               .finally(() => consensusData.resolve?.());
+                               .finally(() => {
+                                   if (this._consensusRoundState[transactionID] === consensusData) {
+                                       consensusData.resolve?.();
+                                   }
+                               });
                 }
             }
             else if (isNotFound) {
@@ -1249,71 +1405,157 @@ export class WalletTransactionConsensus {
             consensusData.consensus_round_validation_count++;
             console.log('[wallet-transaction-consensus-status] increase number of valid rounds to', consensusData.consensus_round_validation_count, 'tx:', transactionID);
             if (consensusData.consensus_round_validation_count >= config.CONSENSUS_ROUND_VALIDATION_REQUIRED) {
-                console.log('[wallet-transaction-consensus-status] transaction', transactionID, 'validated during consensus round number', consensusData.consensus_round_count);
                 this._recordConsensusDecision(transactionID, consensusData);
-                this.transactionValidationCount++;
-                delete this._transactionRetryAttempt[transactionID];
-                return (() => {
-                    if (transaction) {
-                        return Promise.resolve(transaction);
+                this.removeFromRetryTransactions(transactionID);
+                return this._finalizeValid(transactionID, consensusData).finally(() => {
+                    if (this._consensusRoundState[transactionID] === consensusData) {
+                        consensusData.resolve?.();
                     }
-                    return database.firstShards(shardID => database.getRepository('transaction', shardID)
-                                                                   .getTransactionObject(transactionID));
-                })().then(transaction => {
-                    if (transaction) {
-                        walletSync.syncTransactionSpendingOutputs(transaction, config.MODE_NODE_SYNC_FULL);
-                    }
-                    else {
-                        console.log('[wallet-transaction-consensus-validation] unexpected null transaction object detected');
-                    }
-                    return database.applyShards(shardID => {
-                        const transactionRepository = database.getRepository('transaction', shardID);
-                        return transactionRepository.updateTransactionAsStable(transactionID)
-                                                    .then(() => transactionRepository.clearTransactionObjectCache(transactionID));
-                    }).then(() => {
-                        // check data consistency
-                        const inputTransactions = _.uniq(transaction.transaction_input_list.map(i => i.output_transaction_id));
-                        return new Promise(resolve => {
-                            async.eachSeries(inputTransactions, (inputTransactionID, callback) => {
-                                database.firstShards(shardID => {
-                                    const transactionRepository = database.getRepository('transaction', shardID);
-                                    return transactionRepository.getTransactionOutputs(inputTransactionID)
-                                                                .then(outputs => outputs.length > 0 ? Promise.resolve([
-                                                                    outputs[0],
-                                                                    transactionRepository
-                                                                ]) : Promise.reject());
-                                }).then(data => {
-                                    if (!data) {
-                                        return;
-                                    }
-                                    const [output, transactionRepository] = data;
-                                    if (output) {
-                                        if (output.status === 3 || output.is_double_spend === 1) {
-                                            // reset transaction status
-                                            return transactionRepository.resetTransaction(output.transaction_id);
-                                        }
-                                    }
-                                }).then(() => callback());
-                            }, () => resolve());
-                        });
-                    }).then(() => {
-                        wallet._checkIfWalletUpdate(new Set(_.map(transaction?.transaction_output_list || [], o => o.address_key_identifier)));
-                        wallet.notifyTransactionChanged([transaction], 'transaction_validation:valid');
-                    });
-                }).then(() => consensusData.resolve && consensusData.resolve())
-                    .catch(() => consensusData.resolve && consensusData.resolve());
+                });
             }
         }
         this._nextConsensusRound(transactionID);
     }
 
-    async _finalizeDoubleSpend(transactionID, transaction, reportedInputs) {
-        transaction ??= await database.firstShards(shardID => database.getRepository('transaction', shardID)
-                                                                    .getTransactionObject(transactionID));
-        if (!transaction) {
-            throw new Error(`could not load double-spend transaction ${transactionID}`);
+    async _finalizeValid(transactionID, round) {
+        let transaction = round.transaction;
+        let shards;
+        try {
+            transaction ??= (await this._loadVerifiedTransaction(transactionID, false)).transaction;
+            shards = await this._persistValid(transactionID, transaction);
+        }
+        catch (error) {
+            console.error('[wallet-transaction-consensus-status] failed to persist valid transaction', transactionID, error);
+            if (this._consensusRoundState[transactionID] === round) {
+                this._setAside(transactionID, 60 * 1000);
+            }
+            return;
         }
 
+        // A restart may have replaced this round while a shard was committing.
+        if (this._consensusRoundState[transactionID] !== round) {
+            return;
+        }
+        this.removeFromRetryTransactions(transactionID);
+        this.removeFromRejectedTransactions(transactionID);
+        delete this._transactionRetryAttempt[transactionID];
+        this.transactionValidationCount++;
+        console.log('[wallet-transaction-consensus-status] transaction', transactionID, 'validated during consensus round number',
+            round.consensus_round_count, JSON.stringify({shards}));
+
+        // Persistence is complete. A failed side effect must not trigger more votes.
+        try {
+            walletSync.syncTransactionSpendingOutputs(transaction, config.MODE_NODE_SYNC_FULL);
+            await this._checkValidInputs(transaction);
+            await wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
+            await wallet.notifyTransactionChanged([transaction], 'transaction_validation:valid');
+        }
+        catch (error) {
+            console.error('[wallet-transaction-consensus-status] valid transaction cleanup failed after persistence', transactionID, error);
+        }
+    }
+
+    async _persistValid(transactionID, transaction) {
+        const positions = transaction.transaction_output_list.map(output => output.output_position);
+        if (!positions.length) {
+            throw new Error(`no expected outputs for transaction ${transactionID}`);
+        }
+        // applyShards normally discards rejected callbacks. Preserve failures
+        // and count real header transitions even on a partially written ledger.
+        const writes = await database.applyShards(async shardID => {
+            let repository;
+            try {
+                repository = database.getRepository('transaction', shardID);
+                const result = await repository.updateTransactionAsStable(transactionID, positions);
+                if (result === false) {
+                    return [];
+                }
+                if (!result || !Number.isInteger(result.stabilized) || !Number.isInteger(result.parents)) {
+                    throw new Error('unconfirmed stable transaction write');
+                }
+                return [{shardID}];
+            }
+            catch (error) {
+                const message = error?.written ? '[wallet-transaction-consensus-status] stable write verification failed' :
+                                '[wallet-transaction-consensus-status] stable write failed';
+                console.error(message, transactionID, shardID, error);
+                return [{shardID, error}];
+            }
+            finally {
+                try {
+                    repository?.clearTransactionObjectCache(transactionID);
+                }
+                catch (error) {
+                    console.error('[wallet-transaction-consensus-status] valid transaction cache cleanup failed', transactionID, shardID, error);
+                }
+            }
+        });
+        const failures = writes.filter(write => 'error' in write);
+        if (failures.length) {
+            throw new Error(`could not confirm stable transaction on shards: ${failures.map(write => write.shardID).join(', ')}`,
+                {cause: failures[0].error});
+        }
+        if (!writes.length) {
+            throw new Error(`no stored copy of valid transaction ${transactionID}`);
+        }
+        return writes.map(write => write.shardID);
+    }
+
+    async _checkValidInputs(transaction) {
+        for (const id of new Set(transaction.transaction_input_list.map(input => input.output_transaction_id))) {
+            const source = await database.firstShards(async shardID => {
+                const repository = database.getRepository('transaction', shardID);
+                const [output] = await repository.getTransactionOutputs(id);
+                return output && {output, repository};
+            });
+            if (source && (source.output.status === 3 || source.output.is_double_spend === 1)) {
+                await source.repository.resetTransaction(id);
+            }
+        }
+    }
+
+    async _finalizeDoubleSpend(transactionID, transaction, reportedInputs) {
+        const round = this._consensusRoundState[transactionID];
+        let shards;
+        try {
+            transaction ??= await database.firstShards(shardID => database.getRepository('transaction', shardID)
+                                                                        .getTransactionObject(transactionID));
+            if (!transaction) {
+                throw new Error(`could not load double-spend transaction ${transactionID}`);
+            }
+            shards = await this._persistDoubleSpend(transactionID, transaction, reportedInputs);
+        }
+        catch (error) {
+            console.error('[wallet-transaction-consensus-status] failed to persist double-spend transaction', transactionID, error);
+            if (this._consensusRoundState[transactionID] === round) {
+                this._setAside(transactionID, 5 * 60 * 1000);
+            }
+            return;
+        }
+
+        if (this._consensusRoundState[transactionID] === round) {
+            this.removeFromRetryTransactions(transactionID);
+            this.removeFromRejectedTransactions(transactionID);
+            delete this._transactionRetryAttempt[transactionID];
+        }
+        const message = shards.every(shard => shard.outputs)
+                        ? '[wallet-transaction-consensus-status] double spend persisted'
+                        : '[wallet-transaction-consensus-status] double spend written, output flags unavailable';
+        console.log(message, transactionID, JSON.stringify({shards}));
+
+        // A failure here cannot undo a committed verdict or justify another vote.
+        try {
+            await this.resetInputsSpentByTransaction(transaction);
+            await this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction);
+            await wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
+            await wallet.notifyTransactionChanged([transaction], 'transaction_validation:double_spend');
+        }
+        catch (error) {
+            console.error('[wallet-transaction-consensus-status] double-spend cleanup failed after persistence', transactionID, error);
+        }
+    }
+
+    async _persistDoubleSpend(transactionID, transaction, reportedInputs) {
         const matchingInputs = transaction.transaction_input_list.filter(input => reportedInputs.some(reportedInput =>
             reportedInput.output_transaction_id === input.output_transaction_id &&
             reportedInput.output_shard_id === input.output_shard_id &&
@@ -1330,8 +1572,28 @@ export class WalletTransactionConsensus {
                 if (!await repository.updateTransactionAsDoubleSpend(transactionID, doubleSpendInput)) {
                     throw new Error(`no outputs updated for transaction ${transactionID}`);
                 }
-                repository.clearTransactionObjectCache(transactionID);
-                return [{shardID}];
+                try {
+                    repository.clearTransactionObjectCache(transactionID);
+                }
+                catch (error) {
+                    console.error('[wallet-transaction-consensus-status] double-spend cache cleanup failed', transactionID, shardID, error);
+                }
+                // A failed diagnostic read cannot undo a successful write.
+                // Distinguish unavailable flags from confirmed missing updates.
+                let outputs;
+                try {
+                    outputs = await repository.getDoubleSpendOutputFlags(transactionID);
+                }
+                catch (error) {
+                    console.error('[wallet-transaction-consensus-status] failed to read double-spend output flags', transactionID, shardID, error);
+                    return [{shardID, outputs: null}];
+                }
+                const positions = new Set(outputs.map(output => output.output_position));
+                if (!outputs.length || transaction.transaction_output_list.some(output => !positions.has(output.output_position)) ||
+                    outputs.some(output => output.is_stable !== 1 || output.is_double_spend !== 1 || output.is_spent !== 1)) {
+                    throw new Error(`incomplete double-spend output flags for transaction ${transactionID}`);
+                }
+                return [{shardID, outputs}];
             }
             catch (error) {
                 return [{shardID, error}];
@@ -1339,17 +1601,16 @@ export class WalletTransactionConsensus {
         });
         const failures = writes.filter(write => 'error' in write);
         if (failures.length > 0) {
-            throw new Error(`could not persist double spend on shards: ${failures.map(write => write.shardID).join(', ')}`,
+            const updated = writes.filter(write => !('error' in write)).map(write => write.shardID);
+            const failed = failures.map(write => write.shardID);
+            throw new Error(`could not persist double spend on shards: ${failed.join(', ')} (updated shards: ${updated.join(', ') || 'none'})`,
                 {cause: failures[0].error});
         }
         if (writes.length === 0) {
             throw new Error(`no stored copy of double-spend transaction ${transactionID}`);
         }
 
-        await this.resetInputsSpentByTransaction(transaction);
-        await this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction);
-        wallet._checkIfWalletUpdate(new Set(_.map(transaction.transaction_output_list, output => output.address_key_identifier)));
-        wallet.notifyTransactionChanged([transaction], 'transaction_validation:double_spend');
+        return writes;
     }
 
     resetValidTransactionSpendingFromInvalidTransaction(transaction) {
@@ -1552,6 +1813,11 @@ export class WalletTransactionConsensus {
             }
         }
 
+        for (const [nodeID, waiter] of this._capacityWaiters) {
+            if (waiter.expiresAt <= now) {
+                this._capacityWaiters.delete(nodeID);
+            }
+        }
         // Forget old failures even when a peer disconnects before it can accept.
         const cutoff = now - MAX_VALIDATOR_RETRY_WAIT;
         for (const [nodeID, {retryAt}] of this._validatorBackoff) {
@@ -1560,7 +1826,9 @@ export class WalletTransactionConsensus {
             }
         }
 
-        const rounds = Object.entries(this._consensusRoundState);
+        // Decided rounds remain registered while committing and cleaning up.
+        // They are no longer waiting for votes and must not time out again.
+        const rounds = Object.entries(this._consensusRoundState).filter(([, round]) => round.active);
         const roundWait = config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX;
         // Let an active follow-up round use its remaining time without treating
         // partial votes or split decisions as a completed transaction.
@@ -1628,16 +1896,20 @@ export class WalletTransactionConsensus {
         return this._getActiveConsensusRoundTransactionIDs().length;
     }
 
-    _getPendingTransactionExclusions() {
+    _getPendingTransactionExclusions(expire = true) {
         const now = Date.now();
+        const excluded = new Set(Object.keys(this._consensusRoundState));
         // a payment set aside with a time to ask again comes back once that time has passed
-        for (const transactionID of [...this._transactionValidationRejected]) {
+        for (const transactionID of this._transactionValidationRejected) {
             const retryAt = this._transactionRetryValidation[transactionID];
             if (retryAt !== undefined && retryAt <= now) {
-                this._transactionValidationRejected.delete(transactionID);
+                if (expire) {
+                    this._transactionValidationRejected.delete(transactionID);
+                }
+                continue;
             }
+            excluded.add(transactionID);
         }
-        const excluded = new Set([...this._transactionValidationRejected, ...Object.keys(this._consensusRoundState)]);
         for (const [transactionID, retryAt] of Object.entries(this._transactionRetryValidation)) {
             if (retryAt > now) {
                 excluded.add(transactionID);

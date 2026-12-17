@@ -605,20 +605,29 @@ export default Base => class TransactionReadMysql extends Base {
         return {transaction: TRANSACTION_LIST, input: INPUT_COLUMNS.join(', '), output: OUTPUT_COLUMNS.join(', ')};
     }
 
-    _singleValidationQuery(addressTable) {
-        return singleValidationQuery(TRANSACTION_LIST, 'JSON_ARRAYAGG', addressTable);
+    _singleValidationQuery(addressTable, prefetch) {
+        return singleValidationQuery(TRANSACTION_LIST, 'JSON_ARRAYAGG', addressTable, prefetch);
     }
 
     // Probe transaction_input_spent_output with each exact output pair.
-    _readCompetingInputBatch(count, parameters) {
-        const references = Array(count).fill('ROW(?, ?)').join(', ');
-        return this.database.query(`
-            WITH source(output_transaction_id, output_position) AS (VALUES ${references})
+    _readCompetingInputBatch(transactionID, inputs, includeShardZero) {
+        const single = inputs.length === 1;
+        const sources = single ? '' :
+                        `WITH source(output_transaction_id, output_position) AS (VALUES ${inputs.map(() => 'ROW(?, ?)').join(', ')}) `;
+        const probe = schema => single ? this._singleCompetingInputQuery(schema) : `
             SELECT i.transaction_id, i.output_transaction_id, i.output_position
             FROM source s
-            JOIN transaction_input i ON i.output_transaction_id = s.output_transaction_id AND i.output_position = s.output_position
-            JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE i.transaction_id <> ?`, parameters);
+            JOIN ${schema}transaction_input i ON i.output_transaction_id = s.output_transaction_id AND i.output_position = s.output_position
+            JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.transaction_id <> ?`;
+        const parameters = inputs.flatMap(input => [input.output_transaction_id, input.output_position]);
+        parameters.push(transactionID);
+        if (includeShardZero) {
+            // Both sides use the same source CTE for a multi-input payment.
+            return this.database.query(`${sources}${probe(this.database.shardZero + '.')} UNION ALL ${probe('')}`,
+                single ? parameters.concat(parameters) : parameters.concat(transactionID));
+        }
+        return this.database.query(sources + probe(''), parameters);
     }
 
     // inputs with their transaction's date and create_date, by a where

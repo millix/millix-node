@@ -886,14 +886,24 @@ class Peer {
     }
 
     transactionValidationResponse(message, ws, isValidationResult) {
-        let payload = {
+        this._sendValidationMessage({
             type   : isValidationResult ? 'transaction_validation_response' : 'transaction_validation_response:' + message.transaction_id,
             content: message
-        };
+        }, ws);
+        return message;
+    }
 
+    transactionValidationAvailable(requestID, ws) {
+        this._sendValidationMessage({
+            type   : 'transaction_validation_available',
+            content: {request_id: requestID}
+        }, ws);
+    }
+
+    _sendValidationMessage(payload, ws) {
         eventBus.emit('node_event_log', payload);
 
-        let data = JSON.stringify(payload);
+        const data = JSON.stringify(payload);
         try {
             ws.nodeConnectionReady && ws.send(data);
         }
@@ -901,8 +911,6 @@ class Peer {
             console.log('[WARN]: try to send data over a closed connection.');
             ws && ws.close();
         }
-
-        return message;
     }
 
     shardSyncResponse(content, ws) {

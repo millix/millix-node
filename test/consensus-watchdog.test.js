@@ -31,6 +31,7 @@ function setup(t) {
     t.mock.method(global, 'setTimeout', () => {});
     const stop = t.mock.method(network, 'stop', async () => {});
     t.mock.method(consensus, '_finalizeDoubleSpend', async () => {});
+    t.mock.method(consensus, '_persistValid', async () => ['shard_zero']);
     t.mock.method(consensus, '_persistInvalidation', async () => {});
     t.mock.method(consensus, 'resetInputsSpentByTransaction', async () => {});
     t.mock.method(consensus, 'resetValidTransactionSpendingFromInvalidTransaction', async () => {});

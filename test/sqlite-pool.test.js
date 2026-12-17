@@ -28,6 +28,17 @@ async function openPool(t, size) {
 const rows = 'SELECT value FROM entries ORDER BY rowid';
 const insert = value => ({sql: 'INSERT INTO entries VALUES (?)', parameters: [value]});
 
+test('a worker rolls back all statements if a required ledger update was skipped', async t => {
+    const {pool, all} = await openPool(t, 3);
+    await assert.rejects(pool.runTransaction([
+        insert(1),
+        {sql: 'UPDATE entries SET value = 2 WHERE value = 99', expectedChanges: 1}
+    ]), /expected 1 rows, updated 0/);
+    assert.deepEqual(await all(rows), []);
+    assert.deepEqual(await pool.runTransaction([{...insert(2), expectedChanges: 1}]), [1]);
+    assert.deepEqual(await all(rows), [{value: 2}]);
+});
+
 test('one writer runs transactions, scripts and RETURNING statements in order while readers keep working', {timeout: 15000}, async t => {
     const {pool, all, get, exec, run} = await openPool(t, 3);
     const [writer, ...readers] = pool.workerList;

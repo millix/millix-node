@@ -118,6 +118,7 @@ END$$
 CREATE PROCEDURE transaction_store(IN p_transaction JSON, IN p_copied TINYINT)
 BEGIN
     DECLARE v_transaction_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.transaction_id');
+    DECLARE v_inserted INT DEFAULT 0;
     DECLARE v_shard_id VARCHAR(50) DEFAULT JSON_VALUE(p_transaction, '$.shard_id');
     DECLARE v_ledger JSON DEFAULT COALESCE(JSON_EXTRACT(p_transaction, '$.ledger_databases'), JSON_ARRAY(DATABASE()));
     DECLARE v_index INT DEFAULT 0;
@@ -203,6 +204,9 @@ BEGIN
         `status` INT PATH '$.status',
         create_date BIGINT PATH '$.create_date'
         )) AS t;
+    -- INSERT IGNORE skips an existing header. Capture this before writing
+    -- any of its inputs, outputs or signatures.
+    SET v_inserted = ROW_COUNT();
 
     IF p_copied = 1 THEN
         -- updateTransaction: each value the copy has, the flags from the copy's dates
@@ -411,6 +415,7 @@ BEGIN
         OR (kept.signer_data IS NULL AND s.signer_data IS NOT NULL));
 
     COMMIT;
+    SELECT v_inserted AS inserted;
 END$$
 
 
@@ -425,6 +430,7 @@ CREATE PROCEDURE transaction_update_transaction_as_double_spend(IN p_transaction
                                                                 IN p_output_position INT, IN p_now BIGINT)
 BEGIN
     DECLARE v_updated INT DEFAULT 0;
+    DECLARE v_stabilized INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -434,11 +440,11 @@ BEGIN
     START TRANSACTION;
 
     -- counted, not ROW_COUNT(): that counts the rows changed, or found, as the connection asks
-    SELECT COUNT(*)
-    INTO v_updated
+    SELECT COUNT(*), COUNT(CASE WHEN is_stable = 0 THEN 1 END)
+    INTO v_updated, v_stabilized
     FROM `transaction`
     WHERE transaction_id = p_transaction_id
-      AND EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id);
+      AND EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id) FOR UPDATE;
 
     UPDATE `transaction`
     SET is_stable   = 1,
@@ -467,28 +473,44 @@ BEGIN
 
     COMMIT;
 
-    SELECT v_updated AS updated;
+    SELECT v_updated AS updated, v_stabilized AS stabilized;
 END$$
 
 -- resetTransaction: the transaction, its inputs and its outputs back to
 -- unchecked (status 1, nothing stable, spent or double spent), in one transaction
 CREATE PROCEDURE transaction_reset_transaction(IN p_transaction_id VARCHAR(50))
 BEGIN
+    DECLARE v_reopened INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
     START TRANSACTION;
+    UPDATE `transaction` SET stable_date = NULL, is_stable = 0, status = 1 WHERE transaction_id = p_transaction_id AND is_stable = 1;
+    SET v_reopened = ROW_COUNT();
+    IF v_reopened = 0 THEN
+        UPDATE `transaction` SET stable_date = NULL, status = 1 WHERE transaction_id = p_transaction_id;
+    END IF;
     UPDATE transaction_input SET double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = p_transaction_id;
     UPDATE transaction_output SET stable_date = NULL, is_stable = 0, spent_date = NULL, is_spent = 0, double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = p_transaction_id;
-    UPDATE `transaction` SET stable_date = NULL, is_stable = 0, status = 1 WHERE transaction_id = p_transaction_id;
     COMMIT;
+    SELECT v_reopened AS reopened;
 END$$
 
 -- updateTransactionAsStable: the transaction stable and not double spent, its
 -- outputs stable with their spent marks read again from their spenders, and the
--- same for the transactions its inputs spend from, in one transaction
-CREATE PROCEDURE transaction_update_transaction_as_stable(IN p_transaction_id VARCHAR(50), IN p_now BIGINT)
-BEGIN
+-- same for the transactions its inputs spend from, in one transaction. Report
+-- only headers transitioning from unstable to stable. NULL means absent.
+CREATE PROCEDURE transaction_update_transaction_as_stable(IN p_transaction_id VARCHAR(50), IN p_now BIGINT, IN p_positions JSON)
+stable_write: BEGIN
+    DECLARE v_stabilized INT DEFAULT NULL;
+    DECLARE v_parents INT DEFAULT 0;
+    DECLARE v_outputs INT DEFAULT 0;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
     START TRANSACTION;
+    SELECT 1 - is_stable INTO v_stabilized FROM `transaction` WHERE transaction_id = p_transaction_id FOR UPDATE;
+    IF v_stabilized IS NULL THEN
+        COMMIT;
+        SELECT NULL AS stabilized, 0 AS parents;
+        LEAVE stable_write;
+    END IF;
     UPDATE `transaction` SET is_stable = 1, stable_date = p_now WHERE transaction_id = p_transaction_id;
     UPDATE transaction_input SET is_double_spend = 0, double_spend_date = NULL WHERE transaction_id = p_transaction_id;
     UPDATE transaction_output o
@@ -506,6 +528,21 @@ BEGIN
     SET o.is_double_spend = 0, o.double_spend_date = NULL, o.is_stable = 1, o.stable_date = p_now,
         o.is_spent = s.output_transaction_id IS NOT NULL, o.spent_date = s.spent_date
     WHERE o.transaction_id = p_transaction_id;
+    -- Require every signed output before committing, even if a copy changed
+    -- after the caller inspected it. Maintenance calls pass NULL positions.
+    SELECT COUNT(*) INTO v_outputs FROM transaction_output WHERE transaction_id = p_transaction_id FOR UPDATE;
+    IF v_outputs = 0 OR (p_positions IS NOT NULL AND (
+        v_outputs <> JSON_LENGTH(p_positions) OR EXISTS (
+            SELECT 1 FROM JSON_TABLE(p_positions, '$[*]' COLUMNS (pos INT PATH '$')) signed_output
+            LEFT JOIN transaction_output o ON o.transaction_id = p_transaction_id AND o.output_position = signed_output.pos
+            WHERE o.output_position IS NULL
+        ))) OR NOT EXISTS (SELECT 1 FROM `transaction` WHERE transaction_id = p_transaction_id AND is_stable = 1)
+        OR EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = p_transaction_id
+                   AND (is_stable <> 1 OR is_double_spend <> 0 OR double_spend_date IS NOT NULL))
+        OR EXISTS (SELECT 1 FROM transaction_input WHERE transaction_id = p_transaction_id
+                   AND (is_double_spend <> 0 OR double_spend_date IS NOT NULL)) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'incomplete transaction during stable write';
+    END IF;
     UPDATE transaction_output o
     LEFT JOIN (
         -- the earliest transaction spending each output, of those spending it
@@ -522,9 +559,13 @@ BEGIN
     SET o.is_double_spend = 0, o.double_spend_date = NULL, o.is_stable = 1, o.stable_date = p_now,
         o.is_spent = s.output_transaction_id IS NOT NULL, o.spent_date = s.spent_date
     WHERE o.transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id);
+    UPDATE `transaction` SET stable_date = p_now
+    WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id) AND is_stable = 1;
     UPDATE `transaction` SET is_stable = 1, stable_date = p_now
-    WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id);
+    WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = p_transaction_id) AND is_stable = 0;
+    SET v_parents = ROW_COUNT();
     COMMIT;
+    SELECT v_stabilized AS stabilized, v_parents AS parents;
 END$$
 
 -- setPathAsStableFrom: every transaction reached from the transaction through

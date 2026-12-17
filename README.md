@@ -136,6 +136,23 @@ The SQLite files are only read: they stay as they were, and the node can go back
 
 `npm test` runs on SQLite, and on MySQL with `MILLIX_DATABASE_ENGINE=mysql` and the settings above pointing at a test server. `test/engines` runs each repository on both engines on the same ledger and checks they answer the same.
 
+## Monitoring consensus
+
+The node logs `[wallet-transaction-consensus-status] consensus backlog` at startup and once a minute while consensus is running. The same fields appear in `get_stat_summary` under `transaction.backlog`.
+
+| Field | Meaning |
+| --- | --- |
+| `sampled_at_ms` | Unix time in milliseconds of the last successful count. A failed count leaves the previous sample in place. |
+| `unstable` | Stored transaction headers with `is_stable = 0` across all open shards. Each stored copy counts once. |
+| `eligible` | Candidates the wallet and general selectors can pick, excluding active, rejected and deferred IDs. Multiple matching wallet outputs count once per transaction per shard. |
+| `active` | Local consensus rounds currently collecting votes. |
+| `net_reduction_per_minute` | Change in stored unstable headers per minute between successful samples. Positive means the backlog shrank. The first sample has no rate yet. |
+| `last_minute` | Rolling counts of new unstable headers (`received`), stable headers returned to validation (`reopened`) and headers made stable (`finalized`). The breakdown includes `valid`, `parent`, `invalid` and `double_spend`. |
+
+`last_minute.net_reduction` is finalized minus received minus reopened. It tracks local activity, so shard moves, maintenance, other writers and differences in sampling time can cause it to differ from the measured rate. One double-spend finalization that reopens one dependent transaction leaves the total unchanged.
+
+`transaction_validation_count` increases once a valid consensus decision has been verified on every stored copy. A `validation timing` line describes work performed for a peer. The wallet-specific unstable count tracks matching outputs and the legacy ledger counts refresh separately.
+
 ## How to Contribute
 
 Anyone and everyone is welcome to contribute. Please take a moment to review the [guidelines for contributing](CONTRIBUTING.md).

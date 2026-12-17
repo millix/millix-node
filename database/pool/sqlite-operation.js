@@ -15,6 +15,7 @@ const maintenance = [
     [/^DROP TABLE IF EXISTS transaction_expired\b/i, 'expireTransactionsOnShard'],
     [/^UPDATE transaction_output SET status\s*=\s*2\b/i, 'expireTransactionsOnShard'],
     [/^CREATE TEMPORARY TABLE transaction_unspent\b/i, 'checkup'],
+    [/^(?:SELECT MAX\(checkup\.id\)|UPDATE transaction_output AS checkup\b)/i, 'checkup'],
     [/^UPDATE ['"`]?transaction['"`]? AS t SET is_stable\s*=\s*1\b/i, 'updateTransactionAsStable']
 ];
 

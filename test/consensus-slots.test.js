@@ -284,9 +284,9 @@ function setupPeerConsensus(t, inputs = []) {
     t.mock.method(consensus, '_selectNodesForConsensusRound', () => [socket]);
     const timers = t.mock.method(global, 'setTimeout', () => {});
     const requests = [];
-    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id, request_id}, ws) => {
+    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id, request_id, notify_available}, ws) => {
         const request = deferred();
-        requests.push({...request, transactionID: transaction_id, requestID: request_id, ws});
+        requests.push({...request, transactionID: transaction_id, requestID: request_id, notify: notify_available, ws});
         return request.promise;
     });
     return {...fixture, timers, requests};
@@ -334,7 +334,7 @@ test('watchdog status distinguishes discarded replies from pending votes and dec
         declineReasons: {busy: 0, capacity: 0, missing_version: 0, incompatible_version: 0, unknown: 1},
         ackTimeouts: 0, requestErrors: 0, peerErrors: 1, validatorTimeouts: 0, depthLimit: 1,
         otherAbstentions: 0, missingTransaction: 0, discardedMissingInputs: 1,
-        emptyPeerSelections: 4, expiredPending: 0
+        emptyPeerSelections: 4, expiredPending: 0, capacityWatches: 0, capacityNotifications: 0
     });
     assert.equal(consensus._transactionRetryAttempt.payment, 1);
     assertSlots(consensus, 0, 0);
@@ -394,6 +394,69 @@ test('repeated declines back off with bounded jitter, then a successful admissio
     assert.equal(consensus._backOffValidator('limited', 'capacity'), waits[0]);
     consensus.clearState();
     await validation;
+});
+
+test('only a matching vacancy notification can shorten capacity backoff and retries still require admission', async t => {
+    const {consensus, reads, requests} = setupValidators(t, ['full']);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    network._nodeRegistry.full[0].connectionID = 'current';
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'payment');
+    const round = consensus._consensusRoundState.payment;
+    const {ws, requestID, notify} = requests[0];
+    assert.equal(notify, true);
+    const decline = {type: 'node_not_available', reason: 'capacity', notify_available: true, request_id: requestID};
+    requests[0].resolve(decline);
+    await flush();
+    assert.equal(round.roundStats.capacityWatches, 1);
+    now += 2000;
+    const wake = {request_id: requestID};
+    consensus.processTransactionValidationAvailable(wake, {...ws, connectionID: 'previous'});
+    consensus.processTransactionValidationAvailable(wake, {...ws, nodeID: 'other'});
+    consensus.processTransactionValidationAvailable({request_id: 'stale'}, ws);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(), []);
+    consensus.processTransactionValidationAvailable(wake, ws);
+    consensus.processTransactionValidationAvailable(wake, ws);
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[1].requestID, requestID);
+    assert.equal(round.roundStats.capacityNotifications, 1);
+    assert.equal(round.roundStats.accepted, 0);
+    assert.equal(consensus._roundStatus(round).votes, 0);
+    requests[1].resolve({...decline, request_id: requests[1].requestID});
+    await flush();
+    // No tight retry loop if a peer repeatedly claims immediate availability.
+    consensus.processTransactionValidationAvailable({request_id: requests[1].requestID}, ws);
+    round.requestPeerValidation();
+    assert.equal(requests.length, 2);
+    now += 1000;
+    round.requestPeerValidation();
+    assert.equal(requests.length, 3);
+    requests[2].resolve({type: 'validation_start'});
+    await flush();
+    assert.equal(consensus._validatorBackoff.has(ws.nodeID), false);
+    assert.equal(round.roundStats.accepted, 1);
+    assert.equal(consensus._roundStatus(round).votes, 0);
+    consensus.clearState();
+    await validation;
+});
+
+test('saturated legacy peers are retried less often and remain eligible when alternatives are exhausted', t => {
+    const {consensus, addValidator} = setupValidators(t, ['limited']);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(Math, 'random', () => 0.5);
+    const first = consensus._backOffValidator('limited', 'capacity');
+    now += first;
+    const second = consensus._backOffValidator('limited', 'capacity');
+    assert.ok(second >= 3 * first && second <= 60000);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(), []);
+    now += second;
+    addValidator('other');
+    assert.equal(consensus._selectNodesForConsensusRound(1)[0].nodeID, 'other');
+    assert.equal(consensus._selectNodesForConsensusRound(1, new Set(['other']))[0].nodeID, 'limited');
+    assert.equal(consensus._selectNodesForConsensusRound(2).length, 2);
 });
 
 test('version declines use the longest cooldown and appear in completed round logs', async t => {

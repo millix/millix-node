@@ -26,7 +26,27 @@ function objectFields(columns) {
     return columns.map(column => `'${column}', \`${column}\``).join(', ');
 }
 
-export function singleValidationQuery(header, aggregate, addressTable) {
+// A single path, never a fan-out. The unique (transaction_id, input_position)
+// key and hop limit bound this even with corrupt links or a cycle. Unstable
+// funding rows are just hints. The caller follows the signed input IDs.
+const fundingPath = `IN (
+    WITH RECURSIVE funding(id, stable, hop) AS (
+        SELECT transaction_id, is_stable, 0 FROM \`transaction\` WHERE transaction_id = ?
+        UNION ALL
+        SELECT a.transaction_id, a.is_stable, f.hop + 1
+        FROM funding f
+        JOIN transaction_input i ON i.transaction_id = f.id AND i.input_position = 0
+        JOIN \`transaction\` a ON a.transaction_id = i.output_transaction_id
+        WHERE f.hop < 15 AND f.stable = 0 AND a.is_stable = 0 AND a.status <> 3
+          AND NOT EXISTS (SELECT 1 FROM transaction_input other
+                          WHERE other.transaction_id = i.transaction_id AND other.input_position <> 0)
+          AND NOT EXISTS (SELECT 1 FROM transaction_signature s
+                          WHERE s.transaction_id = a.transaction_id AND (s.signer_data IS NULL OR s.status = 3))
+    )
+    SELECT id FROM funding
+)`;
+
+export function singleValidationQuery(header, aggregate, addressTable, prefetch) {
     const key = addressTable ? `, 'key_public', (SELECT a.\`value\` FROM ${addressTable} a
                  WHERE a.address_base = transaction_signature.address_base AND a.address_attribute_type_id = ? AND a.status <> 3)` : '';
     return `SELECT ${header},
@@ -40,7 +60,7 @@ export function singleValidationQuery(header, aggregate, addressTable) {
          FROM transaction_parent WHERE transaction_id_child = t.transaction_id) AS transaction_parent_list,
         (SELECT ${aggregate}(JSON_ARRAY(${parts[5][1]}))
          FROM transaction_output_attribute WHERE transaction_id = t.transaction_id) AS attributes
-        FROM \`transaction\` t WHERE t.transaction_id = ?`;
+        FROM \`transaction\` t WHERE t.transaction_id ${prefetch ? fundingPath : '= ?'}`;
 }
 
 function key(index, values) {

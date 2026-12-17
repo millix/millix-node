@@ -2,6 +2,7 @@ import mutex from '../../core/mutex';
 import _ from 'lodash';
 import ntp from '../../core/ntp';
 import eventBus from '../../core/event-bus';
+import backlogMetrics from '../../core/backlog-metrics';
 import config from '../../core/config/config';
 import genesisConfig from '../../core/genesis/genesis-config';
 import async from 'async';
@@ -996,6 +997,9 @@ export default class Transaction {
                     }
                     throw error;
                 }).then(() => {
+                    if (insertedTransaction && transaction.transaction_id !== genesisConfig.genesis_transaction) {
+                        backlogMetrics.received();
+                    }
                     eventBus.emit('transaction_new:' + transaction.transaction_id, transaction);
                     cachedTransaction.is_stable        = 0;
                     cachedTransaction.transaction_date = new Date(cachedTransaction.transaction_date);
@@ -1496,13 +1500,12 @@ export default class Transaction {
         return {transaction: '*', input: '*', output: '*'};
     }
 
-    _singleValidationQuery(addressTable) {
-        return singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', addressTable);
+    _singleValidationQuery(addressTable, prefetch) {
+        return singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', addressTable, prefetch);
     }
 
-    // A chain with one source at each step cannot be loaded as a sibling
-    // batch. Load its full evidence in one statement, without taking a
-    // stability shortcut or using local status flags as a verdict.
+    // Keep the normal callbacks and recovery decisions exclusive to the
+    // requested transaction. Speculative reads cannot trigger any writes.
     async _readValidationObject(transactionID, options) {
         if (typeof transactionID !== 'string') {
             throw new Error('Invalid validation transaction ID');
@@ -1510,15 +1513,43 @@ export default class Transaction {
         const addressTable = this.addressRepository.database === this.database ? 'address_attribute' :
                              this.database.shardZero && `${this.database.shardZero}.address_attribute`;
         const keyType = addressTable && this.normalizationRepository.get('key_public');
-        const sql = this._singleValidationQuery(keyType && addressTable);
-        const rows = await this._allRows(sql, keyType ? [keyType, transactionID] : [transactionID]);
+        const prefetch = keyType && options.funding;
+        const sql = this._singleValidationQuery(keyType && addressTable, !!prefetch);
+        const parameters = keyType ? [keyType, transactionID] : [transactionID];
+        const rows = await this._allRows(sql, parameters).catch(error => {
+            if (!prefetch) {
+                throw error;
+            }
+            // An unreadable JSON value further up the path can fail the
+            // whole projection. Retry only the requested ID. A failure of
+            // that read must propagate through onReadError as usual.
+            return this._allRows(this._singleValidationQuery(addressTable), parameters);
+        });
         if (!rows.length) {
             return this._handleMissingTransactionHeader(transactionID, options);
         }
-        const [stored] = rows;
-        if (rows.length !== 1 || stored.transaction_id !== transactionID) {
+        const stored = rows.find(row => row.transaction_id === transactionID);
+        if (!stored || (rows.length > 1 && (!prefetch || new Set(rows.map(row => row.transaction_id)).size !== rows.length))) {
             throw new Error('Unrequested or duplicate validation transaction');
         }
+        if (prefetch) {
+            for (const row of rows) {
+                if (row === stored || row.is_stable !== 0) {
+                    continue;
+                }
+                // Stable shortcuts, disputed records and legacy signer keys
+                // require the ordinary read at the time of traversal.
+                const candidate = await this._unpackValidationObject(row, keyType, {readOnly: true}).catch(() => null);
+                if (candidate && !walletUtils.hasDisputedTransactionStatus(candidate) &&
+                    candidate.transaction_signature_list.every(signer => signer.signer_data != null)) {
+                    prefetch.set(row.transaction_id, candidate);
+                }
+            }
+        }
+        return this._unpackValidationObject(stored, keyType, options);
+    }
+
+    async _unpackValidationObject(stored, keyType, options) {
         stored.transaction_date = new Date(stored.transaction_date * 1000);
         stored.transaction_input_list = unpackRows(stored.transaction_input_list);
         stored.transaction_output_list = unpackRows(stored.transaction_output_list);
@@ -1553,7 +1584,7 @@ export default class Transaction {
             }
         }
         delete stored.attributes;
-        if (transactionID !== genesisConfig.genesis_transaction && (!stored.transaction_output_list.length ||
+        if (stored.transaction_id !== genesisConfig.genesis_transaction && (!stored.transaction_output_list.length ||
             !stored.transaction_input_list.length || !stored.transaction_parent_list.length)) {
             options.onIncompleteTransaction?.();
             return null;
@@ -2036,7 +2067,11 @@ export default class Transaction {
 
     async invalidateTransaction(transactionID) {
         const now = Math.floor(Date.now() / 1000);
-        await this._writeVerdict([
+        const [stabilized] = await this._writeVerdict([
+            {
+                sql: 'UPDATE `transaction` SET is_stable = 1 WHERE transaction_id = ? AND is_stable = 0',
+                parameters: [transactionID]
+            },
             {
                 sql: `UPDATE transaction_output SET status = 3, is_stable = 1, stable_date = ?,
                       is_double_spend = 0, double_spend_date = NULL, is_spent = 0, spent_date = NULL
@@ -2048,10 +2083,11 @@ export default class Transaction {
                 parameters: [transactionID]
             },
             {
-                sql: 'UPDATE `transaction` SET status = 3, is_stable = 1, stable_date = ? WHERE transaction_id = ?',
+                sql: 'UPDATE `transaction` SET status = 3, stable_date = ? WHERE transaction_id = ?',
                 parameters: [now, transactionID]
             }
         ]);
+        backlogMetrics.finalized('invalid', stabilized);
     }
 
     findInvalidInputSource(inputs, includeSiblingOutputs = false) {
@@ -2102,23 +2138,16 @@ export default class Transaction {
 
     // This index only identifies candidates. Consensus verifies their signed inputs
     // and priority, including spends already marked invalid or double-spent locally.
-    async listCompetingTransactionInputs(transactionID, inputs) {
+    async listCompetingTransactionInputs(transactionID, inputs, includeShardZero = false) {
         // Most steps of a long single-input history need just one index probe.
         if (inputs.length === 1) {
-            const [input] = inputs;
-            return this._allRows(`
-                SELECT i.transaction_id, i.output_transaction_id, i.output_position
-                FROM transaction_input i JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
-                WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?`,
-                [input.output_transaction_id, input.output_position, transactionID]);
+            return this._readCompetingInputBatch(transactionID, inputs, includeShardZero);
         }
         const sources = _.uniqBy(inputs, input => input.output_transaction_id + ':' + input.output_position);
         const matches = [];
-        // A full transaction fits in one lookup (two parameters per output plus the excluded ID).
+        // A full transaction fits in one lookup.
         for (const batch of _.chunk(sources, config.TRANSACTION_INPUT_MAX)) {
-            const parameters = batch.flatMap(input => [input.output_transaction_id, input.output_position]);
-            parameters.push(transactionID);
-            const rows = await this._readCompetingInputBatch(batch.length, parameters);
+            const rows = await this._readCompetingInputBatch(transactionID, batch, includeShardZero);
             for (const row of rows) {
                 matches.push(row);
             }
@@ -2126,16 +2155,44 @@ export default class Transaction {
         return matches;
     }
 
-    _readCompetingInputBatch(count, parameters) {
-        const references = Array(count).fill('(?, ?)').join(', ');
-        // SQLite names the two VALUES columns column1 and column2. A SELECT
-        // keeps this read eligible for the pool's bounded lock retry.
-        return this._allRows(`
-            SELECT i.transaction_id, i.output_transaction_id, i.output_position
-            FROM (VALUES ${references}) s
-            JOIN transaction_input i ON i.output_transaction_id = s.column1 AND i.output_position = s.column2
-            JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE i.transaction_id <> ?`, parameters);
+    _singleCompetingInputQuery(schema) {
+        return `SELECT i.transaction_id, i.output_transaction_id, i.output_position
+                FROM ${schema}transaction_input i JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
+                WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?`;
+    }
+
+    async _readCompetingInputBatch(transactionID, inputs, includeShardZero) {
+        // For a refresh, send the exact pairs across the worker boundary
+        // together. Drive the indexed probes from the short JSON array and
+        // return one packed row per database, including for an empty result.
+        const single = inputs.length === 1;
+        const probe = schema => single ? this._singleCompetingInputQuery(schema) : `
+            SELECT JSON_GROUP_ARRAY(JSON_OBJECT('transaction_id', i.transaction_id,
+                   'output_transaction_id', i.output_transaction_id, 'output_position', i.output_position)) AS spends
+            FROM JSON_EACH(?) s CROSS JOIN ${schema}transaction_input i
+            JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.output_transaction_id = JSON_EXTRACT(s.value, '$[0]')
+              AND i.output_position = JSON_EXTRACT(s.value, '$[1]') AND i.transaction_id <> ?`;
+        const parameters = single ? [inputs[0].output_transaction_id, inputs[0].output_position, transactionID] :
+                           [JSON.stringify(inputs.map(input => [input.output_transaction_id, input.output_position])), transactionID];
+        const revision = this._pruneRevision;
+        let rows = includeShardZero ?
+                   await this._allRows(`${probe('shard_zero.')} UNION ALL ${probe('main.')}`, parameters.concat(parameters)) :
+                   await this._allRows(probe('main.'), parameters);
+        // SQLite can open the destination snapshot before the attached
+        // source, regardless of UNION order. If pruning moved a spend
+        // during the read, probe zero first to avoid missing both copies.
+        if (includeShardZero && revision !== this._pruneRevision) {
+            const root = await this._allRows(probe('shard_zero.'), parameters);
+            rows = root.concat(await this._allRows(probe('main.'), parameters));
+        }
+        if (single) {
+            return rows;
+        }
+        if (rows.length !== (includeShardZero ? 2 : 1)) {
+            throw new Error('Incomplete competing input lookup');
+        }
+        return rows.flatMap(row => JSON.parse(row.spends));
     }
 
     listTransactionInput(where, orderBy, limit, shardID) {
@@ -2542,6 +2599,14 @@ export default class Transaction {
         });
     }
 
+    // Both engines acknowledge the transaction header. Read back the stored
+    // output flags directly, without exposing wallet addresses or amounts.
+    getDoubleSpendOutputFlags(transactionID) {
+        return this._allRows(`SELECT o.output_position, o.status, o.is_stable, o.is_double_spend, o.is_spent
+                              FROM transaction_output o JOIN \`transaction\` t ON t.transaction_id = o.transaction_id
+                              WHERE t.transaction_id = ? AND t.is_stable = 1 ORDER BY o.output_position`, [transactionID]);
+    }
+
     async updateTransactionAsDoubleSpend(transactionID, doubleSpendInput) {
         if (!transactionID) {
             return false;
@@ -2553,7 +2618,11 @@ export default class Transaction {
         const matchesInput = 'output_transaction_id = $outputID AND output_shard_id = $shardID AND output_position = $position';
         const statements = [
             {
-                sql: `UPDATE \`transaction\` SET is_stable = 1, stable_date = $now WHERE transaction_id = $id AND ${storedOutputs}`,
+                sql: `UPDATE \`transaction\` SET is_stable = 1 WHERE transaction_id = $id AND is_stable = 0 AND ${storedOutputs}`,
+                parameters: {$id: transactionID}
+            },
+            {
+                sql: `UPDATE \`transaction\` SET stable_date = $now WHERE transaction_id = $id AND ${storedOutputs}`,
                 parameters: {$id: transactionID, $now: now}
             },
             {
@@ -2576,27 +2645,27 @@ export default class Transaction {
                 parameters: {$id: transactionID, $now: now}
             }
         ];
-        const [updated] = this.database.runTransaction ? await this.database.runTransaction(statements) :
-                          await runTransaction(this.database, statements);
+        const [stabilized, updated] = await this._writeVerdict(statements);
+        backlogMetrics.finalized('double_spend', stabilized);
         return updated > 0;
     }
 
-    resetTransaction(transactionID, cause) {
+    async resetTransaction(transactionID, cause) {
         console.log(`[transaction-object] reset transaction (${transactionID}${cause ? `: cause ${cause}` : ''})`);
-        return new Promise((resolve) => {
-            this.database.serialize(() => {
-                this.database.run('UPDATE transaction_input SET double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = ?', [transactionID], (err) => {
-                    err && console.log('[Database] reset transaction inputs. [message] ', err);
-                });
-                this.database.run('UPDATE transaction_output SET stable_date = NULL, is_stable = 0, spent_date = NULL, is_spent = 0, double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = ?', [transactionID], (err) => {
-                    err && console.log('[Database] reset transaction outputs. [message] ', err);
-                });
-                this.database.run('UPDATE `transaction` SET stable_date = NULL, is_stable = 0, status = 1 WHERE transaction_id = ?', [transactionID], (err) => {
-                    err && console.log('[Database] Failed pruning transactions. [message] ', err);
-                    resolve();
-                });
-            });
-        });
+        try {
+            // Reset an already pending transaction as before, but count only
+            // headers that move from stable to pending in this commit.
+            const [reopened] = await this._writeVerdict([
+                'UPDATE `transaction` SET stable_date = NULL, is_stable = 0, status = 1 WHERE transaction_id = ? AND is_stable = 1',
+                'UPDATE `transaction` SET stable_date = NULL, status = 1 WHERE transaction_id = ? AND (stable_date IS NOT NULL OR status <> 1)',
+                'UPDATE transaction_input SET double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = ?',
+                'UPDATE transaction_output SET stable_date = NULL, is_stable = 0, spent_date = NULL, is_spent = 0, double_spend_date = NULL, is_double_spend = 0, status = 1 WHERE transaction_id = ?'
+            ].map(sql => ({sql, parameters: [transactionID]})));
+            backlogMetrics.reopened(reopened);
+        }
+        catch (error) {
+            console.log('[Database] reset transaction failed', transactionID, error);
+        }
     }
 
     getTransactionObjectBySpentOutputTransaction(transactionID) {
@@ -2702,82 +2771,106 @@ export default class Transaction {
         });
     }
 
-    updateTransactionAsStable(transactionID) {
-        return new Promise((resolve, reject) => {
-            this.database.exec(`
-                UPDATE 'transaction' AS t
-                SET is_stable = 1, stable_date = CAST (strftime('%s', 'now') AS INTEGER)
-                WHERE transaction_id = "${transactionID}";
-                UPDATE transaction_input
-                SET is_double_spend   = 0,
-                    double_spend_date = NULL
-                WHERE transaction_id = "${transactionID}";
-                UPDATE transaction_output AS o
-                SET is_double_spend = 0,
-                    double_spend_date = NULL,
-                    is_stable = 1,
-                    stable_date = CAST(strftime('%s', 'now') AS INTEGER),
-                    is_spent = EXISTS (
-                    SELECT i.output_transaction_id
-                    FROM transaction_input i
-                    INNER JOIN transaction_output o2
-                    ON i.transaction_id = o2.transaction_id
-                    WHERE i.output_transaction_id = o.transaction_id
-                    AND i.output_position = o.output_position
-                    AND o2.status != 3 AND o2.is_double_spend = 0
-                    ),
-                    spent_date = (
-                    SELECT t.transaction_date
-                    FROM 'transaction' t
-                    INNER JOIN transaction_input i
-                    ON i.transaction_id = t.transaction_id
-                    INNER JOIN transaction_output o2 ON i.transaction_id = o2.transaction_id
-                    WHERE i.output_transaction_id = o.transaction_id
-                    AND i.output_position = o.output_position
-                    AND
-                    o2.status != 3
-                    and o2.is_double_spend = 0
-                    )
-                WHERE transaction_id = "${transactionID}";
-                UPDATE transaction_output AS o
-                SET is_double_spend = 0,
-                    double_spend_date = NULL,
-                    is_stable = 1,
-                    stable_date = CAST(strftime('%s', 'now') AS INTEGER),
-                    is_spent = EXISTS (
-                    SELECT i.output_transaction_id
-                    FROM transaction_input i
-                    INNER JOIN transaction_output o2
-                    ON i.transaction_id = o2.transaction_id
-                    WHERE i.output_transaction_id = o.transaction_id
-                    AND i.output_position = o.output_position
-                    AND o2.status != 3 AND o2.is_double_spend = 0
-                    ),
-                    spent_date = (
-                    SELECT t.transaction_date
-                    FROM 'transaction' t
-                    INNER JOIN transaction_input i
-                    ON i.transaction_id = t.transaction_id
-                    INNER JOIN transaction_output o2 ON i.transaction_id = o2.transaction_id
-                    WHERE i.output_transaction_id = o.transaction_id
-                    AND i.output_position = o.output_position
-                    AND
-                    o2.status != 3
-                    and o2.is_double_spend = 0
-                    )
-                WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = "${transactionID}");
-                UPDATE 'transaction' AS t
-                SET is_stable = 1, stable_date = CAST (strftime('%s', 'now') AS INTEGER)
-                WHERE transaction_id IN (SELECT output_transaction_id FROM transaction_input WHERE transaction_id = "${transactionID}");
-            `, (err) => {
-                if (err) {
-                    return reject(err);
-                }
-                else {
-                    return resolve();
-                }
+    // Bypass the transaction object cache. A header with no outputs must
+    // be distinguishable from a shard that does not store this transaction.
+    _readStableFlags(transactionID) {
+        return this._allRows(`SELECT t.is_stable AS header_stable, o.output_position, o.is_stable, o.is_double_spend, o.double_spend_date,
+                                     EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = t.transaction_id
+                                             AND (i.is_double_spend <> 0 OR i.double_spend_date IS NOT NULL)) AS disputed_input
+                              FROM \`transaction\` t LEFT JOIN transaction_output o ON o.transaction_id = t.transaction_id
+                              WHERE t.transaction_id = ?`, [transactionID]);
+    }
+
+    async updateTransactionAsStable(transactionID, expectedPositions) {
+        if (!transactionID) {
+            return false;
+        }
+        const before = await this._readStableFlags(transactionID);
+        if (!before.length) {
+            return false;
+        }
+        const positions = expectedPositions ?? before.map(output => output.output_position);
+        const expected = new Set(positions);
+        const complete = rows => rows.length === expected.size && rows.every(row => expected.has(row.output_position));
+        if (!expected.size || expected.size !== positions.length || !positions.every(Number.isInteger) || !complete(before)) {
+            throw new Error(`incomplete outputs before stable write for transaction ${transactionID}`);
+        }
+
+        const changes = await this._writeStable(transactionID, positions);
+        if (!changes) {
+            throw new Error(`transaction ${transactionID} disappeared during stable write`);
+        }
+        // Record committed header transitions once, separately from a
+        // successful local validation (which also requires readback).
+        backlogMetrics.finalized('valid', changes.stabilized);
+        backlogMetrics.finalized('parent', changes.parents);
+        // A transient read failure must never cause us to replay the write.
+        let after;
+        try {
+            after = await this._readStableFlags(transactionID).catch(error => {
+                console.error('[wallet-transaction-consensus-status] retrying stable write verification', transactionID, this.database.shardID, error);
+                return this._readStableFlags(transactionID);
             });
-        });
+        }
+        catch (cause) {
+            throw Object.assign(new Error(`failed to verify stable write for transaction ${transactionID}`, {cause}), {written: true, ...changes});
+        }
+        if (!complete(after) || after.some(row => row.header_stable !== 1 || row.is_stable !== 1 ||
+            row.is_double_spend !== 0 || row.double_spend_date !== null || row.disputed_input)) {
+            throw Object.assign(new Error(`incomplete stable flags for transaction ${transactionID}`), {written: true, ...changes});
+        }
+        return changes;
+    }
+
+    async _writeStable(transactionID, positions) {
+        const now = Math.floor(Date.now() / 1000);
+        const parents = 'SELECT output_transaction_id FROM transaction_input WHERE transaction_id = $id';
+        const outputs = `UPDATE transaction_output AS o SET
+                             is_double_spend = 0, double_spend_date = NULL, is_stable = 1, stable_date = $now,
+                             is_spent = EXISTS (
+                                 SELECT 1 FROM transaction_input i
+                                 JOIN transaction_output o2 ON i.transaction_id = o2.transaction_id
+                                 WHERE i.output_transaction_id = o.transaction_id AND i.output_position = o.output_position
+                                   AND o2.status != 3 AND o2.is_double_spend = 0
+                             ),
+                             spent_date = (
+                                 SELECT t.transaction_date FROM \`transaction\` t
+                                 JOIN transaction_input i ON i.transaction_id = t.transaction_id
+                                 JOIN transaction_output o2 ON i.transaction_id = o2.transaction_id
+                                 WHERE i.output_transaction_id = o.transaction_id AND i.output_position = o.output_position
+                                   AND o2.status != 3 AND o2.is_double_spend = 0
+                             )`;
+        const key = {$id: transactionID};
+        const dated = {...key, $now: now};
+        // Count only 0 -> 1 transitions, even for retries. Refresh the
+        // timestamps of already stable headers as the original write did.
+        const statements = [
+            {sql: 'UPDATE \`transaction\` AS t SET is_stable = 1 WHERE transaction_id = $id AND is_stable = 0', parameters: key},
+            {sql: `UPDATE \`transaction\` SET is_stable = 1 WHERE transaction_id IN (${parents}) AND is_stable = 0`, parameters: key},
+            {sql: `UPDATE \`transaction\` SET stable_date = $now WHERE transaction_id IN (${parents})`, parameters: dated},
+            {sql: 'UPDATE transaction_input SET is_double_spend = 0, double_spend_date = NULL WHERE transaction_id = $id', parameters: key},
+            {
+                sql: `${outputs} WHERE transaction_id = $id AND output_position IN (SELECT value FROM json_each($positions))`,
+                parameters: {...dated, $positions: JSON.stringify(positions)},
+                expectedChanges: positions.length
+            },
+            {sql: `${outputs} WHERE transaction_id IN (${parents})`, parameters: dated},
+            {
+                // If a trigger skipped a flag update, roll back the header,
+                // outputs and parent changes together.
+                sql: `UPDATE \`transaction\` SET stable_date = $now WHERE transaction_id = $id AND is_stable = 1
+                      AND (SELECT COUNT(*) FROM transaction_output WHERE transaction_id = $id) = $count
+                      AND NOT EXISTS (SELECT 1 FROM transaction_output WHERE transaction_id = $id
+                                      AND (is_stable <> 1 OR is_double_spend <> 0 OR double_spend_date IS NOT NULL))
+                      AND NOT EXISTS (SELECT 1 FROM transaction_input WHERE transaction_id = $id
+                                      AND (is_double_spend <> 0 OR double_spend_date IS NOT NULL))`,
+                parameters: {...dated, $count: positions.length},
+                expectedChanges: 1
+            }
+        ];
+        const [stabilized, parentCount] = this.database.runTransaction ? await this.database.runTransaction(statements) :
+                                          await runTransaction(this.database, statements);
+        return {stabilized, parents: parentCount};
     }
 
     setPathAsStableFrom(transactionID) {
@@ -3410,6 +3503,9 @@ export default class Transaction {
             copy = await read(destination);
         }
         if (!unavailable && _.isEqual(verify(destination, copy), transaction)) {
+            // Mark the handoff after the copy is durable and before removing
+            // the source, so a concurrent cross-database read can retry.
+            destination._pruneRevision = Symbol();
             await this.deleteTransaction(id, {strict: true});
         }
     }
@@ -3742,40 +3838,61 @@ export default class Transaction {
         });
     }
 
-    checkup() {
-        return new Promise(resolve => {
-            this.database.exec(`
-                create
-                temporary table transaction_unspent as
-                with outputs
-                         as (select o.transaction_id, o.output_position
-                             from transaction_output o
-                                      inner join transaction_input i
-                                                 on o.transaction_id =
-                                                    i.output_transaction_id and
-                                                    o.output_position =
-                                                    i.output_position
-                             where o.is_stable = 1
-                               and o.status != 3
-                               and o.is_spent = 1
-                               and i.status = 3)
-                select distinct o.transaction_id, o.output_position
-                from outputs o
-                         left join transaction_input i
-                                   on i.output_transaction_id =
-                                      o.transaction_id and
-                                      i.output_position =
-                                      o.output_position and
-                                      i.status != 3
-                where i.transaction_id is NULL;
-                update transaction_output
-                set is_spent = 0
-                where transaction_id in
-                      (select transaction_id from transaction_unspent);
-                drop table if exists transaction_unspent;`, () => {
-                resolve();
-            });
-        });
+    async checkup() {
+        const pageSize = 512;
+        const writeSize = 32;
+        // A qualifying output must have an invalid spender and no other
+        // live spender of that exact position. Check again in the UPDATE
+        // because the wallet can add or restore spends between pool jobs.
+        const eligible = `o.is_stable = 1 AND o.status <> 3 AND o.is_spent = 1
+            AND NOT EXISTS (SELECT 1 FROM transaction_input i
+                            WHERE i.output_transaction_id = o.transaction_id
+                              AND i.output_position = o.output_position AND i.status <> 3)
+            AND EXISTS (SELECT 1 FROM transaction_input i
+                        WHERE i.output_transaction_id = o.transaction_id
+                          AND i.output_position = o.output_position AND i.status = 3)`;
+        try {
+            // Page the (status, output_transaction_id) index on a reader.
+            // Bound the pass at startup and advance even on all-clean pages.
+            const [{last}] = await this._allRows('SELECT MAX(output_transaction_id) AS last FROM transaction_input WHERE status = 3', []);
+            if (last === null) {
+                return;
+            }
+            const repairs = [];
+            let after;
+            while (after !== last) {
+                // Send only qualifying IDs and the page boundary across
+                // the worker thread, even when the entire page is clean.
+                const [{cursor, candidates}] = await this._allRows(`
+                    SELECT MAX(checkup.id) AS cursor, JSON_GROUP_ARRAY(checkup.id) FILTER (WHERE EXISTS (
+                        SELECT 1 FROM transaction_output o WHERE o.transaction_id = checkup.id AND ${eligible}
+                    )) AS candidates
+                    FROM (SELECT DISTINCT output_transaction_id AS id FROM transaction_input
+                          WHERE status = 3 AND output_transaction_id <= ?
+                          ${after === undefined ? '' : 'AND output_transaction_id > ?'}
+                          ORDER BY output_transaction_id LIMIT ?) AS checkup`,
+                    after === undefined ? [last, pageSize] : [last, after, pageSize]);
+                after = cursor ?? last;
+                repairs.push(...JSON.parse(candidates));
+                // Match MySQL's transaction-wide repair. Queue one atomic
+                // batch at a time and flush a partial batch on the last page.
+                while (repairs.length && (repairs.length >= writeSize || after === last)) {
+                    const ids = repairs.splice(0, writeSize);
+                    await new Promise((resolve, reject) => {
+                        this.database.run(`
+                            UPDATE transaction_output AS checkup SET is_spent = 0
+                            WHERE is_spent = 1 AND transaction_id IN (
+                                SELECT o.transaction_id FROM transaction_output o
+                                WHERE o.transaction_id IN (${marks(ids)}) AND ${eligible}
+                            )`, ids, error => error ? reject(error) : resolve());
+                    });
+                }
+            }
+        }
+        catch (error) {
+            // The startup sequence treats checkup as best effort.
+            console.error('[Database] transaction checkup failed', error);
+        }
     }
 
     /**
