@@ -3,6 +3,7 @@ import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
 import runTransaction from './run-transaction.cjs';
+import sqliteLock from './sqlite-lock.cjs';
 
 let database;
 
@@ -24,6 +25,7 @@ function initializeDB(databaseRootFolder, databaseName, initializeScriptFile) {
                 return reject(`${err.message} - ${dbFile}`);
             }
 
+            database.configure('busyTimeout', sqliteLock.BUSY_TIMEOUT_MS);
             if (doInitialize) {
                 fs.readFile(initializeScriptFile, 'utf8', (err, data) => {
                     if (err) {
@@ -63,25 +65,18 @@ parentPort.on('message', ({
             parentPort.postMessage({type: 'close_response', closed: true});
             setImmediate(() => process.exit(0))
         })
-    } else if (type === 'all' || type === 'get' || type === 'run') {
+    } else if (type === 'all' || type === 'get' || type === 'run' || type === 'exec') {
         const {
             sql,
             parameters
         } = data;
-        database[type](sql, parameters, (err, data) => {
+        sqliteLock.execute(database, type, sql, parameters, (err, data) => {
             parentPort.postMessage({err, data});
         });
     } else if (type === 'transaction') {
         runTransaction(database, data.parameters)
             .then(changes => parentPort.postMessage({data: changes}))
             .catch(err => parentPort.postMessage({err}));
-    } else if (type === 'exec') {
-        const {
-            sql
-        } = data;
-        database.exec(sql, (err, data) => {
-            parentPort.postMessage({err, data});
-        });
     } else {
         throw Error('execution type not supported');
     }

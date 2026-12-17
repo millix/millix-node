@@ -1930,6 +1930,44 @@ export default class Transaction {
         });
     }
 
+    // This index only identifies candidates. Consensus verifies their signed inputs
+    // and priority, including spends already marked invalid or double-spent locally.
+    async listCompetingTransactionInputs(transactionID, inputs) {
+        // Most steps of a long single-input history need just one index probe.
+        if (inputs.length === 1) {
+            const [input] = inputs;
+            return this._allRows(`
+                SELECT i.transaction_id, i.output_transaction_id, i.output_position
+                FROM transaction_input i JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
+                WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?`,
+                [input.output_transaction_id, input.output_position, transactionID]);
+        }
+        const sources = _.uniqBy(inputs, input => input.output_transaction_id + ':' + input.output_position);
+        const matches = [];
+        // A full transaction fits in one lookup (two parameters per output plus the excluded ID).
+        for (const batch of _.chunk(sources, config.TRANSACTION_INPUT_MAX)) {
+            const parameters = batch.flatMap(input => [input.output_transaction_id, input.output_position]);
+            parameters.push(transactionID);
+            const rows = await this._readCompetingInputBatch(batch.length, parameters);
+            for (const row of rows) {
+                matches.push(row);
+            }
+        }
+        return matches;
+    }
+
+    _readCompetingInputBatch(count, parameters) {
+        const references = Array(count).fill('(?, ?)').join(', ');
+        // SQLite names the two VALUES columns column1 and column2. A SELECT
+        // keeps this read eligible for the pool's bounded lock retry.
+        return this._allRows(`
+            SELECT i.transaction_id, i.output_transaction_id, i.output_position
+            FROM (VALUES ${references}) s
+            JOIN transaction_input i ON i.output_transaction_id = s.column1 AND i.output_position = s.column2
+            JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.transaction_id <> ?`, parameters);
+    }
+
     listTransactionInput(where, orderBy, limit, shardID) {
         return new Promise((resolve, reject) => {
             let {

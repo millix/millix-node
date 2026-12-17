@@ -599,6 +599,18 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // Probe transaction_input_spent_output with each exact output pair.
+    _readCompetingInputBatch(count, parameters) {
+        const references = Array(count).fill('ROW(?, ?)').join(', ');
+        return this.database.query(`
+            WITH source(output_transaction_id, output_position) AS (VALUES ${references})
+            SELECT i.transaction_id, i.output_transaction_id, i.output_position
+            FROM source s
+            JOIN transaction_input i ON i.output_transaction_id = s.output_transaction_id AND i.output_position = s.output_position
+            JOIN \`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.transaction_id <> ?`, parameters);
+    }
+
     // inputs with their transaction's date and create_date, by a where
     // (whereOf); read by the index of the filter given (the key,
     // transaction_input_spent_output, transaction_input_wallet), each

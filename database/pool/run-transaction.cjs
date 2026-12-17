@@ -1,6 +1,8 @@
+const sqliteLock = require('./sqlite-lock.cjs');
+
 module.exports = async function runTransaction(database, statements) {
     const run = (sql, parameters = []) => new Promise((resolve, reject) => {
-        database.run(sql, parameters, function(error) {
+        sqliteLock.execute(database, 'run', sql, parameters, function(error) {
             if (error) {
                 reject(error);
             }

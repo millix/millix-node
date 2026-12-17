@@ -1,6 +1,7 @@
 import Mnemonic from 'bitcore-mnemonic';
 import Bitcore from 'bitcore-lib';
 import crypto from 'crypto';
+import {performance} from 'perf_hooks';
 import config from '../config/config';
 import fs from 'fs';
 import base58 from 'bs58';
@@ -19,6 +20,9 @@ import ntp from '../ntp';
 import escrow from './escrow';
 
 const MAX_BASE58_PUBLIC_KEY_LENGTH = 89; // A secp256k1 public key is at most 65 bytes.
+// Only this module can record a successful check. The key is owned by a
+// validator's overlapping requests and is discarded when they finish.
+const verifiedSignatures = new WeakMap();
 export const UNBOUND_SIGNER_STATUS = 3;
 
 class WalletUtils {
@@ -553,12 +557,12 @@ class WalletUtils {
         return config.WALLET_TRANSACTION_SUPPORTED_VERSION.filter(version => version.charAt(1) === 'b').includes(transaction.version);
     }
 
-    verifyTransaction(transaction) {
+    verifyTransaction(transaction, work) {
         return new Promise(resolve => {
             if (transaction.transaction_id === genesisConfig.genesis_transaction) {
                 return resolve([true]);
             }
-            if (!this.isValidTransactionObject(transaction)) {
+            if (!this.isValidTransactionObject(transaction, work)) {
                 return resolve([
                     false,
                     'transaction_object_invalid'
@@ -608,8 +612,36 @@ class WalletUtils {
         });
     }
 
-    verify(publicKey, sign, message) {
-        return signature.verify(objectHash.getHashBuffer(message), sign, publicKey);
+    verify(publicKey, sign, message, work) {
+        const hash = objectHash.getHashBuffer(message);
+        if (!work) {
+            return signature.verify(hash, sign, publicKey);
+        }
+
+        // Never infer signature validity from a transaction ID or a stored status.
+        // Reuse only the exact cryptographic inputs checked by this validator.
+        let checks = verifiedSignatures.get(work.shared);
+        if (!checks) {
+            checks = new Set();
+            verifiedSignatures.set(work.shared, checks);
+        }
+        const key = JSON.stringify([hash.toString('hex'), publicKey, sign]);
+        if (checks.has(key)) {
+            work.counts.sharedSignatures++;
+            return true;
+        }
+        work.counts.signatures++;
+        const start = performance.now();
+        try {
+            if (!signature.verify(hash, sign, publicKey)) {
+                return false;
+            }
+            checks.add(key);
+            return true;
+        }
+        finally {
+            work.signatureMs += performance.now() - start;
+        }
     }
 
     isConsumingExpiredOutputs(inputList, maximumOldestDate) {
@@ -661,7 +693,7 @@ class WalletUtils {
             stored.transaction_output_list.some(disputed) || this.hasUnboundTransactionSigner(stored));
     }
 
-    isValidTransactionObject(transaction) {
+    isValidTransactionObject(transaction, work) {
         if (!this._hasSupportedVersionAndListSizes(transaction)) {
             return false;
         }
@@ -756,7 +788,7 @@ class WalletUtils {
         const signingTransaction = this._getTransactionSigningObject(transaction);
         for (const addressSignature of transaction.transaction_signature_list) {
             try {
-                if (!this.verify(addressSignature.address_attribute.key_public, addressSignature.signature, signingTransaction)) {
+                if (!this.verify(addressSignature.address_attribute.key_public, addressSignature.signature, signingTransaction, work)) {
                     return false;
                 }
             }

@@ -16,11 +16,16 @@ import walletSync from './wallet-sync';
 import mutex from '../mutex';
 import {NodeVersion} from '../utils/utils';
 import escrow from './escrow';
+import ValidationWork from './validation-work';
 
 
 const MAX_VALIDATOR_RETRY_WAIT = 60 * 1000;
 const VALIDATOR_REQUEST_WAIT = 15 * 1000;
 const VALIDATOR_RESERVE = 2;
+
+function outputKey(input) {
+    return input.output_transaction_id + ':' + input.output_position;
+}
 
 export class WalletTransactionConsensus {
     clearState() {
@@ -137,7 +142,7 @@ export class WalletTransactionConsensus {
         // Even two stable ancestors can compete with one another. Index
         // signed inputs as we read them, before taking any stability shortcut.
         for (const input of inputs) {
-            const key = input.output_transaction_id + ':' + input.output_position;
+            const key = outputKey(input);
             const previous = context.spenders.get(key);
             if (previous && previous !== id) {
                 context.contested.add(previous);
@@ -151,8 +156,11 @@ export class WalletTransactionConsensus {
 
     async _readForValidation(transactionID, context) {
         if (!context.transactions.has(transactionID)) {
-            const pair = await this._loadVerifiedTransaction(transactionID);
-            this._rememberForValidation(pair, context);
+            const {work} = context;
+            const pair = await work.measure('read', () => work.read(transactionID, () => this._loadVerifiedTransaction(transactionID)));
+            // Payload verification replaces the sorted lists on its transaction.
+            // Keep those assignments local even if a concurrent read was shared.
+            this._rememberForValidation(context.validationSlot ? {...pair, transaction: {...pair.transaction}} : pair, context);
         }
         return context.transactions.get(transactionID);
     }
@@ -169,6 +177,9 @@ export class WalletTransactionConsensus {
         const candidates = [];
         for (const transactionID of new Set(inputs.map(input => input.transaction_id))) {
             this._checkValidationTime(context, depth);
+            if (transactionID !== targetID) {
+                context.work.competitors.add(transactionID);
+            }
             try {
                 const {transaction} = await this._readForValidation(transactionID, context);
                 const time = walletUtils.getTransactionDateFromNormalizedObject(transaction).getTime();
@@ -235,11 +246,11 @@ export class WalletTransactionConsensus {
         return wallet.readVerifiedTransaction(transactionID);
     }
 
-    async _verifyTransactionPayload(transaction) {
+    async _verifyTransactionPayload(transaction, work) {
         const id = transaction.transaction_id;
         let result;
         try {
-            result = await walletUtils.verifyTransaction(transaction);
+            result = await walletUtils.verifyTransaction(transaction, work);
         }
         catch (error) {
             throw {cause: 'peer_error', transaction_id_fail: id};
@@ -274,9 +285,11 @@ export class WalletTransactionConsensus {
     }
 
     _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit} = {}) {
+        const validationSlot = nodeID && this._transactionValidationState[nodeID];
         return {
             nodeID, proxyTimeStart, proxyTimeLimit,
-            validationSlot: nodeID && this._transactionValidationState[nodeID],
+            validationSlot,
+            work: validationSlot?.work || new ValidationWork(),
             transactions: new Map(),
             active: new Set(),
             spenders: new Map(),
@@ -304,6 +317,7 @@ export class WalletTransactionConsensus {
     }
 
     async _validateSpend(transactionID, context, depth, contestedInput = null) {
+        context.work.counts.maxDepth = Math.max(context.work.counts.maxDepth, depth);
         this._checkValidationTime(context, depth);
         if (context.active.has(transactionID)) {
             // A circular dependency cannot supply a proof for itself.
@@ -319,7 +333,8 @@ export class WalletTransactionConsensus {
         }
 
         const {transaction, stored} = await this._readForValidation(transactionID, context);
-        await this._verifyTransactionPayload(transaction);
+        this._checkValidationTime(context, depth);
+        await context.work.measure('payload', () => this._verifyTransactionPayload(transaction, context.work));
         if (transactionID === genesisConfig.genesis_transaction) {
             return;
         }
@@ -355,13 +370,40 @@ export class WalletTransactionConsensus {
         }
     }
 
+    async _loadCompetingInputs(transaction, contestedInput) {
+        // The parent already checked this exact output. Every sibling still
+        // needs a fresh lookup, even for simultaneous requests for the same ID.
+        const inputs = contestedInput ? transaction.transaction_input_list.filter(input =>
+            input.output_transaction_id !== contestedInput.output_transaction_id ||
+            input.output_position !== contestedInput.output_position) : transaction.transaction_input_list;
+        // applyShards normally drops failed reads. A partial set of
+        // competitors cannot establish which spend won.
+        let failed = false;
+        const rows = await database.applyShards(async shardID => {
+            try {
+                return await database.getRepository('transaction', shardID)
+                                     .listCompetingTransactionInputs(transaction.transaction_id, inputs);
+            }
+            catch (error) {
+                failed = true;
+                return [];
+            }
+        });
+        if (failed) {
+            throw {cause: 'peer_error', transaction_id_fail: transaction.transaction_id};
+        }
+        return _.groupBy(rows, outputKey);
+    }
+
     async _validateSpendInputs(transaction, context, depth, contestedInput) {
         const transactionID = transaction.transaction_id;
         let inputTotalAmount = 0;
+        let byOutput;
         const sources = new Map();
         const spendReference = input => _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id']);
         for (const input of transaction.transaction_input_list) {
             this._checkValidationTime(context, depth);
+            context.work.counts.inputs++;
             const sourceID = input.output_transaction_id;
             const {transaction: source} = await this._readForValidation(sourceID, context);
             sources.set(sourceID, input);
@@ -381,26 +423,14 @@ export class WalletTransactionConsensus {
                 continue;
             }
 
-            // applyShards normally drops failed reads. A partial set of
-            // competitors cannot establish which spend won.
-            let failed = false;
-            const spenders = await database.applyShards(async shardID => {
-                try {
-                    return await database.getRepository('transaction', shardID).listTransactionInput({
-                        'transaction_input.transaction_id!': transactionID,
-                        output_transaction_id              : sourceID,
-                        output_position                    : input.output_position
-                    });
-                }
-                catch (error) {
-                    failed = true;
-                    return [];
-                }
-            });
-            if (failed) {
-                throw {cause: 'peer_error', transaction_id_fail: sourceID};
+            if (!byOutput) {
+                this._checkValidationTime(context, depth);
+                context.work.counts.lookups++;
+                byOutput = await context.work.measure('lookup', () => this._loadCompetingInputs(transaction, contestedInput));
             }
-            if (spenders.length) {
+            const spenders = byOutput[outputKey(input)];
+            if (spenders?.length) {
+                context.work.counts.contestedInputs++;
                 spenders.push({...input, transaction_id: transactionID});
                 const {response_type: type, data} = await this._getValidInputOnDoubleSpend(sourceID, transactionID, spenders, context, depth);
                 if (type !== 'transaction_valid') {
@@ -448,7 +478,8 @@ export class WalletTransactionConsensus {
             return;
         }
         delete this._transactionValidationState[nodeID];
-        console.log('[wallet-transaction-consensus-status] validator timeout', slot.transaction_id, 'for', nodeID);
+        console.log('[wallet-transaction-consensus-status] validator timeout', slot.transaction_id, 'for', nodeID,
+            JSON.stringify(slot.work?.snapshot()));
         const ws = network.getWebSocketByID(slot.connectionID);
         if (ws?.nodeID === nodeID) {
             peer.transactionValidationResponse({
@@ -489,6 +520,14 @@ export class WalletTransactionConsensus {
 
         const slot = this._transactionValidationState[nodeID];
         slot.timestamp = Date.now();
+        // Share only work owned by a live slot on this validator. Each request
+        // still has its own deadline, conflict lookups, walk and response.
+        const concurrent = Object.values(this._transactionValidationState).find(other =>
+            other.transaction_id === transactionID && other.work &&
+            slot.timestamp - other.work.shared.startedAt < config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+        slot.work = new ValidationWork(concurrent?.work.shared);
+        const logTiming = outcome => console.log('[wallet-transaction-consensus-status] validation timing', transactionID,
+            JSON.stringify({outcome, ...slot.work.snapshot()}));
         this._validateTransaction(transactionID, nodeID)
             .then(() => {
                 if (this._transactionValidationState[nodeID] !== slot) {
@@ -496,6 +535,7 @@ export class WalletTransactionConsensus {
                 }
                 // A final asynchronous read can finish after the last in-loop check.
                 this._checkValidationTime({nodeID}, 0);
+                logTiming('valid');
                 console.log('[wallet-transaction-consensus-oracle] transaction ', transactionID, ' was validated for a consensus');
                 let ws = network.getWebSocketByID(connectionID);
                 if (ws) {
@@ -522,6 +562,7 @@ export class WalletTransactionConsensus {
                 if (!err?.cause || err instanceof Error) {
                     err = {cause: 'peer_error', transaction_id_fail: transactionID};
                 }
+                logTiming(err.cause);
                 if (err.cause === 'transaction_not_found' && config.MODE_NODE_SYNC_FULL) {
                     ws && peer.transactionSyncByWebSocket(err.transaction_id_fail, ws).catch(() => {});
                     wallet.requestTransactionFromNetwork(err.transaction_id_fail, {priority: 1, dispatch_request: true});

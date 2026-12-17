@@ -179,7 +179,7 @@ test('a stale invalid vote and damaged proxy cache cannot override a verified co
 test('a failed spend-index lookup is a non-vote even when another shard responds', {timeout: 30000}, async t => {
     const {openShard, request, assertNoInvalidation} = await setup(t);
     const shard = await openShard('second');
-    t.mock.method(shard, 'listTransactionInput', async () => { throw Error('failed local read'); });
+    t.mock.method(shard, 'listCompetingTransactionInputs', async () => { throw Error('failed local read'); });
     assert.equal((await request()).cause, 'peer_error');
     assertNoInvalidation();
 });
