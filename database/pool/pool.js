@@ -2,9 +2,12 @@ import {Worker} from 'worker_threads';
 import os from 'os';
 import path from 'path';
 import {performance} from 'perf_hooks';
+import {describeOperation} from './sqlite-operation';
 
 const WRITE_WAIT_WARN_MS = 250;
-const WRITE_WAIT_LOG_INTERVAL_MS = 5000;
+const SLOW_OPERATION_MS = 1000;
+const LOG_INTERVAL_MS = 5000;
+const RUNNING_REPEAT_MS = 30000;
 
 function isRead(type, sql) {
     // get/all can execute writes with RETURNING, including after a CTE.
@@ -28,6 +31,8 @@ export class Pool {
         this.writeQueue     = this.size === 1 ? this.queue : [];
         this.attachments    = [];
         this.lastQueueLog   = -Infinity;
+        this.lastSlowLog    = {writer: -Infinity, reader: -Infinity};
+        this.jobNumber      = 0;
     }
 
     initialize() {
@@ -44,6 +49,16 @@ export class Pool {
             for (let i = 0; i < this.size; i++) {
                 await this._createWorker(i);
             }
+            // One sampler per pool, independent of the number of queries.
+            // A stalled worker cannot report its own progress.
+            this.slowTimer = setInterval(() => {
+                for (const worker of this.workerList) {
+                    if (worker?.job) {
+                        this._logSlowOperation(worker, 'running');
+                    }
+                }
+            }, SLOW_OPERATION_MS);
+            this.slowTimer.unref();
             this.drainQueue();
         }
         catch (error) {
@@ -118,8 +133,11 @@ export class Pool {
 
     _addJob(type, data) {
         return new Promise((resolve, reject) => {
-            const job = {resolve, reject, message: {type, data}};
-            if (isRead(type, data.sql)) {
+            const job = {
+                resolve, reject, message: {type, data}, id: ++this.jobNumber,
+                read: isRead(type, data.sql), queuedAt: performance.now()
+            };
+            if (job.read) {
                 this.queue.push(job);
             }
             else {
@@ -130,7 +148,6 @@ export class Pool {
                 if (job.broadcast && this.size > 1) {
                     this.queue.push(job);
                 }
-                job.queuedAt = performance.now();
                 this.writeQueue.push(job);
             }
             this.drainQueue();
@@ -172,15 +189,44 @@ export class Pool {
         }
     }
 
+    // Measure connection occupancy from dispatch through the worker reply.
+    // This includes worker and message delays. Queue time is separate.
+    _logSlowOperation(worker, state) {
+        const job = worker.job;
+        if (job?.startedAt === undefined) {
+            return;
+        }
+        const now = performance.now();
+        const executionMs = Math.round(now - job.startedAt);
+        if (executionMs < SLOW_OPERATION_MS) {
+            return;
+        }
+        const role = worker === this.workerList[0] ? 'writer' : 'reader';
+        // Reader bursts must not hide a blocked writer. Always close out a
+        // previously reported job, even if the last running sample was recent.
+        if (state === 'running' && job.reportedAt !== undefined && now - job.reportedAt < RUNNING_REPEAT_MS) {
+            return;
+        }
+        if ((state === 'running' || job.reportedAt === undefined) && now - this.lastSlowLog[role] < LOG_INTERVAL_MS) {
+            return;
+        }
+        job.reportedAt = this.lastSlowLog[role] = now;
+        console.warn('[pool-worker] sqlite slow operation', {
+            database: path.basename(this.databaseName), job: job.id, role, state,
+            ...describeOperation(job.message), waitMs: job.waitMs, executionMs,
+            pendingWrites: this.size === 1 ? this.queue.filter(item => !item.read).length : this.writeQueue.length
+        });
+    }
+
     _dispatch(worker, job) {
         if (job.queuedAt !== undefined) {
-            const now = performance.now();
-            const waitMs = Math.round(now - job.queuedAt);
-            if (waitMs >= WRITE_WAIT_WARN_MS && now - this.lastQueueLog >= WRITE_WAIT_LOG_INTERVAL_MS) {
-                this.lastQueueLog = now;
+            job.startedAt = performance.now();
+            job.waitMs = Math.round(job.startedAt - job.queuedAt);
+            if (!job.read && job.waitMs >= WRITE_WAIT_WARN_MS && job.startedAt - this.lastQueueLog >= LOG_INTERVAL_MS) {
+                this.lastQueueLog = job.startedAt;
                 console.warn('[pool-worker] sqlite write queue', {
-                    database: path.basename(this.databaseName), operation: job.message.type,
-                    waitMs, pending: this.writeQueue.length
+                    database: path.basename(this.databaseName), job: job.id, ...describeOperation(job.message),
+                    waitMs: job.waitMs, pending: this.writeQueue.length
                 });
             }
         }
@@ -204,6 +250,7 @@ export class Pool {
         const results = await Promise.allSettled(this.workerList.map(worker => this._sendJobToWorker(worker, message)));
         const failure = results.find(result => result.status === 'rejected');
         if (message.type === 'close') {
+            clearInterval(this.slowTimer);
             this.workerList = [];
         }
         else if (!failure) {
@@ -221,6 +268,7 @@ export class Pool {
     }
 
     _fail(error) {
+        clearInterval(this.slowTimer);
         this.failure = error;
         this.closed = true;
         for (const job of new Set([...this.queue, ...this.writeQueue])) {
@@ -239,6 +287,7 @@ export class Pool {
         worker
             .on('message', result => {
                 const job = worker.job;
+                this._logSlowOperation(worker, result.err ? 'failed' : 'completed');
                 worker.job = null;
                 if (result.err) {
                     job.reject(result.err);
@@ -252,6 +301,7 @@ export class Pool {
                 error = err;
             })
             .on('exit', code => {
+                this._logSlowOperation(worker, 'aborted');
                 worker.job?.reject(error || new Error(`SQLite worker exited with code ${code}`));
                 if (this.workerList[index] !== worker || worker.closing) {
                     return;

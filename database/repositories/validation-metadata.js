@@ -14,6 +14,35 @@ const parts = [
 
 const fields = parts.map(([, columns]) => columns.split(', '));
 
+// For a single ancestor, each child relation can use its transaction index
+// directly. Keep each projection separate so a multi-input payment produces
+// one copy of each row. Missing headers don't require reading any children.
+const inputFields = fields[1].concat('transaction_id', 'shard_id', 'double_spend_date', 'is_double_spend', 'status', 'create_date');
+const outputFields = fields[2].concat('transaction_id', 'shard_id', 'stable_date', 'is_stable', 'spent_date', 'is_spent',
+    'double_spend_date', 'is_double_spend', 'status', 'create_date');
+const signerFields = fields[3].concat('transaction_id', 'shard_id', 'status', 'create_date');
+
+function objectFields(columns) {
+    return columns.map(column => `'${column}', \`${column}\``).join(', ');
+}
+
+export function singleValidationQuery(header, aggregate, addressTable) {
+    const key = addressTable ? `, 'key_public', (SELECT a.\`value\` FROM ${addressTable} a
+                 WHERE a.address_base = transaction_signature.address_base AND a.address_attribute_type_id = ? AND a.status <> 3)` : '';
+    return `SELECT ${header},
+        (SELECT ${aggregate}(JSON_OBJECT(${objectFields(inputFields)}))
+         FROM transaction_input WHERE transaction_id = t.transaction_id) AS transaction_input_list,
+        (SELECT ${aggregate}(JSON_OBJECT(${objectFields(outputFields)}))
+         FROM transaction_output WHERE transaction_id = t.transaction_id) AS transaction_output_list,
+        (SELECT ${aggregate}(JSON_OBJECT(${objectFields(signerFields)}${key}))
+         FROM transaction_signature WHERE transaction_id = t.transaction_id) AS transaction_signature_list,
+        (SELECT ${aggregate}(transaction_id_parent)
+         FROM transaction_parent WHERE transaction_id_child = t.transaction_id) AS transaction_parent_list,
+        (SELECT ${aggregate}(JSON_ARRAY(${parts[5][1]}))
+         FROM transaction_output_attribute WHERE transaction_id = t.transaction_id) AS attributes
+        FROM \`transaction\` t WHERE t.transaction_id = ?`;
+}
+
 function key(index, values) {
     return index + JSON.stringify(values);
 }

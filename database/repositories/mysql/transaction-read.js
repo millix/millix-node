@@ -7,6 +7,7 @@ import console from '../../../core/console';
 import ntp from '../../../core/ntp';
 import cache from '../../../core/cache';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
+import {singleValidationQuery} from '../validation-metadata';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
 // (utf8mb4_0900_bin) would not, so the address filters name one that does
@@ -602,6 +603,10 @@ export default Base => class TransactionReadMysql extends Base {
     // Omit MySQL's row_cursor just as the individual reads do.
     _validationColumns() {
         return {transaction: TRANSACTION_LIST, input: INPUT_COLUMNS.join(', '), output: OUTPUT_COLUMNS.join(', ')};
+    }
+
+    _singleValidationQuery(addressTable) {
+        return singleValidationQuery(TRANSACTION_LIST, 'JSON_ARRAYAGG', addressTable);
     }
 
     // Probe transaction_input_spent_output with each exact output pair.

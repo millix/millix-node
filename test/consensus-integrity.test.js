@@ -234,7 +234,7 @@ for (const overspend of [false, true]) {
 
 test('a failed local read is an uncached error and the next request can succeed', {timeout: 30000}, async t => {
     const {main, id, request, assertNoInvalidation} = await setup(t);
-    t.mock.method(main, 'getTransactionOutputs').mock.mockImplementationOnce(async () => {
+    t.mock.method(main, '_allRows').mock.mockImplementationOnce(async () => {
         throw new Error('failed local read');
     });
     const response = await request();

@@ -6,6 +6,7 @@ import path from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {promisify} from 'node:util';
 import {Pool} from '../database/pool/pool';
+import {describeOperation} from '../database/pool/sqlite-operation';
 
 async function openPool(t, size) {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'millix-pool-'));
@@ -63,8 +64,88 @@ test('one writer runs transactions, scripts and RETURNING statements in order wh
     assert.deepEqual((await all(rows)).map(row => row.value), [1, 2, 3, 4, 5, 6, 7]);
     assert.equal(warn.mock.callCount(), 1);
     assert.deepEqual(warn.mock.calls[0].arguments, ['[pool-worker] sqlite write queue', {
-        database: 'test.sqlite', operation: 'run', waitMs: 400, pending: 3
+        database: 'test.sqlite', job: 2, operation: 'run', statement: 'INSERT', waitMs: 400, pending: 3
     }]);
+});
+
+test('a slow read on the writer reports progress separately from queue time for the next script', {timeout: 15000}, async t => {
+    t.mock.timers.enable({apis: ['setInterval']});
+    const {pool, all, exec, close} = await openPool(t, 1);
+    await exec('CREATE TABLE transaction_output(transaction_id TEXT)');
+    const writer = pool.workerList[0];
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const warn = t.mock.method(console, 'warn', () => {});
+    let release;
+    const post = writer.postMessage.bind(writer);
+    t.mock.method(writer, 'postMessage').mock.mockImplementationOnce(message => {
+        release = () => post(message);
+    });
+    const query = all("SELECT 'sensitive literal' FROM transaction_output WHERE transaction_id = ?", ['private ID']);
+    const script = exec('CREATE TEMPORARY TABLE transaction_unspent AS SELECT 1; DROP TABLE transaction_unspent');
+    try {
+        now = 1000;
+        t.mock.timers.tick(1000);
+        assert.deepEqual(warn.mock.calls[0].arguments, ['[pool-worker] sqlite slow operation', {
+            database: 'test.sqlite', job: 2, role: 'writer', state: 'running', operation: 'all',
+            statement: 'SELECT', table: 'transaction_output', waitMs: 0, executionMs: 1000, pendingWrites: 1
+        }]);
+        now = 10000;
+        t.mock.timers.tick(9000);
+        assert.equal(warn.mock.callCount(), 1);
+        now = 31000;
+        t.mock.timers.tick(21000);
+        assert.equal(warn.mock.callCount(), 2);
+        assert.equal(warn.mock.calls[1].arguments[1].executionMs, 31000);
+    }
+    finally {
+        now = 81020;
+        release();
+    }
+    assert.deepEqual(await query, []);
+    await script;
+    assert.equal(warn.mock.callCount(), 4);
+    assert.deepEqual(warn.mock.calls[2].arguments[1], {
+        ...warn.mock.calls[0].arguments[1], state: 'completed', executionMs: 81020
+    });
+    assert.deepEqual(warn.mock.calls[3].arguments, ['[pool-worker] sqlite write queue', {
+        database: 'test.sqlite', job: 3, operation: 'exec', statement: 'CREATE', table: 'transaction_unspent',
+        maintenance: 'checkup', waitMs: 81020, pending: 0
+    }]);
+    const stop = t.mock.method(global, 'clearInterval');
+    await close();
+    assert.ok(stop.mock.calls.some(call => call.arguments[0] === pool.slowTimer));
+});
+
+test('a burst of slow readers cannot suppress a slow writer failure or expose bindings', {timeout: 15000}, async t => {
+    t.mock.timers.enable({apis: ['setInterval']});
+    const {pool, all} = await openPool(t, 3);
+    const warn = t.mock.method(console, 'warn', () => {});
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const queries = Promise.all([all(rows), all(rows)]);
+    const failed = assert.rejects(pool.runTransaction([insert('private-value'), insert('private-value')]), /UNIQUE/);
+    now = 1600;
+    await Promise.all([queries, failed]);
+    assert.equal(warn.mock.callCount(), 2);
+    const logs = warn.mock.calls.map(call => call.arguments[1]);
+    assert.equal(logs.find(log => log.role === 'reader').state, 'completed');
+    assert.deepEqual(logs.find(log => log.role === 'writer'), {
+        database: 'test.sqlite', job: 3, role: 'writer', state: 'failed', operation: 'transaction',
+        statement: 'INSERT', statements: 2, waitMs: 0, executionMs: 1600, pendingWrites: 0
+    });
+    assert.deepEqual(await all(rows), []);
+});
+
+test('slow job descriptions use only known SQL labels, never free-form identifiers or values', () => {
+    const describe = sql => describeOperation({type: 'exec', data: {sql}});
+    assert.equal(describe('PRAGMA wal_checkpoint(TRUNCATE)').maintenance, 'wal_checkpoint');
+    assert.equal(describe('DROP TABLE IF EXISTS transaction_expired; ...').maintenance, 'expireTransactionsOnShard');
+    assert.equal(describe('DROP TABLE IF EXISTS transaction_input_chain; ...').maintenance, 'setPathAsStableFrom');
+    assert.equal(describe("UPDATE 'transaction' AS t SET is_stable = 1 WHERE transaction_id = 'private'").maintenance,
+        'updateTransactionAsStable');
+    assert.deepEqual(describe('DELETE FROM private_table WHERE id = "private"'), {operation: 'exec', statement: 'DELETE'});
+    assert.deepEqual(describe('private text'), {operation: 'exec', statement: 'other'});
 });
 
 test('a failed transaction rolls back before the next write, and idle writers can read', {timeout: 15000}, async t => {

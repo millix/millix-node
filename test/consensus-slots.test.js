@@ -734,3 +734,207 @@ test('failed not-found notification settles the round and releases its state', {
     assert.ok(log.mock.calls.some(({arguments: args}) => args[2] === notificationError));
     assertSlots(consensus, 0, 0);
 });
+
+test('outgoing rounds reserve a validator until its reply, including the admission wait', async t => {
+    const {consensus, reads, requests} = setupValidators(t, ['only']);
+    const first = consensus.doValidateTransaction();
+    await select(reads[0], 'first');
+    const second = consensus.doValidateTransaction();
+    await select(reads[1], 'second');
+    assert.equal(requests.length, 1);
+    const other = consensus._consensusRoundState.second;
+    requests[0].resolve({type: 'validation_start'});
+    await flush();
+    other.requestPeerValidation();
+    assert.equal(requests.length, 1);
+    assert.equal(other.roundStats.declined, 0);
+
+    consensus.processTransactionValidationResponse({transaction_id: 'first', valid: true}, requests[0].ws);
+    other.requestPeerValidation();
+    assert.deepEqual(requests.map(request => request.transactionID), ['first', 'second']);
+    assert.equal(requests[1].ws.nodeID, 'only');
+    consensus.clearState();
+    await Promise.all([first, second]);
+});
+
+test('outgoing progress distinguishes votes, admissions, pending acknowledgments and declines every 30 seconds', async t => {
+    const {consensus, reads, requests, log} = setupValidators(t, ['one', 'two', 'three', 'four']);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'payment');
+    const round = consensus._consensusRoundState.payment;
+    const progress = () => log.mock.calls
+        .filter(call => call.arguments[0] === '[wallet-transaction-consensus-status] consensus progress')
+        .map(call => JSON.parse(call.arguments[2]));
+    // Traffic just before the deadline must not postpone progress reporting.
+    now += 29999;
+    requests[0].resolve({type: 'validation_start'});
+    await flush();
+    requests[1].resolve({type: 'node_not_available', reason: 'capacity'});
+    await flush();
+    requests[2].resolve({type: 'validation_start'});
+    await flush();
+    consensus.processTransactionValidationResponse({transaction_id: 'payment', valid: true}, requests[0].ws);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(progress().length, 0);
+    now++;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(progress().length, 1);
+    const [report] = progress();
+    assert.equal(report.elapsedMs, 30000);
+    assert.equal(report.round, 0);
+    assert.equal(report.votes, 1);
+    assert.equal(report.required, config.CONSENSUS_ROUND_NODE_COUNT);
+    assert.equal(report.accepted, 2);
+    assert.equal(report.declineReasons.capacity, 1);
+    assert.equal(report.declined, 1);
+    assert.equal(report.pending, 2);
+    assert.equal(report.validating, 1);
+    assert.equal(report.awaitingAck, 1);
+    assert.equal(report.activeSlots, 1);
+    now += 30000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(progress()[1].elapsedMs, 60000);
+
+    consensus._nextConsensusRound('payment');
+    assert.equal(round.consensus_round_count, 1);
+    now += 30000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(progress().length, 3);
+    assert.equal(progress()[2].elapsedMs, 30000);
+    assert.equal(progress()[2].round, 1);
+    assert.equal(progress()[2].votes, 0);
+    consensus.clearState();
+    await validation;
+});
+
+async function fullWallet(t) {
+    const fixture = setupValidators(t, ['one', 'two']);
+    const {consensus, reads} = fixture;
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = consensus.doValidateTransaction();
+    await select(reads[0], 'first');
+    const second = consensus.doValidateTransaction();
+    await select(reads[1], 'second');
+    const round = consensus._consensusRoundState.first;
+    // A long-running first round has just requested another validator.
+    round.roundStartedAt -= 2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    assertSlots(consensus, 2, 0);
+    t.after(async () => {
+        consensus.clearState();
+        await Promise.all([first, second]);
+    });
+    return {...fixture, first, round, advance: ms => now += ms};
+}
+
+test('a queued payment can take one stalled slot after outstanding validators get their full time', async t => {
+    const {consensus, first, round, reads, requests, log, advance, timers} = await fullWallet(t);
+    const probe = consensus.doValidateTransaction();
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 3);
+    await select(reads[2], 'waiting');
+    await probe;
+    assert.equal(round.yieldTo, 'waiting');
+    assertSlots(consensus, 2, 0);
+    advance(1000);
+    requests[0].resolve({type: 'validation_start'});
+    await flush();
+    advance(config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assertSlots(consensus, 2, 0);
+    assert.equal(round.active, true);
+    assert.equal(requests.filter(request => request.transactionID === 'first').length, 1);
+    advance(1);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    await first;
+    assertSlots(consensus, 1, 0);
+    assert.equal(consensus._transactionRetryAttempt.first, 1);
+    assert.equal(consensus.getRetryTransactionList().first, Date.now() + 60000);
+    assert.equal(consensus._validationWatchDogState.first, undefined);
+    assert.equal(round.consensus_round_invalid_count, 0);
+    assert.equal(round.consensus_round_double_spend_count, 0);
+    const summary = log.mock.calls.find(call => call.arguments[0].endsWith('] consensus timeout'));
+    assert.equal(JSON.parse(summary.arguments[2]).reason, 'wallet_backlog');
+    assert.equal(JSON.parse(summary.arguments[2]).votes, 0);
+    // The existing round completion path wakes the scheduler immediately.
+    const next = timers.mock.calls.find(call => call.arguments[1] === 0);
+    next.arguments[0]();
+    await select(reads[3], 'waiting');
+    assertSlots(consensus, 2, 0);
+    assert.ok(consensus._consensusRoundState.waiting.active);
+    assert.ok(consensus._consensusRoundState.second.active);
+});
+
+test('a counted vote during a slot handoff resumes the same round and preserves the vote', async t => {
+    const {consensus, reads, round, requests, addValidator} = await fullWallet(t);
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    addValidator('free');
+    round.requestPeerValidation();
+    assert.equal(requests.length, 2);
+    const vote = {transaction_id: 'first', valid: false, cause: 'transaction_double_spend'};
+    consensus.processTransactionValidationResponse(vote, requests[0].ws);
+    assert.equal(round.yieldTo, undefined);
+    assert.equal(round.consensus_round_response[0][requests[0].ws.nodeID].response, vote);
+    assert.equal(requests[2].ws.nodeID, 'free');
+    assert.equal(requests[2].transactionID, 'first');
+    assert.equal(consensus.getRejectedTransactionList().has('first'), false);
+    assertSlots(consensus, 2, 0);
+});
+
+test('the backlog probe requires an eligible payment, never displaces a vote and skips later rounds', async t => {
+    const {consensus, reads, requests, round, advance} = await fullWallet(t);
+    round.roundStartedAt++;
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 2);
+    advance(1);
+    const probe = consensus.doValidateTransaction();
+    reads[2].resolve([]);
+    await probe;
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 3);
+    assert.equal(round.yieldTo, undefined);
+    advance(30000);
+    const next = consensus.doValidateTransaction();
+    consensus.processTransactionValidationResponse({transaction_id: 'first', valid: true}, requests[0].ws);
+    await select(reads[3], 'waiting');
+    await next;
+    assert.equal(round.yieldTo, undefined);
+    assertSlots(consensus, 2, 0);
+    consensus._nextConsensusRound('first');
+    consensus._nextConsensusRound('second');
+    advance(2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 4);
+    assertSlots(consensus, 2, 0);
+});
+
+test('two rounds with no eligible validators can yield to a waiting wallet payment once peers are available', async t => {
+    const {consensus, reads, requests, addValidator} = setupValidators(t, []);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = consensus.doValidateTransaction();
+    await select(reads[0], 'first');
+    const second = consensus.doValidateTransaction();
+    await select(reads[1], 'second');
+    now += 2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 2, 'no rotation while offline');
+    assertSlots(consensus, 2, 0);
+    addValidator('ready');
+    now += 30000;
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    await first;
+    assert.equal(requests.length, 0);
+    assertSlots(consensus, 1, 0);
+    assert.equal(consensus._transactionRetryAttempt.first, 1);
+    assert.equal(consensus._transactionRetryAttempt.second, undefined);
+    consensus.clearState();
+    await second;
+});

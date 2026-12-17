@@ -117,6 +117,7 @@ export default class Shard {
                 if (err) {
                     return reject(err);
                 }
+                this.database.shardZero = 'shard_zero';
                 return resolve();
             });
         });

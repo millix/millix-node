@@ -823,6 +823,7 @@ class Wallet {
             try {
                 const stored = await repository.getTransactionObject(transactionID, {
                     readOnly               : true,
+                    forValidation          : true,
                     onMissingSignatures    : pending => pending ? unavailable = true : incomplete(),
                     onIncompleteTransaction: incomplete,
                     onMalformedTransaction : incomplete,

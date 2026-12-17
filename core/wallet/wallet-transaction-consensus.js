@@ -22,6 +22,7 @@ import ValidationWork from './validation-work';
 const MAX_VALIDATOR_RETRY_WAIT = 60 * 1000;
 const VALIDATOR_REQUEST_WAIT = 15 * 1000;
 const VALIDATOR_RESERVE = 2;
+const ROUND_PROGRESS_INTERVAL = 30 * 1000;
 
 function outputKey(input) {
     return input.output_transaction_id + ':' + input.output_position;
@@ -61,6 +62,8 @@ export class WalletTransactionConsensus {
         };
         this._transactionValidationRejected         = new Set();
         this._validationReservations                = new Set();
+        this._walletBacklogCheck                    = null;
+        this._nextWalletBacklogCheck                = 0;
         this._validatorBackoff                      = new Map();
         this._validationPrepareState                = {
             /*[transaction.transaction_id] : {
@@ -697,16 +700,62 @@ export class WalletTransactionConsensus {
         };
     }
 
-    _logConsensusTimeout(transactionID, consensusData, reason) {
+    _roundStatus(consensusData) {
         const round = consensusData.consensus_round_count;
         const replies = Object.values(consensusData.consensus_round_response[round]);
         const votes = replies.filter(entry => entry.response).length;
-        console.log('[wallet-transaction-consensus-status] consensus timeout', transactionID, JSON.stringify({
-            reason, round, votes, required: config.CONSENSUS_ROUND_NODE_COUNT,
+        return {
+            round, votes, required: config.CONSENSUS_ROUND_NODE_COUNT,
             pending: replies.length - votes,
             registeredPeers: network.registeredClients.length,
             ...this._getRoundStats(consensusData)
+        };
+    }
+
+    _logConsensusTimeout(transactionID, consensusData, reason) {
+        console.log('[wallet-transaction-consensus-status] consensus timeout', transactionID, JSON.stringify({
+            reason, ...this._roundStatus(consensusData)
         }));
+    }
+
+    _logRoundProgress(transactionID, consensusData, now) {
+        // Request traffic moves timestamp. It must not reset either the
+        // progress clock or the round deadline.
+        const {roundStartedAt, lastProgressAt = roundStartedAt} = consensusData;
+        if (!consensusData.active || roundStartedAt === undefined || now - lastProgressAt < ROUND_PROGRESS_INTERVAL) {
+            return;
+        }
+        consensusData.lastProgressAt = now;
+        const status = this._roundStatus(consensusData);
+        const replies = Object.values(consensusData.consensus_round_response[status.round]);
+        const validating = replies.filter(entry => !entry.response && entry.acceptedAt !== undefined).length;
+        console.log('[wallet-transaction-consensus-status] consensus progress', transactionID, JSON.stringify({
+            ...status, elapsedMs: now - roundStartedAt, validating, awaitingAck: status.pending - validating,
+            activeSlots: this.getActiveConsensusRoundCount(), slotLimit: config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX,
+            yielding: !!consensusData.yieldTo
+        }));
+    }
+
+    _excludedValidators(consensusData) {
+        const excluded = new Set(consensusData.consensus_round_node_discard);
+        for (const replies of consensusData.consensus_round_response) {
+            for (const id of Object.keys(replies)) {
+                excluded.add(id);
+            }
+        }
+        // A remote validator admits one request per requesting node. Reserve
+        // it from dispatch through its final response, across our payments.
+        for (const other of Object.values(this._consensusRoundState)) {
+            if (other !== consensusData && other.active) {
+                const replies = other.consensus_round_response[other.consensus_round_count];
+                for (const [id, entry] of Object.entries(replies)) {
+                    if (!entry.response) {
+                        excluded.add(id);
+                    }
+                }
+            }
+        }
+        return excluded;
     }
 
     _isNeedNodesInConsensusRound(consensusData) {
@@ -781,6 +830,7 @@ export class WalletTransactionConsensus {
 
             // A local input status is not a verdict on this payment. Let the
             // peers validate its ancestry independently.
+            consensusData.roundStartedAt = Date.now();
             console.log('[wallet-transaction-consensus-status]', transactionID, ' is ready for consensus round');
             let scheduledRequestPeerValidation = false;
             return new Promise(resolve => {
@@ -795,15 +845,12 @@ export class WalletTransactionConsensus {
                 };
                 const requestPeerValidation = () => {
                     console.log('[wallet-transaction-consensus-validation] requesting peer for validation.');
-                    if (!isCurrentRound() || !consensusData.active || !this._isNeedNodesInConsensusRound(consensusData)) {
+                    if (!isCurrentRound() || !consensusData.active || this._yieldingWalletSlot(transactionID, consensusData) ||
+                        !this._isNeedNodesInConsensusRound(consensusData)) {
                         console.log('[wallet-transaction-consensus-validation] no more peer needed yet.');
                         return;
                     }
-                    let consensusNodeIDList = [...consensusData.consensus_round_node_discard];
-                    for (let i = 0; i < consensusData.consensus_round_count + 1; i++) {
-                        consensusNodeIDList = consensusNodeIDList.concat(_.keys(consensusData.consensus_round_response[i]));
-                    }
-                    const [selectedWS] = this._selectNodesForConsensusRound(1, new Set(consensusNodeIDList), transaction);
+                    const [selectedWS] = this._selectNodesForConsensusRound(1, this._excludedValidators(consensusData), transaction);
                     const stats = this._getRoundStats(consensusData);
 
                     if (!selectedWS) {
@@ -958,8 +1005,11 @@ export class WalletTransactionConsensus {
 
             consensusData.consensus_round_count++;
             consensusData.roundStats = undefined;
+            consensusData.lastProgressAt = undefined;
+            delete consensusData.yieldTo;
             consensusData.consensus_round_response[consensusData.consensus_round_count] = {};
             consensusData.timestamp                                                     = Date.now();
+            consensusData.roundStartedAt = consensusData.timestamp;
             // Only a completed round earns another fixed wait. Startup grace applies once.
             this._validationWatchDogState[transactionID] = {timestamp: consensusData.timestamp};
             consensusData.requestPeerValidation && consensusData.requestPeerValidation();
@@ -1111,6 +1161,12 @@ export class WalletTransactionConsensus {
 
         console.log('[wallet-transaction-consensus-status] consensus status ', counter, 'tx:', transactionID);
         if (responseCount < config.CONSENSUS_ROUND_NODE_COUNT) {
+            if (consensusData.yieldTo) {
+                // A counted vote arrived while we were waiting for the
+                // remaining validators. Preserve it and resume immediately.
+                delete consensusData.yieldTo;
+                consensusData.requestPeerValidation();
+            }
             return;
         }
 
@@ -1555,6 +1611,7 @@ export class WalletTransactionConsensus {
 
             if (consensusData.active && consensusData.requestPeerValidation) {
                 const expired = this._expirePendingRequests(consensusData, now);
+                this._logRoundProgress(transactionID, consensusData, now);
                 if (expired || now - consensusData.timestamp >= VALIDATOR_REQUEST_WAIT) {
                     consensusData.timestamp = now;
                     consensusData.requestPeerValidation();
@@ -1608,11 +1665,11 @@ export class WalletTransactionConsensus {
         return rows;
     }
 
-    async _selectPendingTransaction(reservations) {
+    async _readWalletTransactions(reservations, excluded) {
         const walletKeyIdentifier = wallet.defaultKeyIdentifier;
         const externalKeyIdentifiers = [...config.EXTERNAL_WALLET_KEY_IDENTIFIER];
         const prioritizeLocalWallet = config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET;
-        const readTransactionsForKeys = (addressKeyIdentifiers, excluded) => this._readPendingTransactionShards(async repository => {
+        const readTransactionsForKeys = addressKeyIdentifiers => this._readPendingTransactionShards(async repository => {
             const candidates = [];
             for (const addressKeyIdentifier of addressKeyIdentifiers) {
                 const transactions = await repository.getWalletUnstableTransactions(addressKeyIdentifier, excluded);
@@ -1620,24 +1677,24 @@ export class WalletTransactionConsensus {
             }
             return candidates;
         });
-        const readWalletTransactions = async excluded => {
-            if (!prioritizeLocalWallet) {
-                return readTransactionsForKeys([walletKeyIdentifier, ...externalKeyIdentifiers], excluded);
-            }
+        if (!prioritizeLocalWallet) {
+            return readTransactionsForKeys([walletKeyIdentifier, ...externalKeyIdentifiers]);
+        }
 
-            const localTransactions = await readTransactionsForKeys([walletKeyIdentifier], excluded);
-            if (localTransactions.length > 0 || reservations !== this._validationReservations || externalKeyIdentifiers.length === 0) {
-                return localTransactions;
-            }
+        const localTransactions = await readTransactionsForKeys([walletKeyIdentifier]);
+        if (localTransactions.length > 0 || reservations !== this._validationReservations || externalKeyIdentifiers.length === 0) {
+            return localTransactions;
+        }
+        return readTransactionsForKeys(externalKeyIdentifiers);
+    }
 
-            return readTransactionsForKeys(externalKeyIdentifiers, excluded);
-        };
+    async _selectPendingTransaction(reservations) {
         const oldestTransaction = transactions => _.sortBy(transactions, ['transaction_date', 'transaction_id'])[0];
 
         console.log('[wallet-transaction-consensus-status] get wallet unstable transactions');
         const walletQueryStart = Date.now();
         let excluded = this._getPendingTransactionExclusions();
-        let walletTransactions = await readWalletTransactions(excluded);
+        let walletTransactions = await this._readWalletTransactions(reservations, excluded);
         if (reservations !== this._validationReservations) {
             return;
         }
@@ -1663,7 +1720,7 @@ export class WalletTransactionConsensus {
             }
             if (rejectionCleared) {
                 excluded = this._getPendingTransactionExclusions();
-                walletTransactions = await readWalletTransactions(excluded);
+                walletTransactions = await this._readWalletTransactions(reservations, excluded);
                 if (reservations !== this._validationReservations) {
                     return;
                 }
@@ -1689,6 +1746,80 @@ export class WalletTransactionConsensus {
         return [pendingTransaction, true];
     }
 
+    // When all slots are occupied, give another wallet payment a turn
+    // only after two full validator windows without a single first-round
+    // vote. Probe on the selection task, never block the watchdog on SQL.
+    async _checkWalletBacklog(activeTransactionIDs) {
+        const now = Date.now();
+        if (this._walletBacklogCheck || now < this._nextWalletBacklogCheck ||
+            activeTransactionIDs.length < config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX ||
+            activeTransactionIDs.some(id => this._consensusRoundState[id].yieldTo)) {
+            return;
+        }
+        const stalled = activeTransactionIDs.filter(id => {
+            const round = this._consensusRoundState[id];
+            return round.consensus_round_count === 0 && round.requestPeerValidation &&
+                   now - round.roundStartedAt >= 2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX &&
+                   !Object.values(round.consensus_round_response[0]).some(entry => entry.response);
+        });
+        if (!stalled.length) {
+            return;
+        }
+        const id = _.minBy(stalled, id => this._consensusRoundState[id].roundStartedAt);
+        const round = this._consensusRoundState[id];
+        this._nextWalletBacklogCheck = now + ROUND_PROGRESS_INTERVAL;
+        // A payment may require a newer validator than the next one.
+        // Permit a handoff even if no peer was eligible for this payment,
+        // but don't rotate an offline wallet through its entire backlog.
+        if (!network.registeredClients.length ||
+            (!round.roundStats?.requests && !this._selectNodesForConsensusRound(1).length)) {
+            return;
+        }
+        this._walletBacklogCheck = round;
+        try {
+            const candidates = await this._readWalletTransactions(this._validationReservations, this._getPendingTransactionExclusions());
+            if (this._consensusRoundState[id] !== round || !round.active || round.consensus_round_count !== 0 ||
+                Object.values(round.consensus_round_response[0]).some(entry => entry.response)) {
+                return;
+            }
+            const waiting = _.minBy(candidates, 'transaction_date');
+            if (waiting) {
+                round.yieldTo = waiting.transaction_id;
+                round.requestPeerValidation();
+            }
+        }
+        catch (error) {
+            console.log('[wallet-transaction-consensus-status] wallet backlog check failed', id);
+        }
+        finally {
+            if (this._walletBacklogCheck === round) {
+                this._walletBacklogCheck = null;
+            }
+        }
+    }
+
+    _yieldingWalletSlot(transactionID, round) {
+        if (!round.yieldTo) {
+            return false;
+        }
+        const replies = Object.values(round.consensus_round_response[round.consensus_round_count]);
+        if (round.consensus_round_count !== 0 || replies.some(entry => entry.response) ||
+            this.getActiveConsensusRoundCount() < config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX ||
+            this._getPendingTransactionExclusions().includes(round.yieldTo)) {
+            delete round.yieldTo;
+            return false;
+        }
+        // Stop refilling just this slot. Pending admissions and accepted
+        // validators retain their normal deadlines and can still cast votes.
+        if (replies.length === 0) {
+            this._logConsensusTimeout(transactionID, round, 'wallet_backlog');
+            round.active = false;
+            this._setAside(transactionID, 60 * 1000);
+            round.resolve();
+        }
+        return true;
+    }
+
     async doValidateTransaction() {
         if (wallet.isGeneratingWalletAddresses) {
             console.log('[wallet-transaction-consensus-validation] wait for wallet address generation to finish');
@@ -1705,7 +1836,7 @@ export class WalletTransactionConsensus {
                 activeTransactionIDs,
                 reservations: reservations.size
             });
-            return;
+            return this._checkWalletBacklog(activeTransactionIDs);
         }
 
         const reservation = Symbol();

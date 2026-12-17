@@ -12,6 +12,7 @@ import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import runTransaction from '../pool/run-transaction.cjs';
+import {singleValidationQuery} from './validation-metadata';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
     attributeWindowQuery,
@@ -30,6 +31,15 @@ function hasUnboundSignerSQL(transactionIDColumn) {
 
 function hasOutputAttributes(version) {
     return !['0a0', '0b0', '0a10', '0b10', 'la0l', 'lb0l', 'la1l', 'lb1l'].includes(version);
+}
+
+// SQLite returns JSON text, mysql2 decodes JSON arrays and MySQL's aggregate
+// returns NULL for an empty relation.
+function unpackRows(rows) {
+    if (rows === null) {
+        return [];
+    }
+    return Array.isArray(rows) ? rows : JSON.parse(rows);
 }
 
 export default class Transaction {
@@ -1394,6 +1404,10 @@ export default class Transaction {
 
     getTransactionObject(transactionID, options = {}) {
         if (options.readOnly) {
+            if (options.forValidation) {
+                return this._readValidationObject(transactionID, options)
+                           .catch(error => this._handleTransactionReadError(error, options));
+            }
             return this.getTransactionObjectFromDB(transactionID, options);
         }
         return new Promise(resolve => {
@@ -1482,8 +1496,77 @@ export default class Transaction {
         return {transaction: '*', input: '*', output: '*'};
     }
 
+    _singleValidationQuery(addressTable) {
+        return singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', addressTable);
+    }
+
+    // A chain with one source at each step cannot be loaded as a sibling
+    // batch. Load its full evidence in one statement, without taking a
+    // stability shortcut or using local status flags as a verdict.
+    async _readValidationObject(transactionID, options) {
+        if (typeof transactionID !== 'string') {
+            throw new Error('Invalid validation transaction ID');
+        }
+        const addressTable = this.addressRepository.database === this.database ? 'address_attribute' :
+                             this.database.shardZero && `${this.database.shardZero}.address_attribute`;
+        const keyType = addressTable && this.normalizationRepository.get('key_public');
+        const sql = this._singleValidationQuery(keyType && addressTable);
+        const rows = await this._allRows(sql, keyType ? [keyType, transactionID] : [transactionID]);
+        if (!rows.length) {
+            return this._handleMissingTransactionHeader(transactionID, options);
+        }
+        const [stored] = rows;
+        if (rows.length !== 1 || stored.transaction_id !== transactionID) {
+            throw new Error('Unrequested or duplicate validation transaction');
+        }
+        stored.transaction_date = new Date(stored.transaction_date * 1000);
+        stored.transaction_input_list = unpackRows(stored.transaction_input_list);
+        stored.transaction_output_list = unpackRows(stored.transaction_output_list);
+        stored.transaction_signature_list = unpackRows(stored.transaction_signature_list);
+        stored.transaction_parent_list = unpackRows(stored.transaction_parent_list);
+        if (this._handleMissingSignatures(stored, options)) {
+            return null;
+        }
+        if (keyType) {
+            for (const signer of stored.transaction_signature_list) {
+                signer.address_attribute = {key_public: signer.status === UNBOUND_SIGNER_STATUS ? null : signer.key_public};
+                delete signer.key_public;
+            }
+        }
+        else {
+            await this._attachValidationSignerKeys(stored.transaction_signature_list);
+        }
+        if (hasOutputAttributes(stored.version)) {
+            stored.transaction_output_attribute = {};
+            for (const [typeID, value] of unpackRows(stored.attributes)) {
+                const type = this.normalizationRepository.getType(typeID);
+                try {
+                    stored.transaction_output_attribute[type] = JSON.parse(value);
+                }
+                catch (error) {
+                    if (!(error instanceof SyntaxError) || !options.onMalformedTransaction) {
+                        throw error;
+                    }
+                    options.onMalformedTransaction(error);
+                    return null;
+                }
+            }
+        }
+        delete stored.attributes;
+        if (transactionID !== genesisConfig.genesis_transaction && (!stored.transaction_output_list.length ||
+            !stored.transaction_input_list.length || !stored.transaction_parent_list.length)) {
+            options.onIncompleteTransaction?.();
+            return null;
+        }
+        return stored;
+    }
+
     async _getValidationSignatures(ids) {
         const signatures = await this._allRows(`SELECT * FROM transaction_signature WHERE transaction_id IN (${marks(ids)})`, ids);
+        return this._attachValidationSignerKeys(signatures);
+    }
+
+    async _attachValidationSignerKeys(signatures) {
         // Addresses live on the main database, including for a nonzero shard.
         // Legacy signatures rely on the current key when signer_data is absent.
         const bases = new Set(signatures.filter(row => row.status !== UNBOUND_SIGNER_STATUS).map(row => row.address_base));

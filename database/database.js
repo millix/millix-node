@@ -444,6 +444,7 @@ export class Database {
                           if (updateTables) {
                               const transactionRepository = this.shards[shard.shard_id].getRepository('transaction');
                               transactionRepository.setAddressRepository(this.repositories['address']);
+                              transactionRepository.setNormalizationRepository(this.repositories['normalization']);
                           }
                       });
     }
