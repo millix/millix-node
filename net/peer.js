@@ -24,6 +24,7 @@ class Peer {
         this.pendingTransactionSpendSync       = {};
         this.pendingTransactionOutputSpendSync = {};
         this.pendingTransactionIncludePathSync = {};
+        this.pendingValidationAcks             = new Map();
         this.nodeAttributeCache                = {};
     }
 
@@ -800,9 +801,30 @@ class Peer {
         return message;
     }
 
+    // Admission replies share one event name across all validators of a
+    // transaction. Only the matching connection can settle a pending request.
+    _getValidationAcks(messageID) {
+        let group = this.pendingValidationAcks.get(messageID);
+        if (!group) {
+            const requests = new Set();
+            const findRequest = ws => {
+                for (const request of requests) {
+                    if (ws && ws.nodeID === request.nodeID && ws.connectionID === request.connectionID) {
+                        return request;
+                    }
+                }
+            };
+            const listener = (data, ws) => findRequest(ws)?.finish(null, data);
+            group = {requests, listener, findRequest};
+            this.pendingValidationAcks.set(messageID, group);
+            eventBus.on(messageID, listener);
+        }
+        return group;
+    }
+
     transactionValidationRequest(content, ws) {
         return new Promise((resolve, reject) => {
-            let payload = {
+            const payload = {
                 type: 'transaction_validation_start',
                 content
             };
@@ -810,41 +832,51 @@ class Peer {
             eventBus.emit('node_event_log', payload);
             console.log('[peer] validation request from node ', ws.node);
 
-            let data = JSON.stringify(payload);
-            try {
-                let callbackCalled = false;
-                if (ws.nodeConnectionReady) {
-                    const messageID = 'transaction_validation_response:' + content.transaction_id;
-                    eventBus.removeAllListeners(messageID);
-                    eventBus.once(messageID, function(eventData, eventWS) {
-                        if (eventWS.nodeID !== ws.nodeID || eventWS.connectionID !== ws.connectionID) {
-                            return;
-                        }
-                        if (!callbackCalled) {
-                            console.log('[peer] received validation response for ', eventData.transaction_id, ' from node ', eventWS.node);
-                            callbackCalled = true;
-                            resolve(eventData);
-                        }
-                    });
-                    ws.send(data);
-                    setTimeout(function() {
-                        if (!callbackCalled) {
-                            console.log('[peer] validation response from node ', ws.node, 'timeout');
-                            callbackCalled = true;
-                            reject('node_timeout');
-                        }
-                    }, config.NETWORK_LONG_TIME_WAIT_MAX * 15);
-                }
-                else {
-                    reject('node_connection_not_ready');
-                }
-            }
-            catch (e) {
-                console.log('[WARN]: try to send data over a closed connection.');
-                ws && ws.close();
-                reject('node_connection_closed');
+            if (!ws.nodeConnectionReady) {
+                return reject('node_connection_not_ready');
             }
 
+            const data = JSON.stringify(payload);
+            const messageID = 'transaction_validation_response:' + content.transaction_id;
+            const {requests, listener, findRequest} = this._getValidationAcks(messageID);
+            let timeout;
+            const finish = (error, reply) => {
+                if (!requests.delete(request)) {
+                    return;
+                }
+                clearTimeout(timeout);
+                if (requests.size === 0) {
+                    eventBus.removeListener(messageID, listener);
+                    this.pendingValidationAcks.delete(messageID);
+                }
+                if (error) {
+                    console.log('[peer] validation request failed for', content.transaction_id, 'on node', ws.node, error);
+                    reject(error);
+                    if (error === 'node_connection_closed') {
+                        ws.close();
+                    }
+                    return;
+                }
+                console.log('[peer] received validation response for ', content.transaction_id, ' from node ', ws.node);
+                resolve(reply);
+            };
+            // Retries on this connection have no separate wire ID. Keep
+            // only the current attempt eligible for the acknowledgment.
+            const previous = findRequest(ws);
+            const request = {nodeID: ws.nodeID, connectionID: ws.connectionID, finish};
+            requests.add(request);
+            previous?.finish('node_request_superseded');
+            timeout = setTimeout(() => finish('node_timeout'), config.NETWORK_LONG_TIME_WAIT_MAX * 15);
+            try {
+                ws.send(data, error => {
+                    if (error) {
+                        finish('node_connection_closed');
+                    }
+                });
+            }
+            catch {
+                finish('node_connection_closed');
+            }
         });
     }
 
