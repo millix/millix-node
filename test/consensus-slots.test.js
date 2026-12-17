@@ -284,13 +284,53 @@ function setupPeerConsensus(t, inputs = []) {
     t.mock.method(consensus, '_selectNodesForConsensusRound', () => [socket]);
     const timers = t.mock.method(global, 'setTimeout', () => {});
     const requests = [];
-    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id}) => {
+    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id}, ws) => {
         const request = deferred();
-        requests.push({...request, transactionID: transaction_id});
+        requests.push({...request, transactionID: transaction_id, ws});
         return request.promise;
     });
     return {...fixture, timers, requests};
 }
+
+test('watchdog status distinguishes discarded replies from pending votes and declined requests', {timeout: 5000}, async t => {
+    const {consensus, reads, requests, log} = setupPeerConsensus(t);
+    consensus._selectNodesForConsensusRound.mock.restore();
+    const registry = network._nodeRegistry;
+    t.after(() => network._nodeRegistry = registry);
+    network._nodeRegistry = {};
+    for (const nodeID of ['a', 'b', 'c', 'd', 'e', 'f']) {
+        network._nodeRegistry[nodeID] = [{nodeID, nodeConnectionReady: true, features: {version: config.NODE_MILLIX_VERSION}}];
+    }
+
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'payment');
+    for (let i = 0; i < 6; i++) {
+        requests[i].resolve({type: i === 2 ? 'node_not_available' : 'validation_start'});
+        await flush();
+    }
+    const payment = {transaction_id: 'payment'};
+    consensus.processTransactionValidationResponse({...payment, valid: true}, requests[0].ws);
+    consensus.processTransactionValidationResponse({...payment, valid: false, cause: 'peer_error'}, requests[1].ws);
+    consensus.processTransactionValidationResponse({...payment, valid: false, cause: 'transaction_validation_max_depth'}, requests[3].ws);
+    consensus.processTransactionValidationResponse({...payment, valid: false, cause: 'transaction_not_found', transaction_id_fail: 'input'}, requests[4].ws);
+    consensus._validationWatchDogState.payment = {timestamp: Date.now() - config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX};
+    await consensus.doConsensusTransactionValidationWatchDog();
+    await validation;
+
+    const timeouts = log.mock.calls.filter(({arguments: args}) => args[0] === '[wallet-transaction-consensus-status] consensus timeout');
+    assert.equal(timeouts.length, 1);
+    const [, id, summary] = timeouts[0].arguments;
+    assert.equal(id, 'payment');
+    assert.deepEqual(JSON.parse(summary), {
+        reason: 'watchdog', round: 0, votes: 1, required: config.CONSENSUS_ROUND_NODE_COUNT,
+        pending: 1, registeredPeers: 6, requests: 6, accepted: 5, declined: 1,
+        ackTimeouts: 0, requestErrors: 0, peerErrors: 1, depthLimit: 1,
+        otherAbstentions: 0, missingTransaction: 0, discardedMissingInputs: 1,
+        emptyPeerSelections: 4, expiredPending: 0
+    });
+    assert.equal(consensus._transactionRetryAttempt.payment, 1);
+    assertSlots(consensus, 0, 0);
+});
 
 test('a peer request completing after reset only belongs to its original round', {timeout: 5000}, async t => {
     const {consensus, reads, requests} = setupPeerConsensus(t);

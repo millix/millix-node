@@ -26,26 +26,26 @@ function setup(t) {
         {...source, transaction_id: 'competitor', transaction_date: 300},
         {...source, transaction_id: 'target', transaction_date: 200}
     ];
-    const visited = new Set(['target']);
-    const doubleSpent = new Set();
+    const context = consensus._createValidationContext();
+    context.active.add('target');
     const load = t.mock.fn(async id => pairs[id]);
-    const validate = t.mock.fn(async() => {});
     consensus._loadVerifiedTransaction = load;
-    consensus._validateTransaction = validate;
-    const resolve = () => consensus._getValidInputOnDoubleSpend('funding', 'target', inputs, 'node', visited, doubleSpent, 1, 2);
-    return {pairs, inputs, load, validate, resolve, visited, doubleSpent};
+    const validate = t.mock.method(consensus, '_validateSpend', async () => {});
+    const resolve = () => consensus._getValidInputOnDoubleSpend('funding', 'target', inputs, context, 2);
+    return {pairs, inputs, load, validate, resolve, context};
 }
 
 test('spend priority uses the verified date and the verified copy of each spender', async t => {
-    const {pairs, load, validate, resolve, visited, doubleSpent} = setup(t);
+    const {pairs, inputs, load, validate, resolve, context} = setup(t);
     const result = await resolve();
     assert.deepEqual(result, {response_type: 'transaction_valid', data: pairs.competitor.transaction});
     assert.deepEqual(load.mock.calls.map(call => call.arguments[0]), ['competitor', 'target']);
     assert.equal(validate.mock.callCount(), 1);
     assert.deepEqual(validate.mock.calls[0].arguments, [
-        'competitor', 'node', 0, new Set(['target', 'funding']), doubleSpent, 1, 2, pairs.competitor
+        'competitor', context, 3, inputs[2]
     ]);
-    assert.deepEqual(visited, new Set(['target']));
+    assert.equal(context.transactions.get('competitor'), pairs.competitor);
+    assert.deepEqual(context.active, new Set(['target']));
 });
 
 test('equal verified dates use the smaller transaction ID even when a local status says invalid', async t => {
@@ -53,8 +53,7 @@ test('equal verified dates use the smaller transaction ID even when a local stat
     inputs.reverse();
     pairs.competitor.transaction.transaction_date = pairs.target.transaction.transaction_date;
     pairs.competitor.stored.status = 3;
-    validate.mock.mockImplementation(async() => Promise.reject({cause: 'peer_error', transaction_id_fail: 'competitor'}));
-    assert.deepEqual(await resolve(), {response_type: 'peer_error', data: {transaction_id: 'competitor'}});
+    assert.deepEqual(await resolve(), {response_type: 'transaction_valid', data: pairs.competitor.transaction});
     assert.equal(validate.mock.calls[0].arguments[0], 'competitor');
 });
 
@@ -69,7 +68,7 @@ test('a verified competitor that fails validation does not displace the target',
     const {pairs, validate, resolve} = setup(t);
     validate.mock.mockImplementationOnce(async() => Promise.reject({cause: 'transaction_invalid'}));
     assert.deepEqual(await resolve(), {response_type: 'transaction_valid', data: pairs.target.transaction});
-    assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['competitor', 'target']);
+    assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['competitor']);
 });
 
 for (const [name, change] of [
@@ -86,23 +85,33 @@ for (const [name, change] of [
 }
 
 test('a corrupt target copy prevents a double-spend verdict even if a competitor loaded first', async t => {
-    const {pairs, load, validate, resolve, doubleSpent} = setup(t);
+    const {pairs, load, validate, resolve, context} = setup(t);
     load.mock.mockImplementation(async id => id === 'target' ? Promise.reject({cause: 'peer_error', transaction_id_fail: id}) : pairs[id]);
     assert.deepEqual(await resolve(), {response_type: 'peer_error', data: {transaction_id: 'target'}});
     assert.equal(validate.mock.callCount(), 0);
-    assert.equal(doubleSpent.size, 0);
+    assert.equal(context.rejected.size, 0);
 });
 
 test('a missing ancestor during competitor validation is a non-vote', async t => {
-    const {validate, resolve, doubleSpent} = setup(t);
+    const {validate, resolve, context} = setup(t);
     validate.mock.mockImplementationOnce(async() => Promise.reject({cause: 'transaction_not_found', transaction_id_fail: 'ancestor'}));
     assert.deepEqual(await resolve(), {response_type: 'peer_error', data: {transaction_id: 'ancestor'}});
-    assert.equal(doubleSpent.size, 0);
+    assert.equal(context.rejected.size, 0);
 });
 
 test('an unfinished ancestor cannot win through the visited transaction shortcut', async t => {
-    const {visited, validate, resolve} = setup(t);
-    visited.add('competitor');
+    const {context, validate, resolve} = setup(t);
+    validate.mock.restore();
+    context.active.add('competitor');
     assert.deepEqual(await resolve(), {response_type: 'peer_error', data: {transaction_id: 'competitor'}});
-    assert.equal(validate.mock.callCount(), 0);
+    assert.equal(context.rejected.size, 0);
 });
+
+for (const cause of ['consensus_timeout', 'proxy_time_limit_exceed', 'transaction_validation_max_depth']) {
+    test(`an earlier candidate reaching ${cause} preserves the limit without choosing a winner`, async t => {
+        const {validate, resolve, context} = setup(t);
+        validate.mock.mockImplementationOnce(async () => { throw {cause, transaction_id_fail: 'competitor'}; });
+        await assert.rejects(resolve(), {cause, transaction_id_fail: 'competitor'});
+        assert.equal(context.rejected.size, 0);
+    });
+}

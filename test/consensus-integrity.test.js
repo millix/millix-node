@@ -94,23 +94,16 @@ async function setup(t, {overspend = false, wrongSigner = false} = {}) {
     return {main, consensus, openShard, id, sourceID, payment, sender, recipient, update, sync, request, startRound, assertNoInvalidation};
 }
 
-for (const [name, source, sql, changesHash = false] of [
-    ['payment amount', false, 'UPDATE transaction_output SET amount = amount + 1 WHERE transaction_id = ? AND output_position = 0', true],
-    ['payment signature', false, "UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?", true],
-    ['payment signer data', false, "UPDATE transaction_signature SET signer_data = '{' WHERE transaction_id = ?", true],
-    ['payment date', false, 'UPDATE `transaction` SET transaction_date = transaction_date + 3600 WHERE transaction_id = ?', true],
-    ['payment attributes', false, "UPDATE transaction_output_attribute SET `value` = '{' WHERE transaction_id = ?", true],
-    ['missing input', false, 'DELETE FROM transaction_input WHERE transaction_id = ?', true],
-    ['missing funding output', true, 'DELETE FROM transaction_output WHERE transaction_id = ? AND output_position = 0', true],
-    ['stable funding amount', true, 'UPDATE transaction_output SET amount = amount - 1 WHERE transaction_id = ? AND output_position = 0', true],
-    ['stable funding address', true, `UPDATE transaction_output SET address = '${fullAddress(newKey())}' WHERE transaction_id = ? AND output_position = 0`, true],
-    ['payment status', false, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?'],
-    ['payment input status', false, 'UPDATE transaction_input SET status = 3 WHERE transaction_id = ?'],
-    ['payment input double-spend flag', false, 'UPDATE transaction_input SET is_double_spend = 1 WHERE transaction_id = ?'],
-    ['funding status', true, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?'],
-    ['referenced output status', true, 'UPDATE transaction_output SET status = 3 WHERE transaction_id = ? AND output_position = 0'],
-    ['funding double-spend flag', true, 'UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?'],
-    ['payment signer status', false, 'UPDATE transaction_signature SET status = 3 WHERE transaction_id = ?']
+for (const [name, source, sql] of [
+    ['payment amount', false, 'UPDATE transaction_output SET amount = amount + 1 WHERE transaction_id = ? AND output_position = 0'],
+    ['payment signature', false, "UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?"],
+    ['payment signer data', false, "UPDATE transaction_signature SET signer_data = '{' WHERE transaction_id = ?"],
+    ['payment date', false, 'UPDATE `transaction` SET transaction_date = transaction_date + 3600 WHERE transaction_id = ?'],
+    ['payment attributes', false, "UPDATE transaction_output_attribute SET `value` = '{' WHERE transaction_id = ?"],
+    ['missing input', false, 'DELETE FROM transaction_input WHERE transaction_id = ?'],
+    ['missing funding output', true, 'DELETE FROM transaction_output WHERE transaction_id = ? AND output_position = 0'],
+    ['stable funding amount', true, 'UPDATE transaction_output SET amount = amount - 1 WHERE transaction_id = ? AND output_position = 0'],
+    ['stable funding address', true, `UPDATE transaction_output SET address = '${fullAddress(newKey())}' WHERE transaction_id = ? AND output_position = 0`]
 ]) {
     test(`corrupt ${name} cannot invalidate a valid payment or produce a negative vote`, {timeout: 30000}, async t => {
         const {main, consensus, id, sourceID, update, request, startRound, assertNoInvalidation} = await setup(t);
@@ -125,13 +118,42 @@ for (const [name, source, sql, changesHash = false] of [
         assert.equal(cache.getCacheItem('validation', id), null);
         await wallet._transactionIntegrityRecoveries.get(source ? sourceID : id);
         assert.equal(response.transaction_id_fail, source ? sourceID : id);
-        if (changesHash) {
-            assert.ok(wallet.requestTransactionFromNetwork.mock.calls.some(call => call.arguments[0] === response.transaction_id_fail));
-        }
+        assert.ok(wallet.requestTransactionFromNetwork.mock.calls.some(call => call.arguments[0] === response.transaction_id_fail));
         assertNoInvalidation();
         if (source) {
             assert.equal((await main.getTransaction(id)).status, 1);
         }
+    });
+}
+
+for (const [name, source, sql] of [
+    ['payment status', false, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?'],
+    ['payment input status', false, 'UPDATE transaction_input SET status = 3 WHERE transaction_id = ?'],
+    ['payment input double-spend flag', false, 'UPDATE transaction_input SET is_double_spend = 1 WHERE transaction_id = ?'],
+    ['funding status', true, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?'],
+    ['referenced output status', true, 'UPDATE transaction_output SET status = 3 WHERE transaction_id = ? AND output_position = 0'],
+    ['funding double-spend flag', true, 'UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?'],
+    ['payment signer status', false, 'UPDATE transaction_signature SET status = 3 WHERE transaction_id = ?']
+]) {
+    test(`a local ${name} triggers verification using the signed history`, {timeout: 30000}, async t => {
+        const {main, id, sourceID, update, request, startRound, assertNoInvalidation} = await setup(t);
+        await update(sql, source ? sourceID : id);
+        await startRound();
+        const response = await request();
+        assert.equal(response.transaction_id, id);
+        if (source) {
+            // The fixture stops at a stable funding transaction. A disputed
+            // copy has to prove its own input, absent from this ledger.
+            const [input] = await main.getTransactionInputs(sourceID);
+            assert.equal(response.cause, 'peer_error');
+            assert.equal(response.transaction_id_fail, input.output_transaction_id);
+            assert.equal(cache.getCacheItem('validation', id), null);
+            assert.equal((await main.getTransaction(id)).status, 1);
+        }
+        else {
+            assert.equal(response.valid, true);
+        }
+        assertNoInvalidation();
     });
 }
 

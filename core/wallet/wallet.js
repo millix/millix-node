@@ -1826,7 +1826,7 @@ class Wallet {
             }
 
             walletTransactionConsensus.addTransactionToCache(transaction);
-            pipeline = pipeline.then(() => walletTransactionConsensus._validateTransaction(transaction, undefined, 0, new Set(), new Set(), proxyTimeStart, proxyTimeLimit));
+            pipeline = pipeline.then(() => walletTransactionConsensus._validateTransaction(transaction, undefined, {proxyTimeStart, proxyTimeLimit}));
         }
 
         transactionList.forEach(transaction => {

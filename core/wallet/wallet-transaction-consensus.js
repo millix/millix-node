@@ -122,61 +122,92 @@ export class WalletTransactionConsensus {
         console.log('[wallet-transaction-consensus-status] set aside', transactionID, 'try', attempt, 'asked again in', Math.round(wait / 1000), 's');
     }
 
-    async _getValidInputOnDoubleSpend(doubleSpendTransactionID, targetTransactionId, inputs, nodeID, transactionVisitedSet, doubleSpendSet, proxyTimeStart, proxyTimeLimit) {
+    // A refresh can share dozens of inputs with the same competitor. Keep a
+    // single hash-checked copy of each transaction for this request only.
+    _rememberForValidation(pair, context) {
+        const {transaction_id: id, transaction_input_list: inputs} = pair.transaction;
+        context.transactions.set(id, pair);
+        // Even two stable ancestors can compete with one another. Index
+        // signed inputs as we read them, before taking any stability shortcut.
+        for (const input of inputs) {
+            const key = input.output_transaction_id + ':' + input.output_position;
+            const previous = context.spenders.get(key);
+            if (previous && previous !== id) {
+                context.contested.add(previous);
+                context.contested.add(id);
+            }
+            else {
+                context.spenders.set(key, id);
+            }
+        }
+    }
+
+    async _readForValidation(transactionID, context) {
+        if (!context.transactions.has(transactionID)) {
+            const pair = await this._loadVerifiedTransaction(transactionID);
+            this._rememberForValidation(pair, context);
+        }
+        return context.transactions.get(transactionID);
+    }
+
+    async _getValidInputOnDoubleSpend(sourceID, targetID, inputs, context, depth) {
         const unavailable = transactionID => ({response_type: 'peer_error', data: {transaction_id: transactionID}});
-        const target = inputs.find(input => input.transaction_id === targetTransactionId);
-        if (!target || target.output_transaction_id !== doubleSpendTransactionID || target.output_position == null) {
-            return unavailable(targetTransactionId);
+        const target = inputs.find(input => input.transaction_id === targetID);
+        if (!target || target.output_transaction_id !== sourceID || target.output_position == null) {
+            return unavailable(targetID);
         }
 
-        // The spend index can identify candidates, but only their signed contents establish
-        // which output they spend and which transaction has priority.
+        // Index rows only identify candidates. Use the actual signed input
+        // and date to establish membership and priority, including ties.
         const candidates = [];
         for (const transactionID of new Set(inputs.map(input => input.transaction_id))) {
+            this._checkValidationTime(context, depth);
             try {
-                const pair = await this._loadVerifiedTransaction(transactionID);
-                const {transaction} = pair;
+                const {transaction} = await this._readForValidation(transactionID, context);
                 const time = walletUtils.getTransactionDateFromNormalizedObject(transaction).getTime();
                 if (!Number.isFinite(time) || !transaction.transaction_input_list.some(input =>
-                    input.output_transaction_id === doubleSpendTransactionID && input.output_position === target.output_position)) {
+                    input.output_transaction_id === sourceID && input.output_position === target.output_position)) {
                     return unavailable(transactionID);
                 }
-                candidates.push({time, transactionID, pair});
+                candidates.push({time, transactionID, transaction});
             }
             catch (error) {
                 return unavailable(error?.transaction_id_fail || transactionID);
             }
         }
 
-        for (const {transactionID, pair} of _.sortBy(candidates, ['time', 'transactionID'])) {
-            if (doubleSpendSet.has(transactionID)) {
-                if (transactionID === targetTransactionId) {
-                    return unavailable(transactionID);
-                }
+        for (const {transactionID, transaction} of _.sortBy(candidates, ['time', 'transactionID'])) {
+            // Reaching the caller's own position just lets it continue checking
+            // the rest of its inputs. It has not yet proved this transaction.
+            if (transactionID === targetID) {
+                return {response_type: 'transaction_valid', data: transaction};
+            }
+            if (context.rejected.has(transactionID)) {
                 continue;
             }
-            // An ancestor still being checked would pass the recursion guard without validation.
-            if (transactionID !== targetTransactionId && transactionVisitedSet.has(transactionID)) {
-                return unavailable(transactionID);
-            }
-            const visited = new Set(transactionVisitedSet).add(doubleSpendTransactionID);
             try {
-                await this._validateTransaction(transactionID, nodeID, 0, visited, doubleSpendSet, proxyTimeStart, proxyTimeLimit, pair);
-                return {response_type: 'transaction_valid', data: pair.transaction};
+                await this._validateSpend(transactionID, context, depth + 1, target);
+                return {response_type: 'transaction_valid', data: transaction};
             }
             catch (error) {
-                if (error?.cause === 'proxy_time_limit_exceed') {
-                    return {response_type: error.cause, data: {}};
+                if (['proxy_time_limit_exceed', 'consensus_timeout', 'transaction_validation_max_depth'].includes(error?.cause)) {
+                    throw error;
                 }
-                if (transactionID === targetTransactionId || !['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause)) {
+                if (!['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause)) {
                     return unavailable(error?.transaction_id_fail || transactionID);
                 }
-                if (error.cause === 'transaction_double_spend') {
-                    doubleSpendSet.add(transactionID);
+                // A previous branch may have used this spender as a stable
+                // ancestor. Its descendants must also lose that shortcut.
+                const rejected = new Set([transactionID]);
+                for (const id of rejected) {
+                    context.rejected.set(id, error);
+                    for (const child of context.dependents.get(id) || []) {
+                        rejected.add(child);
+                    }
                 }
             }
         }
-        return unavailable(targetTransactionId);
+        return unavailable(targetID);
     }
 
     // A row, a proxy cache entry and an index lookup are all untrusted until
@@ -224,71 +255,108 @@ export class WalletTransactionConsensus {
         throw {cause: 'peer_error', transaction_id_fail: id};
     }
 
-    async _validateTransaction(transaction, nodeID, depth = 0, transactionVisitedSet = new Set(), doubleSpendSet = new Set(), proxyTimeStart = null, proxyTimeLimit = null, verified = null) {
-        const transactionID = typeof transaction === 'object' ? transaction.transaction_id : transaction;
-        if (!verified) {
-            if (typeof transaction === 'object') {
-                const stored = transaction.is_stable !== undefined ? transaction : null;
-                if (stored) {
-                    transaction = walletUtils.normalizeStoredTransaction(database.getRepository('transaction'), stored, transactionID);
-                }
-                if (!transaction || (!stored && !walletUtils.isValidTransactionHash(transaction))) {
-                    throw {cause: 'peer_error', transaction_id_fail: transactionID};
-                }
-                verified = {transaction, stored};
-            }
-            else {
-                verified = await this._loadVerifiedTransaction(transactionID);
-            }
+    _checkValidationTime({nodeID, proxyTimeStart, proxyTimeLimit}, depth) {
+        if (nodeID && (!this._transactionValidationState[nodeID] ||
+            Date.now() - this._transactionValidationState[nodeID].timestamp >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX)) {
+            throw {cause: 'consensus_timeout', depth};
         }
-        transaction = verified.transaction;
-        const {stored} = verified;
+        if (proxyTimeLimit != null && proxyTimeStart != null && Date.now() - proxyTimeStart >= proxyTimeLimit) {
+            throw {cause: 'proxy_time_limit_exceed', depth};
+        }
+    }
+
+    _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit} = {}) {
+        return {
+            nodeID, proxyTimeStart, proxyTimeLimit,
+            transactions: new Map(),
+            active: new Set(),
+            spenders: new Map(),
+            contested: new Set(),
+            validated: new Set(),
+            dependents: new Map(),
+            rejected: new Map()
+        };
+    }
+
+    async _validateTransaction(transaction, nodeID, options) {
+        const context = this._createValidationContext(nodeID, options);
+        const transactionID = typeof transaction === 'object' ? transaction.transaction_id : transaction;
+        if (typeof transaction === 'object') {
+            const stored = transaction.is_stable !== undefined ? transaction : null;
+            if (stored) {
+                transaction = walletUtils.normalizeStoredTransaction(database.getRepository('transaction'), stored, transactionID);
+            }
+            if (!transaction || (!stored && !walletUtils.isValidTransactionHash(transaction))) {
+                throw {cause: 'peer_error', transaction_id_fail: transactionID};
+            }
+            this._rememberForValidation({transaction, stored}, context);
+        }
+        await this._validateSpend(transactionID, context, 0);
+    }
+
+    async _validateSpend(transactionID, context, depth, contestedInput = null) {
+        this._checkValidationTime(context, depth);
+        if (context.active.has(transactionID)) {
+            // A circular dependency cannot supply a proof for itself.
+            throw {cause: 'peer_error', transaction_id_fail: transactionID};
+        }
+        // A proven loser can also appear as a funding transaction in the
+        // same request. Its stored stable flag cannot override that proof.
+        if (context.rejected.has(transactionID)) {
+            throw context.rejected.get(transactionID);
+        }
+        if (context.validated.has(transactionID)) {
+            return;
+        }
+
+        const {transaction, stored} = await this._readForValidation(transactionID, context);
         await this._verifyTransactionPayload(transaction);
         if (transactionID === genesisConfig.genesis_transaction) {
             return;
         }
-
-        // Local flags are outside the hash. They can suspend validation but
-        // cannot establish a protocol violation, even for a stable ancestor.
-        if (walletUtils.hasDisputedTransactionStatus(stored)) {
-            throw {cause: 'peer_error', transaction_id_fail: transactionID};
-        }
-        if (doubleSpendSet.has(transactionID)) {
-            throw {cause: 'transaction_double_spend', transaction_id_fail: transactionID};
-        }
-        if (transactionVisitedSet.has(transactionID)) {
-            return;
-        }
-        const competingSpend = depth === 0 && transactionVisitedSet.size > 0;
-        if (!competingSpend && stored?.is_stable === 1 && stored.transaction_output_list.every(output => output.is_stable === 1)) {
+        // Only undisputed ancestors can use the stability shortcut. Local
+        // invalid and double-spend markers require checking the signed history.
+        const disputed = walletUtils.hasDisputedTransactionStatus(stored);
+        if (depth > 0 && !contestedInput && !context.contested.has(transactionID) && !disputed &&
+            stored?.is_stable === 1 && stored.transaction_output_list.every(output => output.is_stable === 1)) {
             return;
         }
         if (depth >= config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX) {
             throw {cause: 'transaction_validation_max_depth', transaction_id_fail: transactionID};
         }
-        transactionVisitedSet.add(transactionID);
 
+        context.active.add(transactionID);
+        try {
+            await this._validateSpendInputs(transaction, context, depth, contestedInput);
+            context.validated.add(transactionID);
+        }
+        catch (error) {
+            // Abstain when disputed history is incomplete. Full nodes can
+            // fetch the missing ancestor for the next check.
+            if ((disputed || contestedInput) && error?.cause === 'transaction_not_found') {
+                if (context.nodeID && config.MODE_NODE_SYNC_FULL && !context.transactions.has(error.transaction_id_fail)) {
+                    wallet.requestTransactionFromNetwork(error.transaction_id_fail, {priority: 1, dispatch_request: true});
+                }
+                throw {cause: 'peer_error', transaction_id_fail: error.transaction_id_fail};
+            }
+            throw error;
+        }
+        finally {
+            context.active.delete(transactionID);
+        }
+    }
+
+    async _validateSpendInputs(transaction, context, depth, contestedInput) {
+        const transactionID = transaction.transaction_id;
         let inputTotalAmount = 0;
         const sources = new Map();
         const spendReference = input => _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id']);
         for (const input of transaction.transaction_input_list) {
+            this._checkValidationTime(context, depth);
             const sourceID = input.output_transaction_id;
-            if (doubleSpendSet.has(sourceID)) {
-                throw {cause: 'transaction_double_spend', transaction_id_fail: sourceID, transaction_input_double_spend: spendReference(input)};
-            }
-
-            // Use the very same verified snapshot for the output and for the
-            // recursive check. A raw getOutput row has no integrity proof.
-            if (!sources.has(sourceID)) {
-                const pair = await this._loadVerifiedTransaction(sourceID);
-                // A competing spend can end the check before recursion reaches this parent.
-                if (walletUtils.hasDisputedTransactionStatus(pair.stored)) {
-                    throw {cause: 'peer_error', transaction_id_fail: sourceID};
-                }
-                sources.set(sourceID, {input, pair});
-            }
-            const {pair} = sources.get(sourceID);
-            const output = pair.transaction.transaction_output_list.find(item => item.output_position === input.output_position);
+            const {transaction: source} = await this._readForValidation(sourceID, context);
+            sources.set(sourceID, input);
+            const output = source.transaction_output_list.find(item => item.output_position === input.output_position);
             if (!output) {
                 throw {cause: 'transaction_not_found', transaction_id_fail: sourceID};
             }
@@ -298,59 +366,50 @@ export class WalletTransactionConsensus {
             }
             inputTotalAmount += output.amount;
 
-            if (!transactionVisitedSet.has(sourceID)) {
-                // applyShards normally drops failed reads. A partial set of
-                // competitors cannot establish which spend won.
-                let failed = false;
-                const spenders = await database.applyShards(async shardID => {
-                    try {
-                        // Do not filter the candidate index on unsigned status,
-                        // signer or double-spend flags. Verify each candidate.
-                        return await database.getRepository('transaction', shardID).listTransactionInput({
-                            'transaction_input.transaction_id!': transactionID,
-                            output_transaction_id              : sourceID,
-                            output_position                    : input.output_position
-                        });
-                    }
-                    catch (error) {
-                        failed = true;
-                        return [];
-                    }
-                });
-                if (failed) {
-                    throw {cause: 'peer_error', transaction_id_fail: sourceID};
+            // The caller already compared earlier spends of this exact output.
+            // Still verify its source below and check every sibling output.
+            if (contestedInput && sourceID === contestedInput.output_transaction_id && input.output_position === contestedInput.output_position) {
+                continue;
+            }
+
+            // applyShards normally drops failed reads. A partial set of
+            // competitors cannot establish which spend won.
+            let failed = false;
+            const spenders = await database.applyShards(async shardID => {
+                try {
+                    return await database.getRepository('transaction', shardID).listTransactionInput({
+                        'transaction_input.transaction_id!': transactionID,
+                        output_transaction_id              : sourceID,
+                        output_position                    : input.output_position
+                    });
                 }
-                if (spenders.length) {
-                    spenders.push({...input, transaction_id: transactionID});
-                    const {response_type: type, data} = await this._getValidInputOnDoubleSpend(sourceID, transactionID, spenders,
-                        nodeID, transactionVisitedSet, doubleSpendSet, proxyTimeStart, proxyTimeLimit);
-                    if (type !== 'transaction_valid') {
-                        throw {cause: type, transaction_id_fail: data.transaction_id};
-                    }
-                    if (data.transaction_id !== transactionID) {
-                        throw {cause: 'transaction_double_spend', transaction_id_fail: transactionID, transaction_input_double_spend: spendReference(input)};
-                    }
+                catch (error) {
+                    failed = true;
+                    return [];
+                }
+            });
+            if (failed) {
+                throw {cause: 'peer_error', transaction_id_fail: sourceID};
+            }
+            if (spenders.length) {
+                spenders.push({...input, transaction_id: transactionID});
+                const {response_type: type, data} = await this._getValidInputOnDoubleSpend(sourceID, transactionID, spenders, context, depth);
+                if (type !== 'transaction_valid') {
+                    throw {cause: type, transaction_id_fail: data.transaction_id};
+                }
+                if (data.transaction_id !== transactionID) {
+                    throw {cause: 'transaction_double_spend', transaction_id_fail: transactionID, transaction_input_double_spend: spendReference(input)};
                 }
             }
         }
 
-        if (nodeID && (!this._transactionValidationState[nodeID] ||
-            Date.now() - this._transactionValidationState[nodeID].timestamp >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX)) {
-            throw {cause: 'consensus_timeout', depth};
-        }
-        if (proxyTimeLimit != null && proxyTimeStart != null && Date.now() - proxyTimeStart >= proxyTimeLimit) {
-            throw {cause: 'proxy_time_limit_exceed', depth};
-        }
+        this._checkValidationTime(context, depth);
         if (_.sumBy(transaction.transaction_output_list, 'amount') > inputTotalAmount) {
             throw {cause: 'transaction_invalid_amount', transaction_id_fail: transactionID};
         }
-        for (const [sourceID, {input, pair}] of sources) {
-            if (transactionVisitedSet.has(sourceID)) {
-                continue;
-            }
+        for (const [sourceID, input] of sources) {
             try {
-                await this._validateTransaction(sourceID, nodeID, depth + 1, transactionVisitedSet, doubleSpendSet,
-                    proxyTimeStart, proxyTimeLimit, pair);
+                await this._validateSpend(sourceID, context, depth + 1);
             }
             catch (error) {
                 if (error?.cause === 'transaction_double_spend' && !error.transaction_input_double_spend) {
@@ -358,6 +417,18 @@ export class WalletTransactionConsensus {
                 }
                 throw error;
             }
+        }
+
+        // A later input may have disproved an earlier source. Record only
+        // actual funding dependencies, never the competing alternatives.
+        for (const sourceID of sources.keys()) {
+            if (context.rejected.has(sourceID)) {
+                throw context.rejected.get(sourceID);
+            }
+            if (!context.dependents.has(sourceID)) {
+                context.dependents.set(sourceID, new Set());
+            }
+            context.dependents.get(sourceID).add(transactionID);
         }
     }
 
@@ -399,7 +470,6 @@ export class WalletTransactionConsensus {
                         valid         : true,
                         type          : 'validation_response'
                     };
-                    cache.setCacheItem('validation', transactionID, validationResult, 90000);
                     peer.transactionValidationResponse(validationResult, ws, true);
                 }
                 delete this._transactionValidationState[nodeID];
@@ -453,6 +523,29 @@ export class WalletTransactionConsensus {
                    nodeVersion && nodeVersion.compareTo(minSupportedNodeVersion) >= 0 &&
                    (!transaction || escrow.isNodeVersionAccepted(ws, transaction.transaction_input_list, transaction.transaction_output_list));
         }), numberOfNodes);
+    }
+
+    // Keep diagnostic counts separate from votes. Requests may be retried and
+    // a peer can reply without casting a vote, so these are event counts.
+    _getRoundStats(consensusData) {
+        return consensusData.roundStats ??= {
+            requests: 0, accepted: 0, declined: 0, ackTimeouts: 0, requestErrors: 0,
+            peerErrors: 0, depthLimit: 0, otherAbstentions: 0,
+            missingTransaction: 0, discardedMissingInputs: 0,
+            emptyPeerSelections: 0, expiredPending: 0
+        };
+    }
+
+    _logConsensusTimeout(transactionID, consensusData, reason) {
+        const round = consensusData.consensus_round_count;
+        const replies = Object.values(consensusData.consensus_round_response[round]);
+        const votes = replies.filter(entry => entry.response).length;
+        console.log('[wallet-transaction-consensus-status] consensus timeout', transactionID, JSON.stringify({
+            reason, round, votes, required: config.CONSENSUS_ROUND_NODE_COUNT,
+            pending: replies.length - votes,
+            registeredPeers: network.registeredClients.length,
+            ...this._getRoundStats(consensusData)
+        }));
     }
 
     _isNeedNodesInConsensusRound(consensusData) {
@@ -519,8 +612,10 @@ export class WalletTransactionConsensus {
                         consensusNodeIDList = consensusNodeIDList.concat(_.keys(consensusData.consensus_round_response[i]));
                     }
                     const [selectedWS] = this._selectNodesForConsensusRound(1, new Set(consensusNodeIDList), transaction);
+                    const stats = this._getRoundStats(consensusData);
 
                     if (!selectedWS) {
+                        stats.emptyPeerSelections++;
                         console.log('[wallet-transaction-consensus-validation] no node ready for this consensus round');
                         //TODO: trigger peer rotation? check the
                         // best way to do it
@@ -539,7 +634,8 @@ export class WalletTransactionConsensus {
                         response : null,
                         timestamp: Date.now()
                     };
-                    const consensusRoundNumber                                                                     = consensusData.consensus_round_count;
+                    const consensusRoundNumber = consensusData.consensus_round_count;
+                    stats.requests++;
                     peer.transactionValidationRequest({transaction_id: transactionID}, selectedWS)
                         .then(data => {
                             selectedWS.consensusTimeoutCount = 0;
@@ -547,6 +643,7 @@ export class WalletTransactionConsensus {
                                 return;
                             }
                             if (data.type !== 'validation_start') {
+                                stats.declined++;
                                 console.log('[wallet-transaction-consensus-validation] node', selectedWS.node, ' did not accept to validate the transaction', transactionID);
                                 consensusData.consensus_round_node_discard.add(selectedWS.nodeID);
                                 if (consensusData.consensus_round_response[consensusRoundNumber]) {
@@ -556,6 +653,7 @@ export class WalletTransactionConsensus {
                                 setTimeout(() => consensusData.consensus_round_node_discard.delete(selectedWS.nodeID), 5000);
                             }
                             else {
+                                stats.accepted++;
                                 console.log('[wallet-transaction-consensus-validation] node', selectedWS.node, ' accepted to validate the transaction', transactionID);
                             }
                             if (data.type !== 'validation_start' || this._isNeedNodesInConsensusRound(consensusData)) {
@@ -566,9 +664,8 @@ export class WalletTransactionConsensus {
                             if (!isCurrentRound() || !consensusData.active) {
                                 return;
                             }
-                            // remove node from
-                            // consensus round
                             if (e === 'node_connection_closed') {
+                                stats.requestErrors++;
                                 console.log('[wallet-transaction-consensus-validation] disconnecting node', selectedWS.node, ', reason:', e);
                                 network.disconnectWebSocket(selectedWS);
                                 peerRotation.doPeerRotation();
@@ -577,6 +674,7 @@ export class WalletTransactionConsensus {
                                 }
                             }
                             else if (e === 'node_timeout') {
+                                stats.ackTimeouts++;
                                 selectedWS.consensusTimeoutCount += 1;
                                 if (selectedWS.consensusTimeoutCount >= 15) {
                                     console.log('[wallet-transaction-consensus-validation] disconnecting node ', selectedWS.node, 'reason: max timeout reached');
@@ -588,6 +686,7 @@ export class WalletTransactionConsensus {
                                 }
                             }
                             else {
+                                stats.requestErrors++;
                                 console.log('[wallet-transaction-consensus-validation] unhandled error: ', e);
                                 if (consensusData.consensus_round_response[consensusRoundNumber]) {
                                     delete consensusData.consensus_round_response[consensusRoundNumber][selectedWS.nodeID];
@@ -632,18 +731,16 @@ export class WalletTransactionConsensus {
             return;
         }
 
-        // deal with the allocation process
+        // A newly arrived earlier spender can change the result for this
+        // payment or any of its inputs. Only reuse short-lived lookup misses.
         const cachedValidation = cache.getCacheItem('validation', data.transaction_id);
         if (cachedValidation && cachedValidation.transaction_id === data.transaction_id &&
-            (cachedValidation.valid === true || cachedValidation.cause === 'transaction_not_found')) {
+            cachedValidation.valid === false && cachedValidation.cause === 'transaction_not_found') {
             peer.transactionValidationResponse({
                 ...data,
                 type: 'validation_start'
             }, ws);
             peer.transactionValidationResponse(cachedValidation, ws, true);
-            if (cachedValidation.cause !== 'transaction_not_found') {
-                cache.refreshCacheTime('validation', data.transaction_id, 90000);
-            }
             return;
         }
 
@@ -686,6 +783,7 @@ export class WalletTransactionConsensus {
             }
 
             consensusData.consensus_round_count++;
+            consensusData.roundStats = undefined;
             consensusData.consensus_round_response[consensusData.consensus_round_count] = {};
             consensusData.timestamp                                                     = Date.now();
             consensusData.requestPeerValidation && consensusData.requestPeerValidation();
@@ -729,6 +827,16 @@ export class WalletTransactionConsensus {
             'transaction_invalid',
             'transaction_invalid_amount'
         ].includes(data.cause))) {
+            const stats = this._getRoundStats(consensusData);
+            if (data.cause === 'peer_error') {
+                stats.peerErrors++;
+            }
+            else if (data.cause === 'transaction_validation_max_depth') {
+                stats.depthLimit++;
+            }
+            else {
+                stats.otherAbstentions++;
+            }
             delete consensusData.consensus_round_response[consensusData.consensus_round_count][ws.nodeID];
             consensusData.consensus_round_node_discard.add(ws.nodeID);
             consensusData.requestPeerValidation && consensusData.requestPeerValidation();
@@ -767,6 +875,7 @@ export class WalletTransactionConsensus {
             }
             else if (response.cause === 'transaction_not_found') {
                 if (response.transaction_id_fail === response.transaction_id) {
+                    this._getRoundStats(consensusData).missingTransaction++;
                     delete consensusData.consensus_round_response[consensusData.consensus_round_count][ws.nodeID];
                     consensusData.consensus_round_node_discard.add(ws.nodeID);
                     consensusData.requestPeerValidation && consensusData.requestPeerValidation();
@@ -788,6 +897,7 @@ export class WalletTransactionConsensus {
                                       || consensusData.consensus_round_invalid_count > 0
                                       || consensusData.consensus_round_validation_count > 0
                                       || consensusData.consensus_round_double_spend_count > 0)) { // if there is any response that is not not_found we reset the not_found ones
+            this._getRoundStats(consensusData).discardedMissingInputs += notFoundResponseNodeIDList.length;
             notFoundResponseNodeIDList.forEach(nodeID => {
                 delete consensusData.consensus_round_response[consensusData.consensus_round_count][nodeID];
                 consensusData.consensus_round_node_discard.add(nodeID);
@@ -1181,6 +1291,7 @@ export class WalletTransactionConsensus {
 
         if (this._lastTransactionValidatedTimestamp && (Date.now() - this._lastTransactionValidatedTimestamp) >= (config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX * 2)) { // wait at most 2 CONSENSUS_WATCHDOG_WAIT_TIME_MAX without validations before
             for (let [transactionID, consensusData] of Object.entries(this._consensusRoundState)) {
+                this._logConsensusTimeout(transactionID, consensusData, 'network_restart');
                 for (let consensusRoundResponseData of consensusData.consensus_round_response) {
                     for (let [nodeID, consensusNodeResponseData] of Object.entries(consensusRoundResponseData)) {
                         if (!consensusNodeResponseData.response) {
@@ -1201,7 +1312,8 @@ export class WalletTransactionConsensus {
 
         for (let [transactionID, consensusData] of Object.entries(this._consensusRoundState)) {
             if (this._validationWatchDogState[transactionID]) {
-                if ((Date.now() - this._validationWatchDogState[transactionID].timestamp) >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX) { // max life is 1.5min
+                if ((Date.now() - this._validationWatchDogState[transactionID].timestamp) >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX) {
+                    this._logConsensusTimeout(transactionID, consensusData, 'watchdog');
                     console.log('[wallet-transaction-consensus-watchdog] killed by watch dog txid: ', transactionID, ' - consensus round: ', consensusData.consensus_round_count);
                     if (consensusData.is_wallet_transaction) {
                         this._setAside(transactionID, 60 * 1000);
@@ -1225,6 +1337,7 @@ export class WalletTransactionConsensus {
                     const consensusRoundResponseData = consensusData.consensus_round_response[i];
                     for (let [nodeID, consensusNodeResponseData] of Object.entries(consensusRoundResponseData)) {
                         if (!consensusNodeResponseData.response) {
+                            this._getRoundStats(consensusData).expiredPending++;
                             delete consensusRoundResponseData[nodeID];
                         }
                     }
