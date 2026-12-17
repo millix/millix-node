@@ -28,6 +28,10 @@ function hasUnboundSignerSQL(transactionIDColumn) {
     return `EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = ${transactionIDColumn} AND s.status = ${UNBOUND_SIGNER_STATUS})`;
 }
 
+function hasOutputAttributes(version) {
+    return !['0a0', '0b0', '0a10', '0b10', 'la0l', 'lb0l', 'la1l', 'lb1l'].includes(version);
+}
+
 export default class Transaction {
     constructor(database) {
         this.database                = database;
@@ -1232,16 +1236,7 @@ export default class Transaction {
                                               'la0l',
                                               'lb0l'
                                           ].includes(transactionDB.version) ? transactionDB.transaction_date.toISOString() : Math.floor(transactionDB.transaction_date.getTime() / 1000);
-        if (![
-            '0a0',
-            '0b0',
-            '0a10',
-            '0b10',
-            'la0l',
-            'lb0l',
-            'la1l',
-            'lb1l'
-        ].includes(transactionDB.version)) {
+        if (hasOutputAttributes(transactionDB.version)) {
             transaction['node_id_proxy']                = transactionDB.node_id_proxy;
             transaction['transaction_output_attribute'] = transactionDB.transaction_output_attribute;
         }
@@ -1442,16 +1437,7 @@ export default class Transaction {
                                  });
                  })
                  .then(transaction => {
-                     if (![
-                         '0a0',
-                         '0b0',
-                         '0a10',
-                         '0b10',
-                         'la0l',
-                         'lb0l',
-                         'la1l',
-                         'lb1l'
-                     ].includes(transaction.version)) {
+                     if (hasOutputAttributes(transaction.version)) {
                          return cache.getCachedIfPresent(this._getCacheStoreName(), 'transaction_object_output_attribute_' + transactionID, () => this.getTransactionOutputAttributes(transactionID))
                                      .then(outputAttributes => {
                                          transaction['transaction_output_attribute'] = {};
@@ -1492,6 +1478,116 @@ export default class Transaction {
         });
     }
 
+    _validationColumns() {
+        return {transaction: '*', input: '*', output: '*'};
+    }
+
+    async _getValidationSignatures(ids) {
+        const signatures = await this._allRows(`SELECT * FROM transaction_signature WHERE transaction_id IN (${marks(ids)})`, ids);
+        // Addresses live on the main database, including for a nonzero shard.
+        // Legacy signatures rely on the current key when signer_data is absent.
+        const bases = new Set(signatures.filter(row => row.status !== UNBOUND_SIGNER_STATUS).map(row => row.address_base));
+        const keys = new Map();
+        for (const batch of _.chunk([...bases], config.TRANSACTION_INPUT_MAX)) {
+            const type = this.normalizationRepository.get('key_public');
+            if (!type) {
+                throw new Error('Public key attribute type unavailable');
+            }
+            const rows = await this.addressRepository.listAddressAttribute({address_base_in: batch, address_attribute_type_id: type});
+            for (const row of rows) {
+                if (row.status !== UNBOUND_SIGNER_STATUS) {
+                    keys.set(row.address_base, row.value);
+                }
+            }
+        }
+        for (const signer of signatures) {
+            const key = signer.status === UNBOUND_SIGNER_STATUS ? null : keys.get(signer.address_base) ?? null;
+            signer.address_attribute = {key_public: key};
+        }
+        return signatures;
+    }
+
+    // Load the same stored evidence as getTransactionObject(id, {readOnly: true}).
+    // One query per relation avoids a cartesian product of inputs, outputs and
+    // signatures. A query failure rejects the batch. A damaged row affects only
+    // its own ID, so another shard can still provide that transaction.
+    async getTransactionObjectsForValidation(transactionIDs) {
+        const result = new Map();
+        const columns = this._validationColumns();
+        for (const batch of _.chunk([...new Set(transactionIDs)], config.TRANSACTION_INPUT_MAX)) {
+            if (batch.some(id => typeof id !== 'string')) {
+                throw new Error('Invalid validation transaction ID');
+            }
+            const headers = await this._allRows(`SELECT ${columns.transaction} FROM \`transaction\` WHERE transaction_id IN (${marks(batch)})`, batch);
+            const found = new Map(headers.map(row => [row.transaction_id, row]));
+            const ids = batch.filter(id => found.has(id));
+            if (ids.length !== headers.length) {
+                throw new Error('Unrequested or duplicate validation transaction');
+            }
+            for (const id of batch) {
+                if (!found.has(id) && this._missingSignatureRecoveries.has(id)) {
+                    result.set(id, {error: 'unavailable'});
+                }
+            }
+            if (!found.size) {
+                continue;
+            }
+            const attributed = [];
+            for (const stored of headers) {
+                stored.transaction_date = new Date(stored.transaction_date * 1000);
+                stored.transaction_input_list = [];
+                stored.transaction_output_list = [];
+                stored.transaction_signature_list = [];
+                stored.transaction_parent_list = [];
+                if (hasOutputAttributes(stored.version)) {
+                    stored.transaction_output_attribute = {};
+                    attributed.push(stored.transaction_id);
+                }
+            }
+            const [inputs, outputs, signatures, parents, attributes] = await Promise.all([
+                this._allRows(`SELECT ${columns.input} FROM transaction_input WHERE transaction_id IN (${marks(ids)})`, ids),
+                this._allRows(`SELECT ${columns.output} FROM transaction_output WHERE transaction_id IN (${marks(ids)})`, ids),
+                this._getValidationSignatures(ids),
+                this.listTransactionParentOf(ids, 'parent'),
+                attributed.length ? this._allRows(`SELECT transaction_id, attribute_type_id, value FROM transaction_output_attribute WHERE transaction_id IN (${marks(attributed)})`, attributed) : []
+            ]);
+            for (const row of inputs) {
+                found.get(row.transaction_id).transaction_input_list.push(row);
+            }
+            for (const row of outputs) {
+                found.get(row.transaction_id).transaction_output_list.push(row);
+            }
+            for (const row of signatures) {
+                found.get(row.transaction_id).transaction_signature_list.push(row);
+            }
+            for (const row of parents) {
+                found.get(row.transaction_id_child).transaction_parent_list.push(row.transaction_id_parent);
+            }
+            for (const row of attributes) {
+                const type = this.normalizationRepository.getType(row.attribute_type_id);
+                try {
+                    found.get(row.transaction_id).transaction_output_attribute[type] = JSON.parse(row.value);
+                }
+                catch (error) {
+                    if (!(error instanceof SyntaxError)) {
+                        throw error;
+                    }
+                    result.set(row.transaction_id, {error: 'damaged'});
+                }
+            }
+            for (const [id, stored] of found) {
+                if (id !== genesisConfig.genesis_transaction && (!stored.transaction_signature_list.length ||
+                    !stored.transaction_input_list.length || !stored.transaction_output_list.length || !stored.transaction_parent_list.length)) {
+                    result.set(id, {error: 'damaged'});
+                }
+                else if (!result.has(id)) {
+                    result.set(id, {stored});
+                }
+            }
+        }
+        return result;
+    }
+
     getTransactionObjectFromDB(transactionID, options = {}) {
         return this.getTransaction(transactionID)
                    .then(transaction => {
@@ -1524,16 +1620,7 @@ export default class Transaction {
                                   });
                    })
                    .then(transaction => {
-                       if (![
-                           '0a0',
-                           '0b0',
-                           '0a10',
-                           '0b10',
-                           'la0l',
-                           'lb0l',
-                           'la1l',
-                           'lb1l'
-                       ].includes(transaction.version)) {
+                       if (hasOutputAttributes(transaction.version)) {
                            return this.getTransactionOutputAttributes(transactionID)
                                       .then(outputAttributes => {
                                           transaction['transaction_output_attribute'] = {};

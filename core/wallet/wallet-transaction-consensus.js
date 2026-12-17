@@ -27,6 +27,10 @@ function outputKey(input) {
     return input.output_transaction_id + ':' + input.output_position;
 }
 
+function provesInvalidSpend(error) {
+    return ['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause);
+}
+
 export class WalletTransactionConsensus {
     clearState() {
         for (const consensusData of Object.values(this._consensusRoundState || {})) {
@@ -154,10 +158,46 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _readForValidation(transactionID, context) {
+    async _prefetchForValidation(transactionID, context, siblings) {
+        const {work, prefetched, transactions} = context;
+        const ids = [transactionID];
+        // Keep proxy objects on their existing independent integrity path.
+        const proxy = this._transactionObjectCache?.[transactionID];
+        if (!proxy && siblings) {
+            for (const id of siblings) {
+                if (ids.length >= config.TRANSACTION_INPUT_MAX) {
+                    break;
+                }
+                if (id !== transactionID && !transactions.has(id) && !prefetched.has(id) && !this._transactionObjectCache?.[id]) {
+                    ids.push(id);
+                }
+            }
+        }
+        const results = await work.measure('read', () => work.read(ids, async (batch, bodies) => {
+            // Waiting for another request's pending read may use up our slot.
+            this._checkValidationTime(context, 0);
+            if (batch.length === 1 && (proxy || !bodies.has(transactionID))) {
+                return new Map([[transactionID, await this._loadVerifiedTransaction(transactionID)]]);
+            }
+            return wallet.readVerifiedTransactions(batch, bodies);
+        }));
+        for (const [id, pair] of results) {
+            prefetched.set(id, pair);
+        }
+    }
+
+    async _readForValidation(transactionID, context, siblings) {
         if (!context.transactions.has(transactionID)) {
-            const {work} = context;
-            const pair = await work.measure('read', () => work.read(transactionID, () => this._loadVerifiedTransaction(transactionID)));
+            if (!context.prefetched.has(transactionID)) {
+                await this._prefetchForValidation(transactionID, context, siblings);
+            }
+            // A prefetched failure matters only when we reach that input.
+            // Index signed inputs in exactly the original traversal order.
+            const pair = context.prefetched.get(transactionID);
+            context.prefetched.delete(transactionID);
+            if (pair.error) {
+                throw pair.error;
+            }
             // Payload verification replaces the sorted lists on its transaction.
             // Keep those assignments local even if a concurrent read was shared.
             this._rememberForValidation(context.validationSlot ? {...pair, transaction: {...pair.transaction}} : pair, context);
@@ -175,13 +215,15 @@ export class WalletTransactionConsensus {
         // Index rows only identify candidates. Use the actual signed input
         // and date to establish membership and priority, including ties.
         const candidates = [];
-        for (const transactionID of new Set(inputs.map(input => input.transaction_id))) {
+        const competitors = new Set(inputs.map(input => input.transaction_id));
+        competitors.delete(targetID);
+        for (const transactionID of [...competitors, targetID]) {
             this._checkValidationTime(context, depth);
             if (transactionID !== targetID) {
                 context.work.competitors.add(transactionID);
             }
             try {
-                const {transaction} = await this._readForValidation(transactionID, context);
+                const {transaction} = await this._readForValidation(transactionID, context, competitors);
                 const time = walletUtils.getTransactionDateFromNormalizedObject(transaction).getTime();
                 if (!Number.isFinite(time) || !transaction.transaction_input_list.some(input =>
                     input.output_transaction_id === sourceID && input.output_position === target.output_position)) {
@@ -211,21 +253,28 @@ export class WalletTransactionConsensus {
                 if (['proxy_time_limit_exceed', 'consensus_timeout', 'transaction_validation_max_depth'].includes(error?.cause)) {
                     throw error;
                 }
-                if (!['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause)) {
+                if (!provesInvalidSpend(error)) {
                     return unavailable(error?.transaction_id_fail || transactionID);
-                }
-                // A previous branch may have used this spender as a stable
-                // ancestor. Its descendants must also lose that shortcut.
-                const rejected = new Set([transactionID]);
-                for (const id of rejected) {
-                    context.rejected.set(id, error);
-                    for (const child of context.dependents.get(id) || []) {
-                        rejected.add(child);
-                    }
                 }
             }
         }
         return unavailable(targetID);
+    }
+
+    // Remember each failed link as the walk unwinds. Other contenders may
+    // share that funding chain. A previously accepted child also loses its
+    // proof if we subsequently disprove one of its stable ancestors.
+    _rejectSpend(transactionID, error, context) {
+        const rejected = new Set([transactionID]);
+        for (const id of rejected) {
+            if (context.rejected.has(id)) {
+                continue;
+            }
+            context.rejected.set(id, error);
+            for (const child of context.dependents.get(id) || []) {
+                rejected.add(child);
+            }
+        }
     }
 
     // A row, a proxy cache entry and an index lookup are all untrusted until
@@ -289,11 +338,13 @@ export class WalletTransactionConsensus {
         return {
             nodeID, proxyTimeStart, proxyTimeLimit,
             validationSlot,
-            work: validationSlot?.work || new ValidationWork(),
+            work: validationSlot?.work || new ValidationWork(null, {shareReads: false}),
+            prefetched: new Map(),
             transactions: new Map(),
             active: new Set(),
             spenders: new Map(),
             contested: new Set(),
+            verifiedPayloads: new Set(),
             validated: new Set(),
             dependents: new Map(),
             rejected: new Map()
@@ -326,35 +377,42 @@ export class WalletTransactionConsensus {
         // A proven loser can also appear as a funding transaction in the
         // same request. Its stored stable flag cannot override that proof.
         if (context.rejected.has(transactionID)) {
+            context.work.counts.reusedProofs++;
             throw context.rejected.get(transactionID);
         }
         if (context.validated.has(transactionID)) {
+            context.work.counts.reusedProofs++;
             return;
         }
 
-        const {transaction, stored} = await this._readForValidation(transactionID, context);
+        const {transaction, stored, stable} = await this._readForValidation(transactionID, context);
         this._checkValidationTime(context, depth);
-        await context.work.measure('payload', () => this._verifyTransactionPayload(transaction, context.work));
-        if (transactionID === genesisConfig.genesis_transaction) {
-            return;
-        }
-        // Only undisputed ancestors can use the stability shortcut. Local
-        // invalid and double-spend markers require checking the signed history.
         const disputed = walletUtils.hasDisputedTransactionStatus(stored);
-        if (depth > 0 && !contestedInput && !context.contested.has(transactionID) && !disputed &&
-            stored?.is_stable === 1 && stored.transaction_output_list.every(output => output.is_stable === 1)) {
-            return;
-        }
-        if (depth >= config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX) {
-            throw {cause: 'transaction_validation_max_depth', transaction_id_fail: transactionID};
-        }
-
         context.active.add(transactionID);
         try {
+            if (!context.verifiedPayloads.has(transactionID)) {
+                await context.work.measure('payload', () => this._verifyTransactionPayload(transaction, context.work));
+                context.verifiedPayloads.add(transactionID);
+            }
+            if (transactionID === genesisConfig.genesis_transaction) {
+                return;
+            }
+            // Re-evaluate the shortcut on every visit. Another path may
+            // have exposed a conflict since we verified the signed payload.
+            if (depth > 0 && !contestedInput && !context.contested.has(transactionID) && !disputed &&
+                (stable || (stored?.is_stable === 1 && stored.transaction_output_list.every(output => output.is_stable === 1)))) {
+                return;
+            }
+            if (depth >= config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX) {
+                throw {cause: 'transaction_validation_max_depth', transaction_id_fail: transactionID};
+            }
             await this._validateSpendInputs(transaction, context, depth, contestedInput);
             context.validated.add(transactionID);
         }
         catch (error) {
+            if (provesInvalidSpend(error)) {
+                this._rejectSpend(transactionID, error, context);
+            }
             // Abstain when disputed history is incomplete. Full nodes can
             // fetch the missing ancestor for the next check.
             if ((disputed || contestedInput) && error?.cause === 'transaction_not_found') {
@@ -400,12 +458,13 @@ export class WalletTransactionConsensus {
         let inputTotalAmount = 0;
         let byOutput;
         const sources = new Map();
+        const sourceIDs = new Set(transaction.transaction_input_list.map(input => input.output_transaction_id));
         const spendReference = input => _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id']);
         for (const input of transaction.transaction_input_list) {
             this._checkValidationTime(context, depth);
             context.work.counts.inputs++;
             const sourceID = input.output_transaction_id;
-            const {transaction: source} = await this._readForValidation(sourceID, context);
+            const {transaction: source} = await this._readForValidation(sourceID, context, sourceIDs);
             sources.set(sourceID, input);
             const output = source.transaction_output_list.find(item => item.output_position === input.output_position);
             if (!output) {
@@ -452,7 +511,7 @@ export class WalletTransactionConsensus {
             }
             catch (error) {
                 if (error?.cause === 'transaction_double_spend' && !error.transaction_input_double_spend) {
-                    error.transaction_input_double_spend = spendReference(input);
+                    throw {...error, transaction_input_double_spend: spendReference(input)};
                 }
                 throw error;
             }

@@ -1,15 +1,20 @@
 import {performance} from 'perf_hooks';
+import {validationEvidence} from '../../database/repositories/validation-metadata';
+
+const MAX_SHARED_ROWS = 32768;
 
 // Each validator request has its own timers. Only overlapping requests for the
-// same payment on this node can share reads in progress and signature checks.
+// same payment on this node can share hash-verified bodies and signature checks.
 export default class ValidationWork {
-    constructor(shared) {
-        this.shared = shared || {startedAt: Date.now(), reads: new Map()};
+    constructor(shared, {shareReads = true} = {}) {
+        this.shareReads = shareReads;
+        this.shared = shared || {startedAt: Date.now(), reads: new Map(), bodies: new Map(), rows: 0};
         this.startedAt = performance.now();
         this.durations = {read: 0, lookup: 0, payload: 0};
         this.competitors = new Set();
         this.counts = {
-            reads: 0, sharedReads: 0, lookups: 0, inputs: 0, contestedInputs: 0,
+            reads: 0, sharedReads: 0, joinedReads: 0, readBatches: 0, reusedProofs: 0,
+            lookups: 0, inputs: 0, contestedInputs: 0,
             signatures: 0, sharedSignatures: 0, maxDepth: 0
         };
         this.signatureMs = 0;
@@ -29,21 +34,64 @@ export default class ValidationWork {
         }
     }
 
-    async read(id, load) {
-        const reads = this.shared.reads;
-        const pending = reads.get(id);
-        if (pending) {
-            this.counts.sharedReads++;
-            return pending;
+    async read(ids, load) {
+        const {reads, bodies} = this.shared;
+        if (ids.length > 1) {
+            this.counts.readBatches++;
         }
-        this.counts.reads++;
-        const result = load();
-        reads.set(id, result);
+        this.counts.reads += ids.length;
+        if (!this.shareReads) {
+            return load(ids, bodies);
+        }
+        const waiting = new Set();
+        const owned = [];
+        for (const id of ids) {
+            if (bodies.has(id)) {
+                continue;
+            }
+            if (reads.has(id)) {
+                this.counts.joinedReads++;
+                waiting.add(reads.get(id));
+            }
+            else {
+                owned.push(id);
+            }
+        }
+        // Even when joining an in-flight load, refresh the local flags for
+        // this request. A failed earlier read never becomes a cached miss.
+        if (waiting.size) {
+            await Promise.allSettled(waiting);
+        }
+        const pending = load(ids, bodies);
+        for (const id of owned) {
+            reads.set(id, pending);
+        }
         try {
-            return await result;
+            const results = await pending;
+            for (const [id, pair] of results) {
+                if (pair.reusedBody) {
+                    this.counts.sharedReads++;
+                    this.counts.reads--;
+                    continue;
+                }
+                // Keep only immutable, verified wire data, never a proxy
+                // object, a local status, an index or a validation result.
+                if (pair.stored?.transaction_id === id && this.shared.rows < MAX_SHARED_ROWS && !bodies.has(id)) {
+                    const evidence = validationEvidence(pair.stored);
+                    if (this.shared.rows + evidence.size <= MAX_SHARED_ROWS) {
+                        this.shared.rows += evidence.size;
+                        bodies.set(id, {transaction: pair.transaction, evidence});
+                    }
+                }
+            }
+            return results;
         }
         finally {
-            reads.delete(id);
+            for (const id of owned) {
+                if (reads.get(id) === pending) {
+                    reads.delete(id);
+                }
+            }
         }
     }
 

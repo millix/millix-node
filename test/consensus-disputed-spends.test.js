@@ -17,7 +17,7 @@ import peer from '../net/peer';
 // Two outputs of the same stable transaction can have different winning spends.
 // Each later transaction is signed and stored before setting any local flags.
 async function setup(t) {
-    const {main} = await openLedger(t);
+    const {main, update} = await openLedger(t);
     const owner = newKey();
     const address = walletAddress(owner);
     const fee = config.TRANSACTION_FEE_PROXY;
@@ -80,7 +80,7 @@ async function setup(t) {
         sockets.set(nodeID, ws);
         validator.processTransactionValidationRequest({transaction_id: transaction.transaction_id}, ws);
     });
-    return {main, funding, input, refresh, payment, markInvalid, request, consensus};
+    return {main, funding, input, refresh, payment, markInvalid, request, consensus, update};
 }
 
 test('only concurrent requests on one validator share reads and signature checks', {timeout: 30000}, async t => {
@@ -166,7 +166,92 @@ test('a concurrent request sees a newly arrived earlier signed spend even when l
     const stats = JSON.parse(summary.arguments[2]);
     assert.equal(stats.contestedInputs, 1);
     assert.equal(stats.competitors, 1);
+    assert.ok(stats.sharedReads >= 2);
     assert.ok(stats.sharedSignatures >= 1);
+});
+
+for (const [field, sql] of [
+    ['output flag', 'UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?'],
+    ['output amount', 'UPDATE transaction_output SET amount = amount + 1 WHERE transaction_id = ?'],
+    ['signature', "UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?"]
+]) {
+    test(`a late joiner rechecks a changed funding ${field} before using a shared body`, {timeout: 30000}, async t => {
+        const {main, funding, payment, request, update} = await setup(t);
+        const target = await payment();
+        const lookup = main.listCompetingTransactionInputs.bind(main);
+        let captured, release;
+        const snapshot = new Promise(resolve => captured = resolve);
+        const gate = new Promise(resolve => release = resolve);
+        t.mock.method(main, 'listCompetingTransactionInputs').mock.mockImplementationOnce(async (...args) => {
+            const rows = await lookup(...args);
+            captured();
+            await gate;
+            return rows;
+        });
+        const first = request(target, 'first');
+        await snapshot;
+        try {
+            // The flag requires proof of a missing ancestor. A same-size
+            // mutation instead invalidates the stored funding copy itself.
+            await update(sql, funding.transaction_id);
+            const next = await request(target, 'next');
+            assert.equal(next.cause, 'peer_error');
+            assert.equal(next.transaction_id_fail, field === 'output flag' ?
+                funding.transaction_input_list[0].output_transaction_id : funding.transaction_id);
+        }
+        finally {
+            release();
+            await first;
+            await wallet._transactionIntegrityRecoveries.get(funding.transaction_id);
+        }
+    });
+}
+
+test('funding transactions and competing spenders load in separate batches and still prove the winner', {timeout: 30000}, async t => {
+    const {main, funding, input, refresh, request, markInvalid} = await setup(t);
+    const left = await refresh([input(funding)]);
+    const right = await refresh([input(funding, 1)]);
+    const loser = await refresh([input(left)], 1);
+    const winner = await refresh([input(left)]);
+    await markInvalid(winner);
+    const target = await refresh([input(left), input(right)]);
+    const batch = t.mock.method(main, 'getTransactionObjectsForValidation');
+    const verify = t.mock.method(signature, 'verify');
+    const reply = await request(target);
+    assert.equal(reply.cause, 'transaction_double_spend');
+    assert.equal(reply.transaction_input_double_spend.output_transaction_id, left.transaction_id);
+    const groups = batch.mock.calls.map(call => new Set(call.arguments[0]));
+    assert.deepEqual(groups, [
+        new Set([left.transaction_id, right.transaction_id]),
+        new Set([loser.transaction_id, winner.transaction_id])
+    ]);
+    for (const candidate of [loser, winner]) {
+        assert.ok(verify.mock.calls.some(call => call.arguments[1] === candidate.transaction_signature_list[0].signature));
+    }
+});
+
+test('losing contenders prove a common invalid funding chain only once per request', {timeout: 30000}, async t => {
+    const {main, funding, input, refresh, payment, request} = await setup(t);
+    const bad = await refresh([input(funding, 1)], 1);
+    const branch = await refresh([input(bad)]);
+    await refresh([input(funding), input(branch)]);
+    await refresh([input(funding), input(branch)]);
+    const target = await payment();
+    const lookup = t.mock.method(main, 'listCompetingTransactionInputs');
+    const log = t.mock.method(console, 'log', () => {});
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        assert.equal((await request(target)).valid, true);
+        for (const ancestor of [branch, bad]) {
+            assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === ancestor.transaction_id).length, attempt);
+        }
+    }
+    const timings = log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'));
+    assert.equal(timings.length, 2);
+    for (const timing of timings) {
+        const stats = JSON.parse(timing.arguments[2]);
+        assert.equal(stats.reusedProofs, 1);
+        assert.equal(stats.readBatches, 1);
+    }
 });
 
 test('a watchdog timeout during a shared read leaves the other peer free to finish', {timeout: 30000}, async t => {

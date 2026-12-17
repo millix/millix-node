@@ -4,6 +4,7 @@ import {FreeOutputCursor, outputsForAggregation, outputsForSpend} from './free-o
 import walletSync from './wallet-sync';
 import walletTransactionConsensus from './wallet-transaction-consensus';
 import database from '../../database/database';
+import {getValidationMetadata} from '../../database/repositories/validation-metadata';
 import eventBus from '../event-bus';
 import signature from '../crypto/signature';
 import objectHash from '../crypto/object-hash';
@@ -842,6 +843,82 @@ class Wallet {
             unavailable = true;
         });
 
+        return this._finishVerifiedRead(transactionID, result, damaged, unavailable);
+    }
+
+    // Keep an independent result for each requested ID. A malformed copy
+    // cannot hide an intact one on another shard or poison the other inputs.
+    async readVerifiedTransactions(ids, bodies) {
+        const pending = new Set(ids);
+        const results = new Map();
+        const damaged = new Map();
+        const unavailable = new Set();
+        await database.firstShards(async shardID => {
+            try {
+                const repository = database.getRepository('transaction', shardID);
+                if (bodies?.size) {
+                    const known = new Map();
+                    for (const id of pending) {
+                        if (bodies.has(id)) {
+                            known.set(id, bodies.get(id));
+                        }
+                    }
+                    for (const group of _.chunk([...known], config.TRANSACTION_INPUT_MAX)) {
+                        const checked = await getValidationMetadata(repository, new Map(group));
+                        for (const [id, pair] of checked) {
+                            if (pair.transaction.transaction_id === id && walletUtils.isValidTransactionHash(pair.transaction)) {
+                                results.set(id, pair);
+                                pending.delete(id);
+                            }
+                        }
+                    }
+                }
+                if (!pending.size) {
+                    return true;
+                }
+                const rows = await repository.getTransactionObjectsForValidation([...pending]);
+                for (const [id, {stored, error}] of rows) {
+                    if (!pending.has(id)) {
+                        continue;
+                    }
+                    if (error === 'unavailable') {
+                        unavailable.add(id);
+                        continue;
+                    }
+                    const transaction = stored && walletUtils.normalizeStoredTransaction(repository, stored, id);
+                    if (transaction) {
+                        results.set(id, {transaction, stored});
+                        pending.delete(id);
+                    }
+                    else {
+                        if (!damaged.has(id)) {
+                            damaged.set(id, new Set());
+                        }
+                        damaged.get(id).add(repository);
+                    }
+                }
+            }
+            catch (error) {
+                for (const id of pending) {
+                    unavailable.add(id);
+                }
+            }
+            if (!pending.size) {
+                return true;
+            }
+        });
+        for (const id of ids) {
+            try {
+                this._finishVerifiedRead(id, results.get(id), damaged.get(id), unavailable.has(id));
+            }
+            catch (error) {
+                results.set(id, {error});
+            }
+        }
+        return results;
+    }
+
+    _finishVerifiedRead(transactionID, result, damaged = new Set(), unavailable) {
         if (damaged.size || unavailable) {
             cache.removeCacheItem('validation', transactionID);
             for (const repository of damaged) {

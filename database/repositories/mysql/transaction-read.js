@@ -599,6 +599,11 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // Omit MySQL's row_cursor just as the individual reads do.
+    _validationColumns() {
+        return {transaction: TRANSACTION_LIST, input: INPUT_COLUMNS.join(', '), output: OUTPUT_COLUMNS.join(', ')};
+    }
+
     // Probe transaction_input_spent_output with each exact output pair.
     _readCompetingInputBatch(count, parameters) {
         const references = Array(count).fill('ROW(?, ?)').join(', ');
