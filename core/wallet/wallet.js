@@ -821,31 +821,50 @@ class Wallet {
         if (work) {
             work.funding = undefined;
         }
+        const verified = (repository, stored, funding) => {
+            const transaction = walletUtils.normalizeStoredTransaction(repository, stored, transactionID);
+            if (!transaction) {
+                return;
+            }
+            if (funding && transaction.transaction_input_list.length === 1) {
+                const next = transaction.transaction_input_list[0].output_transaction_id;
+                if (funding.has(next) || repository.database?.shardZero === 'shard_zero') {
+                    work.funding = {repository, next, rows: funding};
+                }
+            }
+            return {transaction, stored};
+        };
+        // Disputed, stable and legacy ancestors need a fresh read at their
+        // own step. On a two-shard SQLite ledger a single query can check
+        // zero first and return the other copy only when zero has no row.
+        // The last signed link predicts a location, never a validation result.
+        if (previous && previous.next === transactionID && !previous.rows.has(transactionID) &&
+            config.DATABASE_ENGINE === 'sqlite' && Object.keys(database.shards).length === 2) {
+            const {repository} = previous;
+            if (database.getRepository('transaction', repository.database.shardID) === repository) {
+                const funding = new Map();
+                const stored = await repository.readAttachedFunding(transactionID, funding);
+                const pair = stored && verified(repository, stored, funding);
+                if (pair) {
+                    work.counts.pairedFundingReads++;
+                    return pair;
+                }
+                // A miss, damaged copy, failed read or concurrent move falls
+                // back to the usual ordered search and recovery callbacks.
+            }
+        }
         const result = await database.firstShards(async shardID => {
             const repository = database.getRepository('transaction', shardID);
             const incomplete = () => damaged.add(repository);
             try {
                 // Follow only the single next input of the last verified
                 // body. Never let a hint bypass a higher-priority shard.
-                const match = previous?.repository === repository && previous.next === transactionID;
+                const match = previous?.repository === repository && previous.next === transactionID && previous.rows.has(transactionID);
                 let funding = match ? previous.rows : work && new Map();
-                const verified = stored => {
-                    const transaction = walletUtils.normalizeStoredTransaction(repository, stored, transactionID);
-                    if (!transaction) {
-                        return;
-                    }
-                    if (funding?.size && transaction.transaction_input_list.length === 1) {
-                        const next = transaction.transaction_input_list[0].output_transaction_id;
-                        if (funding.has(next)) {
-                            work.funding = {repository, next, rows: funding};
-                        }
-                    }
-                    return {transaction, stored};
-                };
                 if (match) {
                     const stored = funding.get(transactionID);
                     funding.delete(transactionID);
-                    const pair = verified(stored);
+                    const pair = verified(repository, stored, funding);
                     if (pair) {
                         work.counts.prefetchedAncestors++;
                         return pair;
@@ -864,7 +883,7 @@ class Wallet {
                     onReadError            : () => unavailable = true
                 });
                 if (stored) {
-                    const pair = verified(stored);
+                    const pair = verified(repository, stored, funding);
                     if (pair) {
                         return pair;
                     }
@@ -2038,7 +2057,7 @@ class Wallet {
         _.each(_.keys(retryTransactionList), transactionID => {
             if (retryTransactionList[transactionID] < now) {
                 walletTransactionConsensus.removeFromRejectedTransactions(transactionID);
-                walletTransactionConsensus.removeFromRetryTransactions(transactionID);
+                walletTransactionConsensus.releaseRetryCooldown(transactionID);
                 delete this._transactionRequested[transactionID];
                 console.log('[wallet] set transaction ', transactionID, ' ready to retry validation.');
             }

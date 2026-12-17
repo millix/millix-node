@@ -155,9 +155,14 @@ The node logs `[wallet-transaction-consensus-status] consensus backlog` at start
 
 When a busy validator announces a vacancy, `capacityHintRequests` counts requests sent using that notice and `capacityHintAccepted` counts how many the validator admitted. These counters appear in the round logs when used. Only a validation response can contribute a vote.
 
-With all slots occupied and another eligible transaction waiting, `draining stalled round` means the node has stopped sending new requests for one first round with zero votes. This can happen after one full validation window if a validator timed out, or after two windows for admission delays alone. Outstanding requests keep their deadlines. A counted vote cancels the handoff. Otherwise the transaction goes through the usual retry delay. When two stalled retries are due together, the scheduler gives a fresh candidate a turn if one is available.
+When all slots are occupied and another eligible transaction is waiting, `draining stalled round` means the node has stopped sending new requests for one first round. Outstanding requests keep their deadlines. A new counted vote cancels the handoff.
 
-SQLite slow-operation logs use the `maintenance` field to distinguish `checkup`, `spendQueuePage`, `consensusBacklog` and `competingInputs`. The last of these reads current spends for the requested outputs. SQLite workers reuse prepared statements only, and validators independently verify the competing transactions on each request.
+* A round with no votes can yield after one validation window if a validator timed out, or after two windows for admission delays alone. The transaction goes through the usual retry delay. For one watchdog window after that delay, the scheduler remembers which transactions stalled so two retries cannot crowd out fresh work.
+* A first round with one or two votes, below half the required voter count, can yield after two validation windows without a new vote. `paused stalled round` and `resumed stalled round` identify the handoff. At most one round can pause. Fresh work gets one turn, then the next free slot goes to the paused round. It keeps its votes, validator exclusions and original watchdog deadline. Votes expire with the round.
+
+In `validation timing`, `pairedFundingReads` counts funding reads that check shard zero and retrieve the attached shard's transaction in one SQLite query. Validators still read current competing spends and verify them independently on every request.
+
+SQLite slow-operation logs identify the database and job. Repeated `running` entries for the same job show cumulative elapsed time. The `maintenance` field distinguishes wallet sync pages (`walletSyncOutputs` and `walletSyncInputs`), validation reads (`validationTransaction`, `validationMetadata` and `competingInputs`), `checkup`, `spendQueuePage` and `consensusBacklog`. Failed locks include the SQLite error code.
 
 ## How to Contribute
 

@@ -693,6 +693,24 @@ export default Base => class TransactionReadMysql extends Base {
         );
     }
 
+    // The SQLite wallet sync walks rowid pages. Here each database has
+    // wallet indexes for both directions. Check spenders and change in the
+    // same database as the wallet row, then deduplicate across databases.
+    getTransactionToSyncWallet(addressKeyIdentifier) {
+        const side = schema => `SELECT o.transaction_id
+            FROM ${schema}transaction_output o FORCE INDEX (transaction_output_wallet_cursor)
+            LEFT JOIN ${schema}transaction_input i ON i.output_transaction_id = o.transaction_id
+                AND i.output_position = o.output_position
+            WHERE o.address_key_identifier = ? AND i.transaction_id IS NULL
+            UNION SELECT i.transaction_id
+            FROM ${schema}transaction_input i FORCE INDEX (transaction_input_wallet_cursor)
+            LEFT JOIN ${schema}transaction_output o ON o.transaction_id = i.transaction_id AND o.address_key_identifier = ?
+            WHERE i.address_key_identifier = ? AND o.transaction_id IS NULL`;
+        const schemas = this.database.shardZero ? [this.database.shardZero + '.', ''] : [''];
+        return this.database.query(schemas.map(side).join(' UNION ') + ' ORDER BY transaction_id',
+            Array(3 * schemas.length).fill(addressKeyIdentifier));
+    }
+
     // the wallet's outputs in this shard (the columns SQLite's * gives) of
     // transactions none of whose wallet outputs, here or in shard zero, is
     // spent by an input (here or in shard zero) of a transaction with a valid

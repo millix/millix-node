@@ -5,13 +5,15 @@ import fs from 'fs';
 import runTransaction from './run-transaction.cjs';
 import sqliteLock from './sqlite-lock.cjs';
 import competingInputs from '../repositories/sqlite-competing-inputs.cjs';
+import validationQuery from '../repositories/validation-query.cjs';
 
 let database;
 
 // Each worker owns a single connection and runs one job at a time. Reuse
-// bytecode for six fixed SQL shapes only. Every call binds fresh parameters
+// bytecode for fixed SQL shapes only. Every call binds fresh parameters
 // and reads a new SQLite snapshot, including after any competing spend.
 const probeBindings = new Map([
+    ...validationQuery.sqliteProbes,
     ...Object.values(competingInputs.single).map(sql => [sql, 3]),
     ...Object.values(competingInputs.batch).map(sql => [sql, 2])
 ]);
@@ -98,7 +100,7 @@ parentPort.on('message', ({
             parentPort.postMessage({err, data});
         }, reusable ? prepared : null);
     } else if (type === 'transaction') {
-        runTransaction(database, data.parameters)
+        runTransaction(database, data.parameters, {deferLock: data.deferLock})
             .then(changes => parentPort.postMessage({data: changes}))
             .catch(err => parentPort.postMessage({err}));
     } else {

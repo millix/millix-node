@@ -17,6 +17,18 @@ const maintenance = [
     [/^CREATE TEMPORARY TABLE transaction_unspent\b/i, 'checkup'],
     [/^(?:SELECT MAX\(checkup\.id\)|UPDATE transaction_output AS checkup\b)/i, 'checkup'],
     [/^SELECT o\.rowid AS cursor, o\.create_date AS cursor_date, o\.transaction_id\b/i, 'spendQueuePage'],
+    [/^SELECT MAX\(wallet_sync\.r\) AS cursor, ts,/i, 'walletSyncOutputs'],
+    [/^SELECT MAX\(wallet_sync\.r\) AS cursor, COUNT\(/i, 'walletSyncInputs'],
+    [/^SELECT (?:address_key_identifier|address), SUM\(balance_(?:stable|pending)\) as balance_/i, 'allBalances'],
+    [/^SELECT DISTINCT t\.\* FROM `transaction` t INNER JOIN transaction_output o\b/i, 'walletUnstable'],
+    [/^SELECT transaction_output\.\*, `transaction`\.transaction_date, `transaction`\.create_date as transaction_create_date/i, 'listTransactionOutput'],
+    [/^SELECT transaction_output\.\*, `transaction`\.transaction_date FROM transaction_output INNER JOIN/i, 'freeOutputs'],
+    [/^SELECT o\.transaction_id FROM transaction_output o LEFT JOIN transaction_input i\b/i, 'walletLeaves'],
+    [/^SELECT \* FROM transaction_output WHERE transaction_id = \?$/i, 'getTransactionOutputs'],
+    [/^SELECT \* FROM transaction_output WHERE transaction_id IN \(/i, 'batchOutputs'],
+    [/^SELECT t\.\*, \(SELECT JSON_GROUP_ARRAY\(JSON_OBJECT\('input_position'/i, 'validationTransaction'],
+    [/^SELECT transaction_id AS transaction_id, 0 AS part, JSON_ARRAY\(shard_id,/i, 'validationMetadata'],
+    [/^INSERT OR REPLACE INTO node_attribute \(node_id, attribute_type_id, value\)/i, 'addNodeAttribute'],
     [/^SELECT \(SELECT COUNT\(\*\) FROM `transaction` t WHERE t\.is_stable = 0 AND t\.status <> 3 AND t\.create_date < \?/i, 'consensusBacklog'],
     [/^SELECT (?:i\.transaction_id, i\.output_transaction_id, i\.output_position|JSON_GROUP_ARRAY\(JSON_ARRAY\(i\.transaction_id, s\.key\)\) AS spends) FROM /i, 'competingInputs'],
     [/^UPDATE ['"`]?transaction['"`]? AS t SET is_stable\s*=\s*1\b/i, 'updateTransactionAsStable']
@@ -29,7 +41,7 @@ export function describeOperation({type, data}) {
     const sql = batch ? batch[0]?.sql : data.sql;
     const head = typeof sql === 'string' ? sql.slice(0, 512).trim().replace(/\s+/g, ' ') : '';
     const statement = /^(SELECT|INSERT|REPLACE|UPDATE|DELETE|WITH|PRAGMA|VACUUM|CREATE|ALTER|DROP|ANALYZE|REINDEX)\b/i.exec(head)?.[1];
-    const table = /\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?: IF (?:NOT )?EXISTS)?) (?:shard_zero\.)?['"`\[]?(\w+)/i.exec(head)?.[1].toLowerCase();
+    const table = /\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?: IF (?:NOT )?EXISTS)?) (?:(?:main|shard_zero)\.)?['"`\[]?(\w+)/i.exec(head)?.[1].toLowerCase();
     const label = maintenance.find(([pattern]) => pattern.test(head));
     const info = {operation: type, statement: statement?.toUpperCase() || 'other'};
     if (tables.has(table)) {

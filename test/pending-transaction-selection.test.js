@@ -22,7 +22,7 @@ async function openShard(t, shardID) {
     return new Transaction(connection);
 }
 
-async function setup(t) {
+async function setup(t, consensus = new WalletTransactionConsensus()) {
     const [main, other] = await Promise.all([openShard(t, SHARD_ZERO_NAME), openShard(t, 'other')]);
     const previousShards = database.shards;
     const previousWalletKey = wallet.defaultKeyIdentifier;
@@ -41,7 +41,6 @@ async function setup(t) {
     t.mock.method(console, 'log', () => {});
     t.mock.method(wallet, 'updateTransactionOutputWithAddressInformation', async outputs => outputs);
 
-    const consensus = new WalletTransactionConsensus();
     consensus.clearState();
     return {main, other, consensus, now: Math.floor(Date.now() / 1000)};
 }
@@ -204,8 +203,7 @@ test('two stalled payments cannot reclaim both slots when a fresh candidate is a
     const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
     for (const [index, id] of ['first', 'second'].entries()) {
         await addTransaction(main, id, now - 600 + index, now - 600, walletKey);
-        consensus._stalledTransactions.add(id);
-        consensus._setAside(id, 60000);
+        consensus._setAside(id, 60000, true);
     }
     await addTransaction(other, 'third', now - 60, now, walletKey);
     await addTransaction(other, 'general', now - 120, now - 120);
@@ -230,6 +228,61 @@ test('two stalled payments cannot reclaim both slots when a fresh candidate is a
     assert.equal(consensus.getRetryTransactionList().second, ms);
     consensus.removeFromRetryTransactions('second');
     assert.equal(consensus._stalledTransactions.has('second'), false);
+});
+
+test('wallet retry cleanup preserves a slot for fresh work through the watchdog grace period', async t => {
+    const {main, other, consensus, now} = await setup(t, wallet.getConsensus());
+    t.after(() => consensus.clearState());
+    let ms = now * 1000;
+    t.mock.method(Date, 'now', () => ms);
+    for (const [index, id] of ['first', 'second'].entries()) {
+        await addTransaction(main, id, now - 600 + index, now - 600, walletKey);
+        consensus._setAside(id, 60000, true);
+    }
+    await addTransaction(other, 'fresh', now - 60, now, walletKey);
+    const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
+    ms += 60001;
+    await wallet._doUpdateRetryTransactionValidation();
+    assert.deepEqual(consensus.getRetryTransactionList(), {});
+    assert.equal(consensus.getRejectedTransactionList().size, 0);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await select())[0].transaction_id, 'first');
+    const [target] = await consensus._findPendingTransaction(consensus._validationReservations, true);
+    assert.equal(target.transaction_id, 'fresh');
+    consensus._consensusRoundState.first = {active: true};
+    assert.equal((await select())[0].transaction_id, 'fresh');
+
+    // Measure the grace period from the actual eligibility deadline.
+    ms += config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX - 2;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await select())[0].transaction_id, 'fresh');
+    ms++;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(consensus._stalledTransactions.has('first'), true);
+    assert.equal(consensus._stalledTransactions.has('second'), false);
+    assert.equal((await select())[0].transaction_id, 'second');
+});
+
+test('a repeated stall refreshes its history through the doubled retry wait', async t => {
+    const {consensus, now} = await setup(t, wallet.getConsensus());
+    t.after(() => consensus.clearState());
+    let ms = now * 1000;
+    t.mock.method(Date, 'now', () => ms);
+    consensus._setAside('repeat', 60000, true);
+    ms += 60001;
+    await wallet._doUpdateRetryTransactionValidation();
+    consensus._setAside('repeat', 60000, true);
+    const retryAt = ms + 120000;
+    ms = retryAt - 1;
+    await wallet._doUpdateRetryTransactionValidation();
+    assert.equal(consensus.getRetryTransactionList().repeat, retryAt);
+    ms = retryAt + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX - 1;
+    await wallet._doUpdateRetryTransactionValidation();
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(consensus._stalledTransactions.has('repeat'), true);
+    ms++;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(consensus._stalledTransactions.has('repeat'), false);
 });
 
 test('a backlog probe never scans rejected wallet outputs and empty selections rate-limit that scan', async t => {

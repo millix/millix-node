@@ -455,6 +455,13 @@ test('listWalletLeafTransactions', async(t) => {
     assert.deepStrictEqual(await equal(SHARD_ZERO, 'listWalletLeafTransactions', 'no-such-wallet'), []);
 });
 
+test('getTransactionToSyncWallet combines unspent outputs and outgoing payments from both shards', async () => {
+    const rows = await equal('transaction', 'getTransactionToSyncWallet', made.ledger.busyWallet);
+    assert.ok(rows.length > 0);
+    assert.equal(new Set(rows.map(row => row.transaction_id)).size, rows.length);
+    assert.deepStrictEqual(await equal('transaction', 'getTransactionToSyncWallet', 'no-such-wallet'), []);
+});
+
 test('listWalletTransactionOutputNotSpent', async(t) => {
     // a shard's statement (it reaches shard zero by name): on the ledger's
     // shard, for its wallet holding the most outputs there

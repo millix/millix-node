@@ -14,7 +14,7 @@ import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import runTransaction from '../pool/run-transaction.cjs';
 import competingInputs from './sqlite-competing-inputs.cjs';
-import {singleValidationQuery} from './validation-metadata';
+import validationQuery from './validation-query.cjs';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
     attributeWindowQuery,
@@ -355,54 +355,69 @@ export default class Transaction {
         });
     }
 
-    getTransactionToSyncWallet(addressKeyIdentifier) {
-        return new Promise((resolve, reject) => {
-            this.database.all(`select distinct transaction_id
-                               from (select o.transaction_id
-                                     from shard_zero.transaction_output o
-                                              left join shard_zero.transaction_input i
-                                                        on o.transaction_id =
-                                                           i.output_transaction_id and
-                                                           o.output_position =
-                                                           i.output_position
-                                     where i.transaction_id is null
-                                       and o.address_key_identifier = ?1
-                                     union
-                                     select o.transaction_id
-                                     from transaction_output o
-                                              left join transaction_input i
-                                                        on o.transaction_id =
-                                                           i.output_transaction_id and
-                                                           o.output_position =
-                                                           i.output_position
-                                     where i.transaction_id is null
-                                       and o.address_key_identifier = ?1
-                                     union
-                                     select i.transaction_id
-                                     from transaction_input i
-                                              left join transaction_output o
-                                                        on i.transaction_id =
-                                                           o.transaction_id and
-                                                           o.address_key_identifier =
-                                                           ?1
-                                     where o.transaction_id is NULL
-                                       and i.address_key_identifier = ?1
-                                     union
-                                     select i.transaction_id
-                                     from shard_zero.transaction_input i
-                                              left join shard_zero.transaction_output o
-                                                        on i.transaction_id =
-                                                           o.transaction_id and
-                                                           o.address_key_identifier =
-                                                           ?1
-                                     where o.transaction_id is NULL
-                                       and i.address_key_identifier = ?1)`, [addressKeyIdentifier], (err, data) => {
-                if (err) {
-                    return reject(err);
+    async getTransactionToSyncWallet(addressKeyIdentifier) {
+        const ids = new Set();
+        // Page the physical wallet rows, including pages that yield no IDs.
+        // Query shard zero first so pruning from zero into main cannot hide
+        // both copies. Each side still checks its own spends and change.
+        for (const schema of ['shard_zero', 'main']) {
+            const [end] = await this._allRows(`SELECT
+                (SELECT MAX(rowid) FROM ${schema}.transaction_output) AS output_end,
+                (SELECT MAX(rowid) FROM ${schema}.transaction_input) AS input_end`, []);
+            if (end.output_end !== null) {
+                await this._readWalletSyncPages(schema, addressKeyIdentifier, end.output_end, true, ids);
+            }
+            if (end.input_end !== null) {
+                await this._readWalletSyncPages(schema, addressKeyIdentifier, end.input_end, false, ids);
+            }
+        }
+        return [...ids].sort().map(transaction_id => ({transaction_id}));
+    }
+
+    async _readWalletSyncPages(schema, key, end, outputs, ids) {
+        const pageSize = 512;
+        const source = outputs ?
+            `SELECT rowid AS r, create_date AS ts, transaction_id, output_position
+             FROM ${schema}.transaction_output INDEXED BY idx_transaction_output_address_key_identifier_create_date` :
+            `SELECT rowid AS r, transaction_id
+             FROM ${schema}.transaction_input INDEXED BY idx_transaction_input_address_key_identifier`;
+        const select = `${source} WHERE address_key_identifier = ?1 AND rowid <= ?2`;
+        const matching = outputs ?
+            `SELECT 1 FROM ${schema}.transaction_input i
+             WHERE i.output_transaction_id = wallet_sync.transaction_id AND i.output_position = wallet_sync.output_position` :
+            `SELECT 1 FROM ${schema}.transaction_output o
+             WHERE o.transaction_id = wallet_sync.transaction_id AND o.address_key_identifier = ?1`;
+
+        let after;
+        while (true) {
+            // Two seeks resume inside a large timestamp tie without scanning
+            // earlier rows again. A spender match stops at its first row.
+            const page = !after ? select :
+                         outputs ? `${select} AND create_date = ?3 AND rowid > ?4
+                                    UNION ALL ${select} AND create_date > ?3` :
+                         `${select} AND rowid > ?3`;
+            const parameters = [key, end];
+            if (after) {
+                if (outputs) {
+                    parameters.push(after.ts);
                 }
-                return resolve(data);
-            });
-        });
+                parameters.push(after.cursor);
+            }
+            const rows = await this._allRows(`
+                SELECT MAX(wallet_sync.r) AS cursor, ${outputs ? 'ts, ' : ''}COUNT(*) AS size,
+                       JSON_GROUP_ARRAY(transaction_id) FILTER (WHERE NOT EXISTS (${matching})) AS ids
+                FROM (${page} ORDER BY ${outputs ? 'ts, ' : ''}r LIMIT ?) AS wallet_sync
+                ${outputs ? 'GROUP BY ts ORDER BY ts' : ''}`, [...parameters, pageSize]);
+            for (const row of rows) {
+                for (const id of JSON.parse(row.ids)) {
+                    ids.add(id);
+                }
+            }
+            if (_.sumBy(rows, 'size') < pageSize) {
+                return;
+            }
+            after = rows[rows.length - 1];
+        }
     }
 
     getTransactionByAddressKeyIdentifier(addressKeyIdentifier, returnValidTransactions = false) {
@@ -1502,7 +1517,22 @@ export default class Transaction {
     }
 
     _singleValidationQuery(addressTable, prefetch) {
-        return singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', addressTable, prefetch);
+        return validationQuery.sqliteQueries.get(addressTable || null)[prefetch ? 1 : 0];
+    }
+
+    async readAttachedFunding(transactionID, funding) {
+        const root = database.getRepository('transaction');
+        if (this.database.shardZero !== 'shard_zero' || !root || root === this ||
+            root._missingSignatureRecoveries.has(transactionID)) {
+            return;
+        }
+        const revision = this._pruneRevision;
+        const stored = await this.getTransactionObject(transactionID, {
+            readOnly: true, forValidation: true, requireRootMiss: true, funding
+        });
+        if (revision === this._pruneRevision) {
+            return stored;
+        }
     }
 
     // Keep the normal callbacks and recovery decisions exclusive to the
@@ -1515,10 +1545,13 @@ export default class Transaction {
                              this.database.shardZero && `${this.database.shardZero}.address_attribute`;
         const keyType = addressTable && this.normalizationRepository.get('key_public');
         const prefetch = keyType && options.funding;
-        const sql = this._singleValidationQuery(keyType && addressTable, !!prefetch);
+        if (options.requireRootMiss && (!prefetch || addressTable !== 'shard_zero.address_attribute')) {
+            return null;
+        }
+        const sql = options.requireRootMiss ? validationQuery.attachedFunding : this._singleValidationQuery(keyType && addressTable, !!prefetch);
         const parameters = keyType ? [keyType, transactionID] : [transactionID];
         const rows = await this._allRows(sql, parameters).catch(error => {
-            if (!prefetch) {
+            if (!prefetch || options.requireRootMiss) {
                 throw error;
             }
             // An unreadable JSON value further up the path can fail the
@@ -2063,7 +2096,11 @@ export default class Transaction {
     }
 
     _writeVerdict(statements) {
-        return this.database.runTransaction ? this.database.runTransaction(statements) : runTransaction(this.database, statements);
+        // All verdicts start by updating this shard's transaction header and
+        // touch only local tables. Leave shard zero writable during the batch.
+        const options = {deferLock: this.database.shardZero === 'shard_zero'};
+        return this.database.runTransaction ? this.database.runTransaction(statements, options) :
+               runTransaction(this.database, statements, options);
     }
 
     async invalidateTransaction(transactionID) {
@@ -2855,8 +2892,7 @@ export default class Transaction {
                 expectedChanges: 1
             }
         ];
-        const [stabilized, parentCount] = this.database.runTransaction ? await this.database.runTransaction(statements) :
-                                          await runTransaction(this.database, statements);
+        const [stabilized, parentCount] = await this._writeVerdict(statements);
         return {stabilized, parents: parentCount};
     }
 

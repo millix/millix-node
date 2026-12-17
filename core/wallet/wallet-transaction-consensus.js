@@ -70,7 +70,7 @@ export class WalletTransactionConsensus {
         this._walletBacklogCheck                    = null;
         this._nextWalletBacklogCheck                = 0;
         this._nextRejectedOutputCheck               = 0;
-        this._stalledTransactions                   = new Set();
+        this._stalledTransactions                   = new Map();
         this._validatorBackoff                      = new Map();
         this._capacityWaiters                       = new Map();
         this._validationPrepareState                = {
@@ -172,8 +172,14 @@ export class WalletTransactionConsensus {
         return this._transactionRetryValidation;
     }
 
-    removeFromRetryTransactions(transactionID) {
+    // The wallet's periodic cleanup makes a payment eligible again. It
+    // still counts as a stalled retry when reserving a slot for fresh work.
+    releaseRetryCooldown(transactionID) {
         delete this._transactionRetryValidation[transactionID];
+    }
+
+    removeFromRetryTransactions(transactionID) {
+        this.releaseRetryCooldown(transactionID);
         this._stalledTransactions.delete(transactionID);
     }
 
@@ -192,11 +198,17 @@ export class WalletTransactionConsensus {
      * payment arriving every minute that was hours (node-158: 78 payments made over four days settled in the two
      * minutes after a restart)
      */
-    _setAside(transactionID, baseWait) {
+    _setAside(transactionID, baseWait, stalled = false) {
         const attempt = (this._transactionRetryAttempt[transactionID] || 0) + 1;
         const wait    = Math.min(baseWait * Math.pow(2, attempt - 1), config.CONSENSUS_VALIDATION_RETRY_WAIT_MAX);
+        const retryAt = Date.now() + wait;
         this._transactionRetryAttempt[transactionID]    = attempt;
-        this._transactionRetryValidation[transactionID] = Date.now() + wait;
+        this._transactionRetryValidation[transactionID] = retryAt;
+        if (stalled) {
+            // Remember a stall for one watchdog window after this cooldown,
+            // independent of when the wallet removes or reuses the retry time.
+            this._stalledTransactions.set(transactionID, retryAt + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
+        }
         this._transactionValidationRejected.add(transactionID);
         console.log('[wallet-transaction-consensus-status] set aside', transactionID, 'try', attempt, 'asked again in', Math.round(wait / 1000), 's');
     }
@@ -1241,6 +1253,11 @@ export class WalletTransactionConsensus {
             console.log('[wallet-transaction-consensus-validation] response discarded ', data);
             return;
         }
+        // Match _excludedValidators: a replay cannot replace a saved vote
+        // or count it a second time in a follow-up round.
+        if (consensusData.consensus_round_response.some(replies => replies[ws.nodeID]?.response)) {
+            return;
+        }
         const validatorTimedOut = data.cause === 'consensus_timeout';
         if (validatorTimedOut) {
             // A timeout only releases its own request. It cannot revoke a vote or affect a later attempt.
@@ -1352,26 +1369,23 @@ export class WalletTransactionConsensus {
                                       || consensusData.consensus_round_validation_count > 0
                                       || consensusData.consensus_round_double_spend_count > 0)) { // if there is any response that is not not_found we reset the not_found ones
             this._getRoundStats(consensusData).discardedMissingInputs += notFoundResponseNodeIDList.length;
-            notFoundResponseNodeIDList.forEach(nodeID => {
+            for (const nodeID of notFoundResponseNodeIDList) {
                 delete consensusData.consensus_round_response[consensusData.consensus_round_count][nodeID];
                 consensusData.consensus_round_node_discard.add(nodeID);
-                consensusData.requestPeerValidation && consensusData.requestPeerValidation();
-            });
+            }
+            if (consensusResponseData[ws.nodeID]) {
+                this._recordVoteProgress(transactionID, consensusData);
+            }
+            consensusData.requestPeerValidation();
             console.log('[wallet-transaction-consensus-status] consensus status ', counter, ' event:', data.cause ?? 'transaction_valid');
             return;
         }
 
-        // check consensus result
-        // const responseCount = _.keys(consensusResponseData).length;
-
         console.log('[wallet-transaction-consensus-status] consensus status ', counter, 'tx:', transactionID);
-        // A counted vote ends the scheduling penalty, whatever the vote.
-        this._stalledTransactions.delete(transactionID);
+        const wasYielding = consensusData.yieldTo;
+        this._recordVoteProgress(transactionID, consensusData);
         if (responseCount < config.CONSENSUS_ROUND_NODE_COUNT) {
-            if (consensusData.yieldTo) {
-                // A counted vote arrived while we were waiting for the
-                // remaining validators. Preserve it and resume immediately.
-                delete consensusData.yieldTo;
+            if (wasYielding) {
                 consensusData.requestPeerValidation();
             }
             return;
@@ -1883,13 +1897,13 @@ export class WalletTransactionConsensus {
 
         // Decided rounds remain registered while committing and cleaning up.
         // They are no longer waiting for votes and must not time out again.
-        const rounds = Object.entries(this._consensusRoundState).filter(([, round]) => round.active);
+        // A paused first round keeps its original deadline and its votes.
+        const rounds = Object.entries(this._consensusRoundState).filter(([, round]) => round.active || round.paused);
         const roundWait = config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX;
         // A transaction may disappear from the pending set through sync or
         // another payment's finalization without ever being selected again.
-        for (const id of this._stalledTransactions) {
-            const retryAt = this._transactionRetryValidation[id] ?? 0;
-            if (!this._consensusRoundState[id] && now - retryAt >= roundWait) {
+        for (const [id, expiresAt] of this._stalledTransactions) {
+            if (!this._consensusRoundState[id] && now >= expiresAt) {
                 this._stalledTransactions.delete(id);
             }
         }
@@ -1924,10 +1938,7 @@ export class WalletTransactionConsensus {
                     this._logConsensusTimeout(transactionID, consensusData, 'watchdog');
                     console.log('[wallet-transaction-consensus-watchdog] killed by watch dog txid: ', transactionID, ' - consensus round: ', consensusData.consensus_round_count);
                     if (consensusData.is_wallet_transaction) {
-                        if (this._isStalledFirstRound(consensusData, now)) {
-                            this._stalledTransactions.add(transactionID);
-                        }
-                        this._setAside(transactionID, 60 * 1000);
+                        this._setAside(transactionID, 60 * 1000, this._isStalledFirstRound(consensusData, now));
                     }
                     else {
                         this._transactionValidationRejected.add(transactionID);
@@ -2052,7 +2063,7 @@ export class WalletTransactionConsensus {
         const walletQueryStart = Date.now();
         let excluded = this._getPendingTransactionExclusions();
         if (freshOnly) {
-            excluded = [...new Set([...excluded, ...this._stalledTransactions])];
+            excluded = [...new Set([...excluded, ...this._stalledTransactions.keys()])];
         }
         let walletTransactions = await this._readWalletTransactions(reservations, excluded);
         if (reservations !== this._validationReservations) {
@@ -2106,10 +2117,23 @@ export class WalletTransactionConsensus {
         return [pendingTransaction, true];
     }
 
+    _recordVoteProgress(transactionID, round) {
+        round.lastVoteAt = Date.now();
+        delete round.yieldTo;
+        this._stalledTransactions.delete(transactionID);
+    }
+
     _isStalledFirstRound(round, now) {
-        if (round.consensus_round_count !== 0 || !round.requestPeerValidation ||
-            Object.values(round.consensus_round_response[0]).some(entry => entry.response)) {
+        if (round.consensus_round_count !== 0 || !round.requestPeerValidation) {
             return false;
+        }
+        const votes = Object.values(round.consensus_round_response[0]).filter(entry => entry.response).length;
+        if (votes) {
+            // Only a small minority of votes can yield. Neither request
+            // traffic nor repeated timeouts count as voting progress.
+            const since = Math.max(round.lastVoteAt ?? round.roundStartedAt, round.resumedAt ?? 0);
+            return votes <= 2 && votes * 2 < config.CONSENSUS_ROUND_NODE_COUNT &&
+                   now - since >= 2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
         }
         // A validator that exhausted its budget is evidence of slow work.
         // Admission delays alone still get two full windows to find peers.
@@ -2125,7 +2149,13 @@ export class WalletTransactionConsensus {
             activeTransactionIDs.some(id => this._consensusRoundState[id].yieldTo)) {
             return;
         }
-        const stalled = activeTransactionIDs.filter(id => this._isStalledFirstRound(this._consensusRoundState[id], now));
+        const paused = this._pausedRound();
+        const stalled = activeTransactionIDs.filter(id => {
+            const round = this._consensusRoundState[id];
+            // Keep at most one paused round. Zero-vote rounds can still
+            // release a slot, including for the payment waiting to resume.
+            return this._isStalledFirstRound(round, now) && (!paused || !round.lastVoteAt);
+        });
         if (!stalled.length) {
             return;
         }
@@ -2141,14 +2171,12 @@ export class WalletTransactionConsensus {
         }
         this._walletBacklogCheck = round;
         try {
-            const selection = await this._findPendingTransaction(this._validationReservations, true);
-            if (this._consensusRoundState[id] !== round || !round.active || round.consensus_round_count !== 0 ||
-                Object.values(round.consensus_round_response[0]).some(entry => entry.response)) {
+            const waitingID = paused?.id ?? (await this._findPendingTransaction(this._validationReservations, true))?.[0]?.transaction_id;
+            if (this._consensusRoundState[id] !== round || !round.active || !this._isStalledFirstRound(round, Date.now())) {
                 return;
             }
-            const waiting = selection?.[0];
-            if (waiting) {
-                round.yieldTo = waiting.transaction_id;
+            if (waitingID) {
+                round.yieldTo = waitingID;
                 console.log('[wallet-transaction-consensus-status] draining stalled round', id, 'for', round.yieldTo);
                 round.requestPeerValidation();
             }
@@ -2168,22 +2196,63 @@ export class WalletTransactionConsensus {
             return false;
         }
         const replies = Object.values(round.consensus_round_response[round.consensus_round_count]);
-        if (round.consensus_round_count !== 0 || replies.some(entry => entry.response) ||
+        if (round.consensus_round_count !== 0 ||
             this.getActiveConsensusRoundCount() < config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX ||
-            this._getPendingTransactionExclusions().includes(round.yieldTo)) {
+            (!this._consensusRoundState[round.yieldTo]?.paused && this._getPendingTransactionExclusions().includes(round.yieldTo))) {
             delete round.yieldTo;
             return false;
         }
         // Stop refilling just this slot. Pending admissions and accepted
         // validators retain their normal deadlines and can still cast votes.
-        if (replies.length === 0) {
+        if (replies.some(entry => !entry.response)) {
+            return true;
+        }
+        if (replies.length) {
+            // Leave the original promise, responses, peer exclusions and
+            // watchdog in place. No votes ever move into a new attempt.
+            round.active = false;
+            round.paused = true;
+            console.log('[wallet-transaction-consensus-status] paused stalled round', transactionID, 'votes', replies.length);
+            this._scheduleValidation(this._validationReservations);
+        }
+        else {
             this._logConsensusTimeout(transactionID, round, 'wallet_backlog');
             round.active = false;
-            this._stalledTransactions.add(transactionID);
-            this._setAside(transactionID, 60 * 1000);
+            this._setAside(transactionID, 60 * 1000, true);
             round.resolve();
         }
         return true;
+    }
+
+    _pausedRound() {
+        for (const [id, round] of Object.entries(this._consensusRoundState)) {
+            if (round.paused) {
+                return {id, round};
+            }
+        }
+    }
+
+    _resumeRound({id, round}) {
+        const now = Date.now();
+        const started = this._validationWatchDogState[id]?.timestamp;
+        if (!round.paused || this._consensusRoundState[id] !== round ||
+            (started !== undefined && now - started >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX)) {
+            return false;
+        }
+        delete round.paused;
+        delete round.yieldTo;
+        round.active = true;
+        round.resumedAt = now;
+        console.log('[wallet-transaction-consensus-status] resumed stalled round', id);
+        return true;
+    }
+
+    _scheduleValidation(reservations) {
+        setTimeout(() => {
+            if (reservations === this._validationReservations) {
+                this.doValidateTransaction();
+            }
+        }, 0);
     }
 
     async doValidateTransaction() {
@@ -2210,12 +2279,21 @@ export class WalletTransactionConsensus {
         let transactionID;
         let consensusData;
         const prepareConsensusRound = async unlock => {
+            let paused;
             try {
                 if (reservations !== this._validationReservations) {
                     return;
                 }
 
-                const selection = await this._selectPendingTransaction(reservations);
+                // The first vacancy gives fresh work one turn. Recheck it
+                // under the selection mutex in case it has already settled.
+                // The next vacancy belongs to the original paused round.
+                paused = this._pausedRound();
+                if (paused && !paused.round.yieldTo) {
+                    return;
+                }
+                const selection = paused ? await this._findPendingTransaction(reservations, true)
+                                         : await this._selectPendingTransaction(reservations);
                 if (!selection || reservations !== this._validationReservations) {
                     return;
                 }
@@ -2223,7 +2301,7 @@ export class WalletTransactionConsensus {
                 const [transaction, isTransactionFundingWallet] = selection;
                 if (!transaction) {
                     console.log('[wallet-transaction-consensus-validation] no pending funds available for validation.');
-                    if (reservations.size === 1 && this.getActiveConsensusRoundCount() === 0) {
+                    if (!paused && reservations.size === 1 && this.getActiveConsensusRoundCount() === 0) {
                         this._lastTransactionValidatedTimestamp = undefined;
                     }
                     return;
@@ -2259,11 +2337,20 @@ export class WalletTransactionConsensus {
                 };
                 // Publish the round before releasing the reservation and waking the next selection.
                 this._consensusRoundState[transactionID] = consensusData;
+                if (paused) {
+                    delete paused.round.yieldTo;
+                }
                 return transaction;
             }
             finally {
                 reservations.delete(reservation);
+                // Resume even if the candidate disappeared, was deferred or
+                // its database read failed. Claim the slot before unlocking.
+                const resumed = !consensusData && paused && this._resumeRound(paused);
                 unlock();
+                if (resumed) {
+                    paused.round.requestPeerValidation();
+                }
             }
         };
 
@@ -2290,11 +2377,7 @@ export class WalletTransactionConsensus {
             if (this._consensusRoundState[transactionID] === consensusData) {
                 delete this._validationPrepareState[transactionID];
             }
-            setTimeout(() => {
-                if (reservations === this._validationReservations) {
-                    this.doValidateTransaction();
-                }
-            }, 0);
+            this._scheduleValidation(reservations);
         }
         catch {
             reservations.delete(reservation);

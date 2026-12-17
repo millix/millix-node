@@ -1,13 +1,18 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp, rm} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {promisify} from 'node:util';
 import config from '../core/config/config';
 import genesis from '../core/genesis/genesis-config';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
+import ValidationWork from '../core/wallet/validation-work';
 import wallet from '../core/wallet/wallet';
 import signature from '../core/crypto/signature';
 import walletUtils from '../core/wallet/wallet-utils';
 import {Database} from '../database/database';
+import {Pool} from '../database/pool/pool';
 import Shard from '../database/shard';
 import {isMysql} from './database';
 import {buildTransaction, escrowInput, newKey, now, walletAddress} from './helper';
@@ -78,7 +83,7 @@ async function chain(t, length = 12) {
     consensus.clearState();
     const context = consensus._createValidationContext();
     const validateTip = () => consensus._validateSpend(ids.at(-1), context, 0);
-    return {...ledger, ids, transactions, address, owner, context, validateTip};
+    return {...ledger, ids, transactions, address, owner, context, consensus, validateTip};
 }
 
 test('a chain prefetches funding bodies and checks competitors independently at every non-stable step', {timeout: 30000}, async t => {
@@ -150,6 +155,98 @@ test('stable, disputed and legacy signer records require a fresh read at their o
     await validateTip();
     const requested = read.mock.calls.map(call => call.arguments[0]);
     assert.ok([ids[6], ids[4], ids[0]].every(id => requested.includes(id)));
+});
+
+// Use the worker and the same root file from both connections. Start with a
+// disputed chain stored only on the destination. Leave the root's children
+// intact so a new root header can take priority while the validator runs.
+async function attachedChain(t) {
+    const ledger = await chain(t);
+    const {main, ids, update} = ledger;
+    const shard = await ledger.openShard('destination');
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'millix-validation-'));
+    const pools = [];
+    t.after(async () => {
+        await Promise.all(pools.map(pool => promisify(pool.close).call(pool)));
+        await rm(dir, {recursive: true, force: true});
+    });
+    const snapshot = name => promisify(main.database.run).call(main.database, 'VACUUM INTO ?', [path.join(dir, name)]);
+    await snapshot('root.sqlite');
+    await update('UPDATE `transaction` SET is_stable = 1, status = 3 WHERE transaction_id <> ?', ids[0]);
+    await snapshot('other.sqlite');
+    for (const [repository, name] of [[main, 'root.sqlite'], [shard, 'other.sqlite']]) {
+        const pool = new Pool(dir, name, null, 2);
+        pool.shardID = repository.database.shardID;
+        await pool.initialize();
+        repository.database = pool;
+        pools.push(pool);
+    }
+    main.addressRepository.database = main.database;
+    const exec = promisify(main.database.exec).bind(main.database);
+    await exec('CREATE TABLE headers AS SELECT * FROM `transaction`; DELETE FROM `transaction`');
+    await promisify(shard.database.run).call(shard.database, 'ATTACH DATABASE ? AS shard_zero', [path.join(dir, 'root.sqlite')]);
+    shard.database.shardZero = 'shard_zero';
+    const restore = id => promisify(main.database.run).call(main.database,
+        'INSERT INTO `transaction` SELECT * FROM headers WHERE transaction_id = ?', [id]);
+    return {...ledger, shard, restore};
+}
+
+test('disputed ancestors use one fresh paired read per hop and each request checks every competing output', {skip: isMysql}, async t => {
+    const {main, shard, ids, transactions, owner, address, context, consensus, validateTip} = await attachedChain(t);
+    context.work = new ValidationWork();
+    const read = t.mock.method(main.database, 'all');
+    const lookup = t.mock.method(shard, 'listCompetingTransactionInputs');
+    await validateTip();
+    assert.equal(context.work.snapshot().pairedFundingReads, ids.length - 4);
+    assert.equal(read.mock.callCount(), 4);
+    assert.equal(context.work.snapshot().prefetchedAncestors, 0);
+    assert.deepEqual(lookup.mock.calls.map(call => call.arguments[0]), ids.slice(1).reverse());
+    assert.ok(ids.slice(1).every(id => !context.work.shared.bodies.has(id)));
+
+    // The second request shares eligible immutable evidence only. An earlier
+    // flagged contender in zero must be discovered and its signature verified.
+    const target = transactions[4];
+    const rival = buildTransaction({
+        inputList: target.transaction_input_list, signerList: [owner],
+        outputList: [{...address, amount: target.transaction_output_list.find(output => output.output_position === 0).amount}],
+        transactionDate: target.transaction_date - 1
+    });
+    await store(t, main, rival);
+    await promisify(main.database.run).call(main.database, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?', [rival.transaction_id]);
+    const check = t.mock.method(signature, 'verify');
+    const next = consensus._createValidationContext();
+    next.work = new ValidationWork(context.work.shared);
+    await assert.rejects(consensus._validateSpend(ids.at(-1), next, 0), {cause: 'transaction_double_spend', transaction_id_fail: ids[4]});
+    assert.ok(check.mock.calls.some(call => call.arguments[1] === rival.transaction_signature_list[0].signature));
+    assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === ids[4]).length, 2);
+});
+
+test('a new root copy, a prune or an unreadable attached query forces the ordinary ordered read', {skip: isMysql}, async t => {
+    const {main, shard, ids, restore} = await attachedChain(t);
+    const read = t.mock.method(main, 'getTransactionObject');
+    const query = shard._allRows.bind(shard);
+    const work = new ValidationWork();
+    const get = i => wallet.readVerifiedTransaction(ids[i], work);
+    await get(10);
+    assert.equal((await get(9)).stored.status, 3);
+    assert.equal(read.mock.callCount(), 1);
+    await restore(ids[8]);
+    assert.equal((await get(8)).stored.status, 1);
+    assert.equal(read.mock.callCount(), 2);
+    await get(7);
+    const calls = t.mock.method(shard, '_allRows');
+    calls.mock.mockImplementationOnce(async (...args) => {
+        const rows = await query(...args);
+        await restore(ids[6]);
+        shard._pruneRevision = Symbol();
+        return rows;
+    });
+    assert.equal((await get(6)).stored.status, 1);
+    await get(5);
+    calls.mock.mockImplementationOnce(async () => { throw new Error('unreadable attached snapshot'); });
+    assert.equal((await get(4)).stored.status, 3);
+    assert.equal(read.mock.callCount(), 6);
+    assert.equal(work.snapshot().pairedFundingReads, 1);
 });
 
 test('a failed ancestor projection retries the demanded ID and preserves an unavailable read', {timeout: 30000}, async t => {

@@ -986,7 +986,7 @@ test('a counted vote during a slot handoff resumes the same round and preserves 
     addValidator('free');
     round.requestPeerValidation();
     assert.equal(requests.length, 2);
-    consensus._stalledTransactions.add('first');
+    consensus._stalledTransactions.set('first', Date.now() + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
     const vote = {transaction_id: 'first', valid: false, cause: 'transaction_double_spend'};
     consensus.processTransactionValidationResponse(vote, requests[0].ws);
     assert.equal(round.yieldTo, undefined);
@@ -998,7 +998,7 @@ test('a counted vote during a slot handoff resumes the same round and preserves 
     assertSlots(consensus, 2, 0);
 });
 
-test('the backlog probe requires an eligible payment, never displaces a vote and skips later rounds', async t => {
+test('the backlog probe requires an eligible payment, respects a new vote and skips later rounds', async t => {
     const {consensus, reads, requests, round, advance} = await fullWallet(t);
     round.roundStartedAt++;
     await consensus.doValidateTransaction();
@@ -1023,6 +1023,179 @@ test('the backlog probe requires an eligible payment, never displaces a vote and
     await consensus.doValidateTransaction();
     assert.equal(reads.length, 4);
     assertSlots(consensus, 2, 0);
+});
+
+async function partialRound(t, count) {
+    const fixture = await fullWallet(t);
+    const {consensus, round, requests, advance} = fixture;
+    round.roundStartedAt = Date.now();
+    const vote = {transaction_id: 'first', valid: false, cause: 'transaction_double_spend'};
+    for (let i = 0; i < count; i++) {
+        consensus.processTransactionValidationResponse(vote, i ? {nodeID: 'voter-' + i} : requests[0].ws);
+    }
+    // Keep the other slot in a follow-up round throughout the handoff.
+    consensus._consensusRoundState.second.consensus_round_node_discard.add(requests[0].ws.nodeID);
+    consensus._nextConsensusRound('second');
+    await consensus.doConsensusTransactionValidationWatchDog();
+    advance(2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1);
+    assert.equal(consensus._isStalledFirstRound(round, Date.now()), false);
+    advance(1);
+    return {...fixture, vote};
+}
+
+for (const count of [1, 2]) {
+    test(`a stalled first round retains ${count} vote(s) across one fresh payment and resumes with its original deadline`, async t => {
+        const {consensus, round, reads, requests, vote, addValidator} = await partialRound(t, count);
+        const watchdog = consensus._validationWatchDogState.first;
+        const probe = consensus.doValidateTransaction();
+        await select(reads[2], 'waiting');
+        await probe;
+        assertSlots(consensus, 1, 0);
+        assert.equal(round.paused, true);
+        assert.ok(consensus._getPendingTransactionExclusions().includes('first'));
+        assert.equal(consensus._transactionRetryAttempt.first, undefined);
+        consensus.processTransactionValidationResponse(vote, {nodeID: 'unsolicited'});
+        assert.equal(consensus._roundStatus(round).votes, count);
+        const waiting = consensus.doValidateTransaction();
+        await select(reads[3], 'waiting');
+        assertSlots(consensus, 2, 0);
+        assert.ok(consensus._consensusRoundState.waiting.active);
+        assert.equal(round.active, false);
+        consensus._consensusRoundState.waiting.resolve();
+        await waiting;
+        addValidator('replacement');
+        await consensus.doValidateTransaction();
+        assertSlots(consensus, 2, 0);
+        assert.equal(consensus._consensusRoundState.first, round);
+        assert.equal(round.active, true);
+        assert.equal(round.paused, undefined);
+        assert.equal(consensus._validationWatchDogState.first, watchdog);
+        assert.equal(consensus._isStalledFirstRound(round, Date.now()), false);
+        assert.equal(consensus._roundStatus(round).votes, count);
+        assert.ok(consensus._excludedValidators(round).has(requests[0].ws.nodeID));
+        consensus.processTransactionValidationResponse({transaction_id: 'first', valid: true}, requests[0].ws);
+        assert.equal(round.consensus_round_response[0][requests[0].ws.nodeID].response, vote);
+        for (let i = count; i < config.CONSENSUS_ROUND_NODE_COUNT; i++) {
+            assert.equal(round.consensus_round_count, 0);
+            consensus.processTransactionValidationResponse(vote, {nodeID: 'new-' + i});
+        }
+        assert.equal(round.consensus_round_double_spend_count, 1);
+        assert.equal(round.consensus_round_count, 1);
+        consensus.processTransactionValidationResponse(vote, requests[0].ws);
+        assert.equal(consensus._roundStatus(round).votes, 0);
+        assert.equal(consensus.transactionValidationCount, 0);
+    });
+}
+
+test('an admitted validator keeps its full window and a late vote cancels a partial handoff', async t => {
+    const {consensus, reads, round, requests, vote, addValidator, advance} = await partialRound(t, 1);
+    addValidator('late');
+    round.requestPeerValidation();
+    const late = requests.at(-1);
+    late.resolve({type: 'validation_start'});
+    await flush();
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    assert.equal(round.yieldTo, 'waiting');
+    advance(config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(round.active, true);
+    assert.ok(round.consensus_round_response[0].late.acceptedAt);
+    consensus.processTransactionValidationResponse(vote, late.ws);
+    assert.equal(round.yieldTo, undefined);
+    assert.equal(consensus._roundStatus(round).votes, 2);
+    assert.equal(consensus._isStalledFirstRound(round, Date.now()), false);
+    assertSlots(consensus, 2, 0);
+});
+
+test('a paused round expires on the original watchdog and cannot transfer votes to a retry', async t => {
+    const {consensus, first, round, reads, advance} = await partialRound(t, 2);
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    const paused = consensus._pausedRound();
+    const deadline = consensus._validationWatchDogState.first.timestamp + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX;
+    advance(deadline - Date.now());
+    assert.equal(consensus._resumeRound(paused), false);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    await first;
+    assert.equal(consensus._consensusRoundState.first, undefined);
+    assert.equal(consensus._resumeRound(paused), false);
+    assert.equal(round.consensus_round_double_spend_count, 0);
+    assert.equal(consensus.getRetryTransactionList().first, Date.now() + 60000);
+});
+
+test('a vote received during selection cancels a partial handoff, but duplicate replies do not restart the clock', async t => {
+    const {consensus, round, reads, requests, vote} = await partialRound(t, 1);
+    const probe = consensus.doValidateTransaction();
+    consensus.processTransactionValidationResponse(vote, requests[0].ws);
+    assert.ok(consensus._isStalledFirstRound(round, Date.now()));
+    consensus.processTransactionValidationResponse(vote, {nodeID: 'second-voter'});
+    await select(reads[2], 'waiting');
+    await probe;
+    assert.equal(round.yieldTo, undefined);
+    assert.equal(consensus._roundStatus(round).votes, 2);
+    assertSlots(consensus, 2, 0);
+});
+
+test('a pending request can expire during a partial handoff without losing votes or reviving a reset round', async t => {
+    const {consensus, round, reads, requests, addValidator, advance, timers} = await partialRound(t, 1);
+    addValidator('late');
+    round.requestPeerValidation();
+    requests.at(-1).resolve({type: 'validation_start'});
+    await flush();
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    advance(config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assertSlots(consensus, 1, 0);
+    assert.equal(consensus._roundStatus(round).votes, 1);
+    assert.equal(round.paused, true);
+    const scheduled = timers.mock.calls.find(call => call.arguments[1] === 0);
+    consensus.clearState();
+    scheduled.arguments[0]();
+    await flush();
+    assert.equal(reads.length, 3);
+    assertSlots(consensus, 0, 0);
+});
+
+for (const issue of ['deferred', 'unreadable']) {
+    test(`a ${issue} replacement immediately returns the slot to the paused round`, async t => {
+        const {consensus, round, reads} = await partialRound(t, 1);
+        const probe = consensus.doValidateTransaction();
+        await select(reads[2], 'waiting');
+        await probe;
+        const refill = consensus.doValidateTransaction();
+        if (issue === 'deferred') {
+            consensus._setAside('waiting', 60000);
+            await select(reads[3], 'waiting');
+        }
+        else {
+            reads[3].reject(new Error('shard busy'));
+        }
+        await refill;
+        assertSlots(consensus, 2, 0);
+        assert.equal(round.active, true);
+        assert.equal(consensus._roundStatus(round).votes, 1);
+        assert.equal(consensus._pausedRound(), undefined);
+    });
+}
+
+test('a missing replacement immediately resumes a paused round, and three votes prevent another handoff', async t => {
+    const {consensus, round, reads, advance, vote} = await partialRound(t, 2);
+    const probe = consensus.doValidateTransaction();
+    await select(reads[2], 'waiting');
+    await probe;
+    const refill = consensus.doValidateTransaction();
+    reads[3].resolve([]);
+    await refill;
+    assertSlots(consensus, 2, 0);
+    assert.equal(round.active, true);
+    consensus.processTransactionValidationResponse(vote, {nodeID: 'third'});
+    advance(2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    assert.equal(consensus._isStalledFirstRound(round, Date.now()), false);
 });
 
 test('two rounds with no eligible validators can yield to a waiting wallet payment once peers are available', async t => {

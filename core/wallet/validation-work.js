@@ -1,5 +1,6 @@
 import {performance} from 'perf_hooks';
 import {validationEvidence} from '../../database/repositories/validation-metadata';
+import walletUtils from './wallet-utils';
 
 const MAX_SHARED_ROWS = 32768;
 
@@ -13,7 +14,7 @@ export default class ValidationWork {
         this.durations = {read: 0, lookup: 0, payload: 0};
         this.competitors = new Set();
         this.counts = {
-            reads: 0, sharedReads: 0, joinedReads: 0, readBatches: 0, prefetchedAncestors: 0, reusedProofs: 0,
+            reads: 0, sharedReads: 0, joinedReads: 0, readBatches: 0, prefetchedAncestors: 0, pairedFundingReads: 0, reusedProofs: 0,
             lookups: 0, pairedLookups: 0, inputs: 0, contestedInputs: 0,
             signatures: 0, sharedSignatures: 0, maxDepth: 0
         };
@@ -77,6 +78,13 @@ export default class ValidationWork {
                 // Keep only immutable, verified wire data, never a proxy
                 // object, a local status, an index or a validation result.
                 if (pair.stored?.transaction_id === id && this.shared.rows < MAX_SHARED_ROWS && !bodies.has(id)) {
+                    // The metadata comparison rejects disputed and legacy
+                    // copies. Skip that extra round trip and let the next
+                    // request read and verify its own complete copy directly.
+                    if (walletUtils.hasDisputedTransactionStatus(pair.stored) ||
+                        pair.stored.transaction_signature_list.some(signer => signer.signer_data == null)) {
+                        continue;
+                    }
                     const evidence = validationEvidence(pair.stored);
                     if (this.shared.rows + evidence.size <= MAX_SHARED_ROWS) {
                         this.shared.rows += evidence.size;

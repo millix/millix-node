@@ -82,7 +82,7 @@ export class Pool {
         }
     }
 
-    _execSQL(type, sql, ...data) {
+    _execSQL(type, job, ...data) {
         const {
                   callback,
                   parameters
@@ -94,28 +94,29 @@ export class Pool {
                 message: 'database closed'
             });
         }
-        this._addJob(type, {sql, parameters}).then(result => callback(null, result.data), callback);
+        job.parameters = parameters;
+        this._addJob(type, job).then(result => callback(null, result.data), callback);
     }
 
     all(sql, ...parameters) {
-        this._execSQL('all', sql, ...parameters);
+        this._execSQL('all', {sql}, ...parameters);
     }
 
     get(sql, ...parameters) {
-        this._execSQL('get', sql, ...parameters);
+        this._execSQL('get', {sql}, ...parameters);
     }
 
     run(sql, ...parameters) {
-        this._execSQL('run', sql, ...parameters);
+        this._execSQL('run', {sql}, ...parameters);
     }
 
     exec(sql, ...parameters) {
-        this._execSQL('exec', sql, ...parameters);
+        this._execSQL('exec', {sql}, ...parameters);
     }
 
-    runTransaction(statements) {
+    runTransaction(statements, {deferLock = false} = {}) {
         return new Promise((resolve, reject) => {
-            this._execSQL('transaction', undefined, statements, (error, changes) => error ? reject(error) : resolve(changes));
+            this._execSQL('transaction', {deferLock}, statements, (error, changes) => error ? reject(error) : resolve(changes));
         });
     }
 
@@ -191,14 +192,19 @@ export class Pool {
 
     // Measure connection occupancy from dispatch through the worker reply.
     // This includes worker and message delays. Queue time is separate.
-    _logSlowOperation(worker, state) {
+    _logSlowOperation(worker, state, error) {
         const job = worker.job;
         if (job?.startedAt === undefined) {
             return;
         }
         const now = performance.now();
         const executionMs = Math.round(now - job.startedAt);
-        if (executionMs < SLOW_OPERATION_MS) {
+        // Worker errors can lose their code during structured cloning.
+        // Keep the operation and job number for each unrecovered lock,
+        // even when a different slow statement used the normal log slot.
+        const code = error?.code || error?.message?.split(':', 1)[0];
+        const locked = code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED';
+        if (!locked && executionMs < SLOW_OPERATION_MS) {
             return;
         }
         const role = worker === this.workerList[0] ? 'writer' : 'reader';
@@ -207,12 +213,12 @@ export class Pool {
         if (state === 'running' && job.reportedAt !== undefined && now - job.reportedAt < RUNNING_REPEAT_MS) {
             return;
         }
-        if ((state === 'running' || job.reportedAt === undefined) && now - this.lastSlowLog[role] < LOG_INTERVAL_MS) {
+        if (!locked && (state === 'running' || job.reportedAt === undefined) && now - this.lastSlowLog[role] < LOG_INTERVAL_MS) {
             return;
         }
         job.reportedAt = this.lastSlowLog[role] = now;
         console.warn('[pool-worker] sqlite slow operation', {
-            database: path.basename(this.databaseName), job: job.id, role, state,
+            database: path.basename(this.databaseName), job: job.id, role, state, ...(locked ? {code} : {}),
             ...describeOperation(job.message), waitMs: job.waitMs, executionMs,
             pendingWrites: this.size === 1 ? this.queue.filter(item => !item.read).length : this.writeQueue.length
         });
@@ -287,7 +293,7 @@ export class Pool {
         worker
             .on('message', result => {
                 const job = worker.job;
-                this._logSlowOperation(worker, result.err ? 'failed' : 'completed');
+                this._logSlowOperation(worker, result.err ? 'failed' : 'completed', result.err);
                 worker.job = null;
                 if (result.err) {
                     job.reject(result.err);
