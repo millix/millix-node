@@ -24,7 +24,8 @@ function setup(t) {
 
     const consensus = new WalletTransactionConsensus();
     consensus.clearState();
-    const now = Date.now();
+    let now = Date.now();
+    const advance = ms => now += ms;
     t.mock.method(Date, 'now', () => now);
     t.mock.method(console, 'log', () => {});
     t.mock.method(global, 'setTimeout', () => {});
@@ -59,7 +60,7 @@ function setup(t) {
         cause,
         transaction_id_fail: cause === 'transaction_not_found' ? 'input' : undefined
     }, {nodeID: 'peer-' + index});
-    return {consensus, previous, stop, start, vote};
+    return {consensus, previous, stop, start, vote, advance};
 }
 
 for (const cause of [undefined, 'transaction_double_spend', 'transaction_invalid', 'transaction_not_found']) {
@@ -101,4 +102,65 @@ test('abstentions and three split rounds leave the global restart deadline in fo
     assert.equal(split.resolve.mock.callCount(), 1);
     await consensus.doConsensusTransactionValidationWatchDog();
     assert.equal(stop.mock.callCount(), 1);
+});
+
+test('a late first round gives the next eight voters a fresh deadline even when a network restart is due', async t => {
+    const {consensus, stop, start, vote, advance} = setup(t);
+    const wait = config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX;
+    const payment = start('payment');
+    consensus._lastTransactionValidatedTimestamp = Date.now();
+    await consensus.doConsensusTransactionValidationWatchDog();
+    advance(60000 + wait - 1000);
+    for (let i = 0; i < 8; i++) {
+        await vote('payment', i);
+    }
+    advance(500);
+    for (let i = 8; i < 15; i++) {
+        await vote('payment', i);
+    }
+    advance(500);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(stop.mock.callCount(), 0);
+    assert.equal(payment.active, true);
+    assert.equal(payment.consensus_round_validation_count, 1);
+    assert.equal(Object.keys(payment.consensus_round_response[1]).length, 7);
+    advance(wait - 1001);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(stop.mock.callCount(), 0);
+    await vote('payment', 15);
+    assert.equal(payment.resolve.mock.callCount(), 1);
+    assert.equal(consensus.transactionValidationCount, 1);
+});
+
+test('an unfinished round defers a global restart only for its own fixed budget', async t => {
+    const {consensus, stop, start, vote, advance} = setup(t);
+    start('split');
+    for (let i = 0; i < 8; i++) {
+        await vote('split', i, i % 2 ? 'transaction_invalid' : undefined);
+    }
+    advance(config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX - 1);
+    await vote('split', 8);
+    await vote('split', 9, 'peer_error');
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(stop.mock.callCount(), 0);
+    advance(1);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(stop.mock.callCount(), 1);
+});
+
+test('a watchdog tick expires all stalled second rounds without repeating the startup grace', async t => {
+    const {consensus, stop, start, vote, advance} = setup(t);
+    consensus._lastTransactionValidatedTimestamp = undefined;
+    const first = start('first');
+    const second = start('second');
+    for (let i = 0; i < 8; i++) {
+        await vote('first', i);
+        await vote('second', i, 'transaction_double_spend');
+    }
+    advance(config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(first.resolve.mock.callCount(), 1);
+    assert.equal(second.resolve.mock.callCount(), 1);
+    assert.deepEqual(consensus._validationWatchDogState, {});
+    assert.equal(stop.mock.callCount(), 0);
 });

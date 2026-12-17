@@ -284,9 +284,9 @@ function setupPeerConsensus(t, inputs = []) {
     t.mock.method(consensus, '_selectNodesForConsensusRound', () => [socket]);
     const timers = t.mock.method(global, 'setTimeout', () => {});
     const requests = [];
-    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id}, ws) => {
+    t.mock.method(peer, 'transactionValidationRequest', ({transaction_id, request_id}, ws) => {
         const request = deferred();
-        requests.push({...request, transactionID: transaction_id, ws});
+        requests.push({...request, transactionID: transaction_id, requestID: request_id, ws});
         return request.promise;
     });
     return {...fixture, timers, requests};
@@ -332,7 +332,7 @@ test('watchdog status distinguishes discarded replies from pending votes and dec
         reason: 'watchdog', round: 0, votes: 1, required: config.CONSENSUS_ROUND_NODE_COUNT,
         pending: 1, registeredPeers: 6, requests: 6, accepted: 5, declined: 1,
         declineReasons: {busy: 0, capacity: 0, missing_version: 0, incompatible_version: 0, unknown: 1},
-        ackTimeouts: 0, requestErrors: 0, peerErrors: 1, depthLimit: 1,
+        ackTimeouts: 0, requestErrors: 0, peerErrors: 1, validatorTimeouts: 0, depthLimit: 1,
         otherAbstentions: 0, missingTransaction: 0, discardedMissingInputs: 1,
         emptyPeerSelections: 4, expiredPending: 0
     });
@@ -417,6 +417,111 @@ test('version declines use the longest cooldown and appear in completed round lo
         args[0] === '[wallet-transaction-consensus-status] validation requests');
     assert.deepEqual(JSON.parse(summary.arguments[2]).declineReasons,
         {busy: 0, capacity: 0, missing_version: 1, incompatible_version: 1, unknown: 0});
+    consensus.clearState();
+    await validation;
+});
+
+test('active traffic cannot keep an old request alive or shorten another validator’s processing time', async t => {
+    const {consensus, reads, requests, addValidator} = setupValidators(t, ['old']);
+    const originalWait = config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    config.CONSENSUS_VALIDATION_WAIT_TIME_MAX = 60000;
+    t.after(() => config.CONSENSUS_VALIDATION_WAIT_TIME_MAX = originalWait);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'payment');
+    const round = consensus._consensusRoundState.payment;
+    const replies = round.consensus_round_response[0];
+    addValidator('later');
+    requests[0].resolve({type: 'validation_start'});
+    await flush();
+    now += 12000;
+    addValidator('voter');
+    requests[1].resolve({type: 'validation_start'});
+    await flush();
+    requests[2].resolve({type: 'validation_start'});
+    await flush();
+    const vote = {transaction_id: 'payment', valid: true};
+    consensus.processTransactionValidationResponse(vote, requests[2].ws);
+
+    now += 48000;
+    addValidator('fresh');
+    round.requestPeerValidation();
+    assert.equal(round.timestamp, now);
+    addValidator('replacement');
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(round.roundStats.expiredPending, 1);
+    assert.equal(replies.old, undefined);
+    assert.ok(replies.later);
+    assert.ok(replies.fresh);
+    assert.equal(replies.voter.response, vote);
+    assert.equal(requests.length, 5);
+    assert.equal(requests[4].ws.nodeID, 'replacement');
+    assert.equal(consensus._validatorBackoff.has('old'), true);
+
+    now += 12000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(round.roundStats.expiredPending, 2);
+    assert.equal(replies.later, undefined);
+    assert.ok(replies.fresh);
+    assert.equal(replies.voter.response, vote);
+    consensus.clearState();
+    await validation;
+});
+
+test('eight votes allow two spare requests and only a matching timeout opens a replacement slot', async t => {
+    const {consensus, reads, requests, log} = setupValidators(t, Array.from({length: 14}, (_, i) => 'peer-' + i));
+    const originalCount = config.CONSENSUS_ROUND_NODE_COUNT;
+    config.CONSENSUS_ROUND_NODE_COUNT = 8;
+    t.after(() => config.CONSENSUS_ROUND_NODE_COUNT = originalCount);
+    const validation = consensus.doValidateTransaction();
+    await select(reads[0], 'payment');
+    const round = consensus._consensusRoundState.payment;
+    const replies = round.consensus_round_response[0];
+    for (let i = 0; i < 10; i++) {
+        round.requestPeerValidation();
+    }
+    assert.equal(requests.length, 10); // Includes requests still waiting for an acknowledgment.
+    for (const request of requests) {
+        request.resolve({type: 'validation_start'});
+    }
+    await flush();
+    assert.equal(requests.length, 10);
+    const vote = {transaction_id: 'payment', valid: true};
+    for (let i = 0; i < 7; i++) {
+        consensus.processTransactionValidationResponse(vote, requests[i].ws);
+    }
+    const pending = () => Object.values(replies).filter(entry => !entry.response).length;
+    assert.equal(pending(), 3);
+    const slow = requests[7];
+    const timeout = {transaction_id: 'payment', valid: false, cause: 'consensus_timeout', request_id: slow.requestID};
+    assert.ok(slow.requestID);
+    consensus.processTransactionValidationResponse({...timeout, request_id: 'stale'}, slow.ws);
+    consensus.processTransactionValidationResponse({...timeout, request_id: undefined}, slow.ws);
+    consensus.processTransactionValidationResponse(timeout, {...slow.ws, connectionID: 'previous'});
+    consensus.processTransactionValidationResponse({...timeout, request_id: requests[0].requestID}, requests[0].ws);
+    assert.equal(replies[requests[0].ws.nodeID].response, vote);
+    assert.equal(round.roundStats.validatorTimeouts, 0);
+    assert.equal(requests.length, 10);
+
+    consensus.processTransactionValidationResponse(timeout, slow.ws);
+    consensus.processTransactionValidationResponse(timeout, slow.ws);
+    round.requestPeerValidation();
+    assert.equal(round.roundStats.validatorTimeouts, 1);
+    assert.equal(round.roundStats.peerErrors, 0);
+    assert.equal(round.consensus_round_count, 0);
+    assert.equal(round.consensus_round_invalid_count, 0);
+    assert.equal(requests.length, 11);
+    assert.equal(pending(), 3);
+    assert.equal(replies[slow.ws.nodeID], undefined);
+    assert.equal(consensus._validatorBackoff.has(slow.ws.nodeID), true);
+
+    consensus.processTransactionValidationResponse(vote, requests[8].ws);
+    assert.equal(round.consensus_round_count, 1);
+    assert.equal(round.consensus_round_validation_count, 1);
+    const summary = log.mock.calls.find(({arguments: args}) =>
+        args[0] === '[wallet-transaction-consensus-status] validation requests');
+    assert.equal(JSON.parse(summary.arguments[2]).validatorTimeouts, 1);
     consensus.clearState();
     await validation;
 });

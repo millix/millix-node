@@ -72,11 +72,12 @@ test('a validation timeout leaves other pending acknowledgments intact', async t
 test('a stale request cannot consume the acknowledgment for a retry on the same connection', async t => {
     const timers = trackTimers(t);
     const ws = socket(1);
-    const previous = peer.transactionValidationRequest(payment, ws);
-    const retry = peer.transactionValidationRequest(payment, ws);
+    const previous = peer.transactionValidationRequest({...payment, request_id: 'first'}, ws);
+    const retry = peer.transactionValidationRequest({...payment, request_id: 'second'}, ws);
     await assert.rejects(previous, error => error === 'node_request_superseded');
+    eventBus.emit(event, {...payment, request_id: 'first', type: 'validation_start'}, ws);
     assert.equal(timers.size, 1);
-    const reply = {...payment, type: 'node_not_available', reason: 'busy'};
+    const reply = {...payment, request_id: 'second', type: 'node_not_available', reason: 'busy'};
     eventBus.emit(event, reply, ws);
     assert.equal(timers.size, 0);
     assert.equal(await retry, reply);

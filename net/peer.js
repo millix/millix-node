@@ -814,7 +814,13 @@ class Peer {
                     }
                 }
             };
-            const listener = (data, ws) => findRequest(ws)?.finish(null, data);
+            const listener = (data, ws) => {
+                const request = findRequest(ws);
+                // Older validators may omit the ID. A tagged reply belongs only to its own attempt.
+                if (request && (data?.request_id === undefined || data.request_id === request.requestID)) {
+                    request.finish(null, data);
+                }
+            };
             group = {requests, listener, findRequest};
             this.pendingValidationAcks.set(messageID, group);
             eventBus.on(messageID, listener);
@@ -860,10 +866,9 @@ class Peer {
                 console.log('[peer] received validation response for ', content.transaction_id, ' from node ', ws.node);
                 resolve(reply);
             };
-            // Retries on this connection have no separate wire ID. Keep
-            // only the current attempt eligible for the acknowledgment.
+            // Only the current attempt needs a listener on this connection.
             const previous = findRequest(ws);
-            const request = {nodeID: ws.nodeID, connectionID: ws.connectionID, finish};
+            const request = {nodeID: ws.nodeID, connectionID: ws.connectionID, requestID: content.request_id, finish};
             requests.add(request);
             previous?.finish('node_request_superseded');
             timeout = setTimeout(() => finish('node_timeout'), config.NETWORK_LONG_TIME_WAIT_MAX * 15);

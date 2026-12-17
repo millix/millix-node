@@ -12,6 +12,7 @@ function setup(version) {
     const messages = [];
     const ws = {
         nodeID             : 'requester',
+        connectionID       : 'connection',
         nodeConnectionReady: true,
         features           : version ? {version} : undefined,
         send               : payload => messages.push(JSON.parse(payload))
@@ -60,14 +61,76 @@ test('a busy requester keeps its active validation slot and can still get a cach
     const miss = {transaction_id: 'missing', type: 'validation_response', valid: false, cause: 'transaction_not_found'};
     cache.setCacheItem('validation', 'missing', miss);
     t.after(() => cache.removeCacheItem('validation', 'missing'));
-    consensus.processTransactionValidationRequest({transaction_id: 'missing'}, ws);
-    assert.equal(messages[2].content.type, 'validation_start');
+    consensus.processTransactionValidationRequest({transaction_id: 'missing', request_id: 'third'}, ws);
+    assert.deepEqual(messages[2].content, {transaction_id: 'missing', type: 'validation_start', request_id: 'third'});
     assert.deepEqual(messages[3].content, miss);
+    assert.equal(miss.request_id, undefined);
     assert.equal(validate.mock.callCount(), 1);
     assert.equal(consensus._transactionValidationState[ws.nodeID], slot);
 });
 
-test('a late result from an expired validation cannot release a replacement slot or send a vote', async t => {
+test('a validation deadline check immediately sends a non-voting result and releases the slot', async t => {
+    const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
+    const log = t.mock.method(console, 'log', () => {});
+    t.mock.method(network, 'getWebSocketByID', id => id === ws.connectionID ? ws : null);
+    t.mock.method(consensus, '_validateTransaction', async (id, nodeID) => {
+        consensus._transactionValidationState[nodeID].timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+        consensus._checkValidationTime({nodeID}, 1);
+    });
+    const request = {transaction_id: 'payment', request_id: 'first-attempt'};
+    consensus.processTransactionValidationRequest(request, ws);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(consensus._transactionValidationState[ws.nodeID], undefined);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.deepEqual(messages, [{
+        type   : 'transaction_validation_response:payment',
+        content: {...request, type: 'validation_start'}
+    }, {
+        type   : 'transaction_validation_response',
+        content: {...request, type: 'validation_response', valid: false, cause: 'consensus_timeout'}
+    }]);
+    assert.ok(log.mock.calls.some(({arguments: fields}) =>
+        fields[0].startsWith('[wallet-transaction-consensus-status]') && fields.includes('payment') && fields.includes(ws.nodeID)));
+    assert.equal(cache.getCacheItem('validation', 'payment'), null);
+});
+
+test('malformed or oversized attempt IDs are omitted from acknowledgments and timeouts', async t => {
+    const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
+    t.mock.method(network, 'getWebSocketByID', () => ws);
+    t.mock.method(consensus, '_validateTransaction', async () => {
+        throw {cause: 'consensus_timeout'};
+    });
+    for (const request_id of ['', 'x'.repeat(65), {untrusted: 'value'}]) {
+        consensus.processTransactionValidationRequest({transaction_id: 'payment', request_id}, ws);
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(messages.length, 6);
+    assert.ok(messages.every(message => !('request_id' in message.content)));
+});
+
+test('validation finishing at its deadline returns a timeout even before the next watchdog tick', async t => {
+    const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
+    t.mock.method(network, 'getWebSocketByID', () => ws);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(consensus, '_validateTransaction', async id => {
+        now += config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+        if (id === 'invalid') {
+            throw {cause: 'transaction_invalid'};
+        }
+    });
+    for (const id of ['payment', 'invalid']) {
+        messages.length = 0;
+        consensus.processTransactionValidationRequest({transaction_id: id}, ws);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(messages.length, 2);
+        assert.equal(messages[1].content.cause, 'consensus_timeout');
+        assert.equal(messages[1].content.valid, false);
+    }
+    assert.equal(consensus._transactionValidationState[ws.nodeID], undefined);
+});
+
+test('the watchdog sends one timeout before a late result and preserves the replacement slot', async t => {
     const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
     t.mock.method(network, 'getWebSocketByID', () => ws);
     const validate = t.mock.method(consensus, '_validateTransaction', () => new Promise(() => {}));
@@ -80,12 +143,36 @@ test('a late result from an expired validation cannot release a replacement slot
             }
         });
         consensus.processTransactionValidationRequest({transaction_id: 'old'}, ws);
+        const context = consensus._createValidationContext(ws.nodeID);
         consensus._transactionValidationState[ws.nodeID].timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
         const cleanup = consensus.doConsensusTransactionValidationWatchDog();
         consensus.processTransactionValidationRequest({transaction_id: 'new'}, ws);
         await cleanup;
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(consensus._transactionValidationState[ws.nodeID].transaction_id, 'new');
-        assert.deepEqual(messages.map(message => message.content.type), ['validation_start', 'validation_start']);
+        assert.throws(() => consensus._checkValidationTime(context, 1), {cause: 'consensus_timeout'});
+        assert.deepEqual(messages.map(message => message.content.type), ['validation_start', 'validation_response', 'validation_start']);
+        assert.deepEqual(messages[1], {
+            type   : 'transaction_validation_response',
+            content: {transaction_id: 'old', type: 'validation_response', valid: false, cause: 'consensus_timeout'}
+        });
     }
+});
+
+test('a validator cannot send a stale timeout after clearState or a disconnected request', async t => {
+    const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
+    const socket = t.mock.method(network, 'getWebSocketByID', () => ws);
+    t.mock.method(consensus, '_validateTransaction', async () => {
+        throw {cause: 'consensus_timeout'};
+    });
+    consensus.processTransactionValidationRequest({transaction_id: 'cleared'}, ws);
+    consensus.clearState();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(socket.mock.callCount(), 0);
+
+    socket.mock.mockImplementation(() => null);
+    consensus.processTransactionValidationRequest({transaction_id: 'disconnected'}, ws);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(consensus._transactionValidationState[ws.nodeID], undefined);
+    assert.deepEqual(messages.map(message => message.content.type), ['validation_start', 'validation_start']);
 });
