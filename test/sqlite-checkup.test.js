@@ -57,6 +57,65 @@ test('SQLite checkup rechecks current spenders and output flags in each atomic r
     assert.deepEqual(await all('SELECT transaction_id FROM transaction_output WHERE is_spent = 0'), [{transaction_id: 'repair'}]);
 });
 
+test('SQLite checkup resumes inside a repeated source and probes the exact output before repairing siblings', {skip: isMysql}, async t => {
+    const db = await openTestDatabase(t, 'shard');
+    const repository = new Transaction(db);
+    const run = promisify(db.run).bind(db);
+    const all = promisify(db.all).bind(db);
+    await run(`WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 127)
+        ${outputs} SELECT 'wide', n, 1, 1, 1, 's', 'a', 'k', 1 FROM seq`);
+    await run(`${outputs} VALUES ('mixed', 0, 1, 1, 1, 's', 'a', 'k', 1)`);
+    // The highest ID was inserted first. Its last position is on a later
+    // page of the same ID. A cursor on the ID alone would skip that repair.
+    for (const id of ['wide', 'mixed']) {
+        await run(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 300)
+            ${inputs} SELECT ? || n, 0, ?, 0, 3, 's' FROM seq`, [id, id]);
+        // A live spender beyond the reader's bounded probe must veto an update.
+        await run(`${inputs} VALUES (?, 0, ?, 0, 1, 's')`, ['live-' + id, id]);
+        if (id === 'wide') {
+            await run(`${inputs} VALUES ('repair', 0, 'wide', 127, 3, 's')`);
+        }
+    }
+
+    const read = t.mock.method(repository, '_allRows');
+    await repository.checkup();
+    assert.deepEqual(await all('SELECT transaction_id FROM transaction_output WHERE is_spent = 1'), [{transaction_id: 'mixed'}]);
+    const pages = read.mock.calls.filter(call => call.arguments[0].includes('checkup.id'));
+    assert.ok(pages.length > 2);
+    const [sql, bindings] = pages[1].arguments;
+    const plan = await all('EXPLAIN QUERY PLAN ' + sql, bindings);
+    assert.ok(plan.some(row => /status=\? AND output_transaction_id=\? AND rowid>\?/.test(row.detail)), 'seeks past duplicate rows');
+    assert.ok(plan.some(row => /SEARCH o USING INDEX .*\(transaction_id=\? AND output_position=\?\)/.test(row.detail)), 'avoids sibling output scans');
+});
+
+test('a legacy SQLite database missing the status index pages even through long clean ranges', {skip: isMysql}, async t => {
+    const db = await openTestDatabase(t, 'main');
+    const repository = new Transaction(db);
+    const run = promisify(db.run).bind(db);
+    const all = promisify(db.all).bind(db);
+    await run('DROP INDEX idx_transaction_input_status_output_transaction_id');
+    await run(`${outputs} VALUES ('target', 0, 1, 1, 1, 's', 'a', 'k', 1), ('later', 0, 1, 1, 1, 's', 'a', 'k', 1)`);
+    await run(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 700)
+        ${inputs} SELECT 'live-' || n, 0, 'ordinary', 0, 1, 's' FROM seq`);
+    await run(`${inputs} VALUES ('invalid', 0, 'target', 0, 3, 's')`);
+    let pages = 0;
+    const read = repository._allRows.bind(repository);
+    t.mock.method(repository, '_allRows', async (sql, params) => {
+        const rows = await read(sql, params);
+        if (sql.includes('checkup.id') && ++pages === 1) {
+            await run(`${inputs} VALUES ('arrived', 0, 'later', 0, 3, 's')`);
+            const plan = await all('EXPLAIN QUERY PLAN ' + sql, params);
+            assert.ok(plan.some(row => /SEARCH transaction_input USING INTEGER PRIMARY KEY/.test(row.detail)));
+        }
+        return rows;
+    });
+    await repository.checkup();
+    assert.ok(pages > 2);
+    assert.deepEqual(await all('SELECT transaction_id FROM transaction_output WHERE is_spent = 1'), [{transaction_id: 'later'}]);
+    await repository.checkup();
+    assert.deepEqual(await all('SELECT transaction_id FROM transaction_output WHERE is_spent = 1'), []);
+});
+
 test('SQLite checkup pages invalid inputs on a reader and lets queued writes through between batches', {timeout: 30000}, async t => {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'millix-checkup-'));
     const pool = new Pool(directory, 'shard.sqlite', path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 2);

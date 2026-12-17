@@ -153,6 +153,12 @@ The node logs `[wallet-transaction-consensus-status] consensus backlog` at start
 
 `transaction_validation_count` increases once a valid consensus decision has been verified on every stored copy. A `validation timing` line describes work performed for a peer. The wallet-specific unstable count tracks matching outputs and the legacy ledger counts refresh separately.
 
+When a busy validator announces a vacancy, `capacityHintRequests` counts requests sent using that notice and `capacityHintAccepted` counts how many the validator admitted. These counters appear in the round logs when used. Only a validation response can contribute a vote.
+
+With all slots occupied and another eligible transaction waiting, `draining stalled round` means the node has stopped sending new requests for one first round with zero votes. This can happen after one full validation window if a validator timed out, or after two windows for admission delays alone. Outstanding requests keep their deadlines. A counted vote cancels the handoff. Otherwise the transaction goes through the usual retry delay. When two stalled retries are due together, the scheduler gives a fresh candidate a turn if one is available.
+
+SQLite slow-operation logs use the `maintenance` field to distinguish `checkup`, `spendQueuePage`, `consensusBacklog` and `competingInputs`. The last of these reads current spends for the requested outputs. SQLite workers reuse prepared statements only, and validators independently verify the competing transactions on each request.
+
 ## How to Contribute
 
 Anyone and everyone is welcome to contribute. Please take a moment to review the [guidelines for contributing](CONTRIBUTING.md).

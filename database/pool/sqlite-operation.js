@@ -16,6 +16,9 @@ const maintenance = [
     [/^UPDATE transaction_output SET status\s*=\s*2\b/i, 'expireTransactionsOnShard'],
     [/^CREATE TEMPORARY TABLE transaction_unspent\b/i, 'checkup'],
     [/^(?:SELECT MAX\(checkup\.id\)|UPDATE transaction_output AS checkup\b)/i, 'checkup'],
+    [/^SELECT o\.rowid AS cursor, o\.create_date AS cursor_date, o\.transaction_id\b/i, 'spendQueuePage'],
+    [/^SELECT \(SELECT COUNT\(\*\) FROM `transaction` t WHERE t\.is_stable = 0 AND t\.status <> 3 AND t\.create_date < \?/i, 'consensusBacklog'],
+    [/^SELECT (?:i\.transaction_id, i\.output_transaction_id, i\.output_position|JSON_GROUP_ARRAY\(JSON_ARRAY\(i\.transaction_id, s\.key\)\) AS spends) FROM /i, 'competingInputs'],
     [/^UPDATE ['"`]?transaction['"`]? AS t SET is_stable\s*=\s*1\b/i, 'updateTransactionAsStable']
 ];
 

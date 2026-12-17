@@ -614,7 +614,10 @@ export default Base => class TransactionReadMysql extends Base {
         const single = inputs.length === 1;
         const sources = single ? '' :
                         `WITH source(output_transaction_id, output_position) AS (VALUES ${inputs.map(() => 'ROW(?, ?)').join(', ')}) `;
-        const probe = schema => single ? this._singleCompetingInputQuery(schema) : `
+        const probe = schema => single ? `
+            SELECT i.transaction_id, i.output_transaction_id, i.output_position
+            FROM ${schema}transaction_input i JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?` : `
             SELECT i.transaction_id, i.output_transaction_id, i.output_position
             FROM source s
             JOIN ${schema}transaction_input i ON i.output_transaction_id = s.output_transaction_id AND i.output_position = s.output_position

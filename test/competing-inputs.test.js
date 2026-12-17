@@ -8,6 +8,8 @@ import config from '../core/config/config';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import ValidationWork from '../core/wallet/validation-work';
 import {Database} from '../database/database';
+import {Pool} from '../database/pool/pool';
+import {describeOperation} from '../database/pool/sqlite-operation';
 import TransactionMysql from '../database/repositories/mysql/transaction';
 import {isMysql, openTestDatabase} from './database';
 import {buildTransaction, escrowInput, newKey, walletAddress} from './helper';
@@ -107,6 +109,8 @@ test('one fresh indexed probe covers shard zero and the first attached shard wit
     assert.equal(work.snapshot().pairedLookups, 3);
     if (!isMysql) {
         for (const {arguments: [sql, parameters]} of queries) {
+            assert.equal(describeOperation({type: 'all', data: {sql}}).maintenance, 'competingInputs');
+            assert.ok(parameters.length <= 3);
             const plan = await promisify(shard.database.all).call(shard.database, 'EXPLAIN QUERY PLAN ' + sql, parameters);
             assert.equal(plan.filter(row => /SEARCH i USING INDEX .*\(output_transaction_id=\? AND output_position=\?\)/.test(row.detail)).length, 2);
             assert.equal(plan.filter(row => /SEARCH t USING COVERING INDEX .*\(transaction_id=\?\)/.test(row.detail)).length, 2);
@@ -114,6 +118,46 @@ test('one fresh indexed probe covers shard zero and the first attached shard wit
     }
     t.mock.method(other, 'listCompetingTransactionInputs', async () => { throw Error('unreadable index'); });
     await assert.rejects(lookup(inputs), {cause: 'peer_error', transaction_id_fail: 'target'});
+});
+
+test('a SQLite worker reuses probes without retaining bindings, snapshots or failed reads', {skip: isMysql}, async t => {
+    const {main} = await openLedger(t);
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'millix-probes-'));
+    const pool = new Pool(dir, 'shard.sqlite', path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 1);
+    t.after(async () => {
+        await promisify(pool.close).call(pool);
+        await rm(dir, {recursive: true, force: true});
+    });
+    await pool.initialize();
+    const exec = promisify(pool.exec).bind(pool);
+    const shard = new (Database.repositoryClass('Transaction'))(pool);
+    const lookup = (inputs, id = 'target') => shard.listCompetingTransactionInputs(id, inputs, true);
+    const a = source('funding', 0);
+    const b = source('funding', 1);
+    const late = {transaction_id: 'late', ...b};
+    await assert.rejects(lookup([b]), /no such table/);
+    await attachRoot(t, main, shard);
+    assert.deepEqual(await lookup([b]), []);
+    assert.deepEqual(await lookup([a, b]), []);
+    await exec(`
+        INSERT INTO shard_zero.\`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, status)
+        VALUES ('late', 's', 1, 'n', 'h', 3);
+        INSERT INTO shard_zero.transaction_input (transaction_id, shard_id, input_position, output_transaction_id, output_position, status, is_double_spend)
+        VALUES ('late', 's', 0, 'funding', 1, 3, 1);`);
+    assert.deepEqual(await lookup([b]), [late]);
+    assert.deepEqual(await lookup([a, b]), [late]);
+    assert.deepEqual(await lookup([a]), []);
+    assert.deepEqual(await lookup([b, a]), [late]);
+    assert.deepEqual(await lookup([b, a], 'late'), []);
+    await exec('ALTER TABLE shard_zero.transaction_input RENAME TO hidden');
+    await assert.rejects(lookup([b]), /no such table/);
+    await exec('ALTER TABLE shard_zero.hidden RENAME TO transaction_input');
+    assert.deepEqual(await lookup([b]), [late]);
+    await exec('DETACH DATABASE shard_zero');
+    await assert.rejects(lookup([b]), /no such table/);
+    await attachRoot(t, main, shard);
+    assert.deepEqual(await lookup([b]), []);
+    assert.deepEqual(await lookup([a, b]), []);
 });
 
 test('a spend moving between SQLite snapshots is probed again in source-first order', {skip: isMysql}, async t => {

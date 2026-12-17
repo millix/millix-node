@@ -196,3 +196,57 @@ test('a wallet payment set aside comes back once its wait is over, while newer p
     [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
     assert.equal(selected.transaction_id, 'set-aside');
 });
+
+test('two stalled payments cannot reclaim both slots when a fresh candidate is available', async t => {
+    const {main, other, consensus, now} = await setup(t);
+    let ms = now * 1000;
+    t.mock.method(Date, 'now', () => ms);
+    const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
+    for (const [index, id] of ['first', 'second'].entries()) {
+        await addTransaction(main, id, now - 600 + index, now - 600, walletKey);
+        consensus._stalledTransactions.add(id);
+        consensus._setAside(id, 60000);
+    }
+    await addTransaction(other, 'third', now - 60, now, walletKey);
+    await addTransaction(other, 'general', now - 120, now - 120);
+    ms += 60000;
+    // The oldest retry retains a turn even with fresh work waiting.
+    assert.equal((await select())[0].transaction_id, 'first');
+    consensus._consensusRoundState.first = {active: true};
+    let [candidate, isWallet] = await select();
+    assert.equal(candidate.transaction_id, 'third');
+    assert.equal(isWallet, true);
+    await other.setTransactionAsStable('third');
+    await other.setOutputAsStable('third');
+    [candidate, isWallet] = await select();
+    assert.equal(candidate.transaction_id, 'general');
+    assert.equal(isWallet, false);
+    // An empty queue of fresh candidates never wastes a free slot.
+    await other.setTransactionAsStable('general');
+    [candidate, isWallet] = await select();
+    assert.equal(candidate.transaction_id, 'second');
+    assert.equal(isWallet, true);
+    assert.equal(consensus._transactionRetryAttempt.second, 1);
+    assert.equal(consensus.getRetryTransactionList().second, ms);
+    consensus.removeFromRetryTransactions('second');
+    assert.equal(consensus._stalledTransactions.has('second'), false);
+});
+
+test('a backlog probe never scans rejected wallet outputs and empty selections rate-limit that scan', async t => {
+    const {main, consensus, now} = await setup(t);
+    let ms = now * 1000;
+    t.mock.method(Date, 'now', () => ms);
+    const read = t.mock.method(main, 'listTransactionOutput');
+    const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
+    await select();
+    assert.equal(read.mock.callCount(), 0);
+    consensus.getRejectedTransactionList().add('unavailable');
+    await consensus._findPendingTransaction(consensus._validationReservations, true);
+    assert.equal(read.mock.callCount(), 0);
+    await select();
+    await select();
+    assert.equal(read.mock.callCount(), 1);
+    ms += 60000;
+    await select();
+    assert.equal(read.mock.callCount(), 2);
+});

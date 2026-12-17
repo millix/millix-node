@@ -6,7 +6,7 @@ const BUSY_TIMEOUT_MS = 1500;
 const RETRY_DELAYS_MS = [25, 75];
 const RETRY_WINDOW_MS = 250;
 
-function execute(database, method, sql, parameters, callback) {
+function execute(database, method, sql, parameters, callback, prepared) {
     const begin = method === 'run' && sql === 'BEGIN IMMEDIATE';
     const read = (method === 'get' || method === 'all') && /^\s*SELECT\b/i.test(sql);
     const started = Date.now();
@@ -14,6 +14,11 @@ function execute(database, method, sql, parameters, callback) {
     let lockCode;
 
     function complete(error, data) {
+        if (error && prepared) {
+            // Release any failed statement before a retry or the next job.
+            prepared.get(sql)?.finalize();
+            prepared.delete(sql);
+        }
         const code = error?.code || error?.message?.split(':', 1)[0];
         if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {
             lockCode = code;
@@ -40,7 +45,20 @@ function execute(database, method, sql, parameters, callback) {
     }
 
     function attempt() {
-        if (method === 'exec') {
+        if (prepared) {
+            const statement = prepared.get(sql);
+            if (statement) {
+                return statement.all(parameters, complete);
+            }
+            database.prepare(sql, function(error) {
+                if (error) {
+                    return complete(error);
+                }
+                prepared.set(sql, this);
+                this.all(parameters, complete);
+            });
+        }
+        else if (method === 'exec') {
             database.exec(sql, complete);
         }
         else {

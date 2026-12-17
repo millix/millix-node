@@ -12,6 +12,7 @@ import wallet from '../core/wallet/wallet';
 import walletSync, {WalletSync} from '../core/wallet/wallet-sync';
 import WalletSyncQueue, {WalletSyncCancellation} from '../core/wallet/wallet-sync-queue';
 import database from '../database/database';
+import {describeOperation} from '../database/pool/sqlite-operation';
 import SqliteStore from '../database/queue-sqlite';
 import Transaction from '../database/repositories/transaction';
 
@@ -91,6 +92,25 @@ async function expectedOutputs(repository, walletOnly, walletQueue) {
     walletOnly ? [walletKey] : [walletKey, externalKey], callback));
     return rows.map(row => `${row.transaction_id}_${row.shard_id}_${row.output_position}`);
 }
+
+test('SQLite walks the wallet cursor index without sorting or skipping fully spent pages', async t => {
+    const main = await openShard(t, SHARD_ZERO_NAME, 200);
+    await callbackResult(callback => main.database.run('UPDATE transaction_output SET is_spent = 1 WHERE rowid <= 40', callback));
+    const end = await main.getSpendQueueEnd('wallet', walletKey);
+    const read = t.mock.method(main, '_readSpendQueueRows');
+    const page = await main.getWalletSpendQueuePage(walletKey, null, end, 10);
+    assert.equal(page.length, 10);
+    assert.ok(page.every(row => !row.eligible));
+    const next = await main.getWalletSpendQueuePage(walletKey, page.at(-1), end, 10);
+    assert.equal(next[0].cursor, 41);
+    assert.equal(next[0].eligible, 1);
+    for (const {arguments: [sql, parameters]} of read.mock.calls) {
+        assert.equal(describeOperation({type: 'all', data: {sql}}).maintenance, 'spendQueuePage');
+        const plan = await callbackResult(callback => main.database.all('EXPLAIN QUERY PLAN ' + sql, parameters, callback));
+        assert.ok(plan.some(row => /SEARCH o USING INDEX idx_transaction_output_address_key_identifier_create_date/.test(row.detail)));
+        assert.ok(!plan.some(row => /TEMP B-TREE/.test(row.detail)));
+    }
+});
 
 test('seeds the wallet backlog offline in bounded pages without retaining tickets', async t => {
     const {sync, main, second} = await setup(t, false, 12000);

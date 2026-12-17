@@ -153,6 +153,8 @@ test('slow job descriptions use only known SQL labels, never free-form identifie
     assert.equal(describe('PRAGMA wal_checkpoint(TRUNCATE)').maintenance, 'wal_checkpoint');
     assert.equal(describe('DROP TABLE IF EXISTS transaction_expired; ...').maintenance, 'expireTransactionsOnShard');
     assert.equal(describe('DROP TABLE IF EXISTS transaction_input_chain; ...').maintenance, 'setPathAsStableFrom');
+    assert.equal(describe('SELECT (SELECT COUNT(*) FROM `transaction` t WHERE t.is_stable = 0 AND t.status <> 3 AND t.create_date < ?) AS eligible').maintenance,
+        'consensusBacklog');
     assert.equal(describe("UPDATE 'transaction' AS t SET is_stable = 1 WHERE transaction_id = 'private'").maintenance,
         'updateTransactionAsStable');
     assert.deepEqual(describe('DELETE FROM private_table WHERE id = "private"'), {operation: 'exec', statement: 'DELETE'});

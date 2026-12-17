@@ -4,8 +4,25 @@ import path from 'path';
 import fs from 'fs';
 import runTransaction from './run-transaction.cjs';
 import sqliteLock from './sqlite-lock.cjs';
+import competingInputs from '../repositories/sqlite-competing-inputs.cjs';
 
 let database;
+
+// Each worker owns a single connection and runs one job at a time. Reuse
+// bytecode for six fixed SQL shapes only. Every call binds fresh parameters
+// and reads a new SQLite snapshot, including after any competing spend.
+const probeBindings = new Map([
+    ...Object.values(competingInputs.single).map(sql => [sql, 3]),
+    ...Object.values(competingInputs.batch).map(sql => [sql, 2])
+]);
+const prepared = new Map();
+
+function clearProbes() {
+    for (const statement of prepared.values()) {
+        statement.finalize();
+    }
+    prepared.clear();
+}
 
 function initializeDB(databaseRootFolder, databaseName, initializeScriptFile) {
     return new Promise((resolve, reject) => {
@@ -61,18 +78,25 @@ parentPort.on('message', ({
                     throw Error(e)
                 });
     } else if (type === 'close') {
-        database.close(() => {
-            parentPort.postMessage({type: 'close_response', closed: true});
-            setImmediate(() => process.exit(0))
-        })
+        clearProbes();
+        // Let sqlite3 finish its native close callback before the caller can
+        // exit the process in response to our acknowledgement.
+        database.close(err => setImmediate(() => {
+            parentPort.postMessage({type: 'close_response', closed: !err, err});
+            parentPort.close();
+        }));
     } else if (type === 'all' || type === 'get' || type === 'run' || type === 'exec') {
         const {
             sql,
             parameters
         } = data;
+        if (prepared.size && /^(?:ATTACH|DETACH)\b/i.test(sql.trimStart())) {
+            clearProbes();
+        }
+        const reusable = type === 'all' && Array.isArray(parameters) && probeBindings.get(sql) === parameters.length;
         sqliteLock.execute(database, type, sql, parameters, (err, data) => {
             parentPort.postMessage({err, data});
-        });
+        }, reusable ? prepared : null);
     } else if (type === 'transaction') {
         runTransaction(database, data.parameters)
             .then(changes => parentPort.postMessage({data: changes}))

@@ -13,6 +13,7 @@ import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import runTransaction from '../pool/run-transaction.cjs';
+import competingInputs from './sqlite-competing-inputs.cjs';
 import {singleValidationQuery} from './validation-metadata';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
@@ -2155,36 +2156,19 @@ export default class Transaction {
         return matches;
     }
 
-    _singleCompetingInputQuery(schema) {
-        return `SELECT i.transaction_id, i.output_transaction_id, i.output_position
-                FROM ${schema}transaction_input i JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
-                WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?`;
-    }
-
     async _readCompetingInputBatch(transactionID, inputs, includeShardZero) {
-        // For a refresh, send the exact pairs across the worker boundary
-        // together. Drive the indexed probes from the short JSON array and
-        // return one packed row per database, including for an empty result.
         const single = inputs.length === 1;
-        const probe = schema => single ? this._singleCompetingInputQuery(schema) : `
-            SELECT JSON_GROUP_ARRAY(JSON_OBJECT('transaction_id', i.transaction_id,
-                   'output_transaction_id', i.output_transaction_id, 'output_position', i.output_position)) AS spends
-            FROM JSON_EACH(?) s CROSS JOIN ${schema}transaction_input i
-            JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE i.output_transaction_id = JSON_EXTRACT(s.value, '$[0]')
-              AND i.output_position = JSON_EXTRACT(s.value, '$[1]') AND i.transaction_id <> ?`;
+        const probe = single ? competingInputs.single : competingInputs.batch;
         const parameters = single ? [inputs[0].output_transaction_id, inputs[0].output_position, transactionID] :
                            [JSON.stringify(inputs.map(input => [input.output_transaction_id, input.output_position])), transactionID];
         const revision = this._pruneRevision;
-        let rows = includeShardZero ?
-                   await this._allRows(`${probe('shard_zero.')} UNION ALL ${probe('main.')}`, parameters.concat(parameters)) :
-                   await this._allRows(probe('main.'), parameters);
+        let rows = await this._allRows(includeShardZero ? probe.paired : probe.main, parameters);
         // SQLite can open the destination snapshot before the attached
         // source, regardless of UNION order. If pruning moved a spend
         // during the read, probe zero first to avoid missing both copies.
         if (includeShardZero && revision !== this._pruneRevision) {
-            const root = await this._allRows(probe('shard_zero.'), parameters);
-            rows = root.concat(await this._allRows(probe('main.'), parameters));
+            const root = await this._allRows(probe.root, parameters);
+            rows = root.concat(await this._allRows(probe.main, parameters));
         }
         if (single) {
             return rows;
@@ -2192,7 +2176,10 @@ export default class Transaction {
         if (rows.length !== (includeShardZero ? 2 : 1)) {
             throw new Error('Incomplete competing input lookup');
         }
-        return rows.flatMap(row => JSON.parse(row.spends));
+        return rows.flatMap(row => JSON.parse(row.spends).map(([id, index]) => {
+            const {output_transaction_id, output_position} = inputs[index];
+            return {transaction_id: id, output_transaction_id, output_position};
+        }));
     }
 
     listTransactionInput(where, orderBy, limit, shardID) {
@@ -3655,21 +3642,17 @@ export default class Transaction {
     }
 
     _readOutputSpendQueuePage(index, where, orderBy, parameters, limit, walletOnly = false) {
+        // Walk the cursor index once, including rejected rows so the next
+        // page advances. Only a potential queue entry needs a header read.
         return this._readSpendQueueRows(`
-            WITH page AS (
-                SELECT o.rowid AS cursor, o.create_date AS cursor_date, o.transaction_id,
-                       o.shard_id, o.output_position, o.address_key_identifier,
-                       o.is_spent, o.is_double_spend, o.is_stable
-                FROM transaction_output AS o ${index}
-                WHERE ${where}
-                ORDER BY ${orderBy} LIMIT ?
-            )
-            SELECT page.cursor, page.cursor_date, page.transaction_id, page.shard_id,
-                   page.output_position, page.address_key_identifier,
-                   (page.is_spent = 0 AND page.is_double_spend = 0 AND t.status != 3
-                    ${walletOnly ? 'AND page.is_stable = 1' : ''}) AS eligible
-            FROM page LEFT JOIN \`transaction\` AS t ON t.transaction_id = page.transaction_id
-            ORDER BY ${walletOnly ? 'page.cursor_date, ' : ''}page.cursor`, [...parameters, limit]);
+            SELECT o.rowid AS cursor, o.create_date AS cursor_date, o.transaction_id,
+                   o.shard_id, o.output_position, o.address_key_identifier,
+                   CASE WHEN o.is_spent = 0 AND o.is_double_spend = 0 ${walletOnly ? 'AND o.is_stable = 1' : ''}
+                        THEN (SELECT t.status <> 3 FROM \`transaction\` t WHERE t.transaction_id = o.transaction_id)
+                        ELSE 0 END AS eligible
+            FROM transaction_output AS o ${index}
+            WHERE ${where}
+            ORDER BY ${orderBy} LIMIT ?`, [...parameters, limit]);
     }
 
     async getWalletSpendQueuePage(walletKey, after, end, limit) {
@@ -3839,54 +3822,78 @@ export default class Transaction {
     }
 
     async checkup() {
-        const pageSize = 512;
-        const writeSize = 32;
-        // A qualifying output must have an invalid spender and no other
-        // live spender of that exact position. Check again in the UPDATE
-        // because the wallet can add or restore spends between pool jobs.
-        const eligible = `o.is_stable = 1 AND o.status <> 3 AND o.is_spent = 1
-            AND NOT EXISTS (SELECT 1 FROM transaction_input i
-                            WHERE i.output_transaction_id = o.transaction_id
-                              AND i.output_position = o.output_position AND i.status <> 3)
-            AND EXISTS (SELECT 1 FROM transaction_input i
-                        WHERE i.output_transaction_id = o.transaction_id
-                          AND i.output_position = o.output_position AND i.status = 3)`;
+        const pageSize = 64;
+        const writeSize = 16;
+        const outputFlags = 'o.is_stable = 1 AND o.status <> 3 AND o.is_spent = 1';
+        const sameOutput = 'i.output_transaction_id = o.transaction_id AND i.output_position = o.output_position';
         try {
-            // Page the (status, output_transaction_id) index on a reader.
-            // Bound the pass at startup and advance even on all-clean pages.
-            const [{last}] = await this._allRows('SELECT MAX(output_transaction_id) AS last FROM transaction_input WHERE status = 3', []);
-            if (last === null) {
+            // LIMIT on distinct source IDs can consume an unbounded number of
+            // duplicate spends. Page physical inputs using the index's rowid
+            // tiebreaker. Two seeks avoid rescanning the start of a large tie.
+            const index = 'idx_transaction_input_status_output_transaction_id';
+            const [indexed] = await this._allRows("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", [index]);
+            const source = 'SELECT output_transaction_id AS id, output_position AS pos, rowid AS r, status FROM transaction_input';
+            const invalid = `${source} INDEXED BY ${index} WHERE status = 3 AND output_transaction_id`;
+            const [last] = await this._allRows(indexed ?
+                `${invalid} IS NOT NULL ORDER BY id DESC, r DESC LIMIT 1` : `${source} ORDER BY r DESC LIMIT 1`, []);
+            if (!last) {
                 return;
             }
-            const repairs = [];
+
+            const throughLast = '(output_transaction_id, rowid) <= (?, ?)';
             let after;
-            while (after !== last) {
-                // Send only qualifying IDs and the page boundary across
-                // the worker thread, even when the entire page is clean.
-                const [{cursor, candidates}] = await this._allRows(`
-                    SELECT MAX(checkup.id) AS cursor, JSON_GROUP_ARRAY(checkup.id) FILTER (WHERE EXISTS (
-                        SELECT 1 FROM transaction_output o WHERE o.transaction_id = checkup.id AND ${eligible}
-                    )) AS candidates
-                    FROM (SELECT DISTINCT output_transaction_id AS id FROM transaction_input
-                          WHERE status = 3 AND output_transaction_id <= ?
-                          ${after === undefined ? '' : 'AND output_transaction_id > ?'}
-                          ORDER BY output_transaction_id LIMIT ?) AS checkup`,
-                    after === undefined ? [last, pageSize] : [last, after, pageSize]);
-                after = cursor ?? last;
-                repairs.push(...JSON.parse(candidates));
-                // Match MySQL's transaction-wide repair. Queue one atomic
-                // batch at a time and flush a partial batch on the last page.
-                while (repairs.length && (repairs.length >= writeSize || after === last)) {
-                    const ids = repairs.splice(0, writeSize);
+            while (true) {
+                // Older databases without the status index must also yield,
+                // even if there are no invalid inputs in a long rowid range.
+                const page = !indexed ? `${source} WHERE rowid > ? AND rowid <= ? ORDER BY r LIMIT ?` :
+                             !after ? `${invalid} IS NOT NULL AND ${throughLast} ORDER BY id, r LIMIT ?` :
+                             `${invalid} = ? AND rowid > ? AND ${throughLast}
+                              UNION ALL ${invalid} > ? AND ${throughLast} ORDER BY id, r LIMIT ?`;
+                const bindings = !indexed ? [after?.r ?? 0, last.r, pageSize] :
+                                 !after ? [last.id, last.r, pageSize] :
+                                 [after.id, after.r, last.id, last.r, after.id, last.id, last.r, pageSize];
+                // Probe only the output position named by the invalid input.
+                // Inspect a bounded prefix of its spenders and nominate the
+                // earliest row once. A later live spend still vetoes the UPDATE.
+                const rows = await this._allRows(`
+                    SELECT MAX(checkup.id) AS id, MAX(checkup.r) AS r, JSON_GROUP_ARRAY(checkup.pos) FILTER (
+                        WHERE checkup.status = 3 AND EXISTS (
+                            SELECT 1 FROM transaction_output o
+                            WHERE o.transaction_id = checkup.id AND o.output_position = checkup.pos AND ${outputFlags}
+                              AND checkup.r = (
+                                  SELECT MIN(spender.r) FROM (
+                                      SELECT i.rowid AS r, i.status FROM transaction_input i
+                                      WHERE ${sameOutput} ORDER BY i.rowid LIMIT 8
+                                  ) AS spender HAVING MIN(spender.status = 3)
+                              )
+                        )
+                    ) AS candidates
+                    FROM (${page}) AS checkup GROUP BY checkup.id ORDER BY checkup.id`, bindings);
+                if (!rows.length) {
+                    break;
+                }
+                const repairs = rows.flatMap(row => JSON.parse(row.candidates).map(pos => [row.id, pos]));
+                // Preserve transaction-wide repair. Recheck the exact output
+                // and all current spenders atomically before freeing siblings.
+                for (const batch of _.chunk(repairs, writeSize)) {
                     await new Promise((resolve, reject) => {
                         this.database.run(`
                             UPDATE transaction_output AS checkup SET is_spent = 0
                             WHERE is_spent = 1 AND transaction_id IN (
-                                SELECT o.transaction_id FROM transaction_output o
-                                WHERE o.transaction_id IN (${marks(ids)}) AND ${eligible}
-                            )`, ids, error => error ? reject(error) : resolve());
+                                SELECT o.transaction_id FROM JSON_EACH(?) candidate CROSS JOIN transaction_output o
+                                WHERE o.transaction_id = JSON_EXTRACT(candidate.value, '$[0]')
+                                  AND o.output_position = JSON_EXTRACT(candidate.value, '$[1]')
+                                  AND ${outputFlags}
+                                  AND EXISTS (SELECT 1 FROM transaction_input i WHERE ${sameOutput} AND i.status = 3)
+                                  AND NOT EXISTS (SELECT 1 FROM transaction_input i WHERE ${sameOutput} AND i.status <> 3)
+                            )`, [JSON.stringify(batch)], error => error ? reject(error) : resolve());
                     });
                 }
+                after = indexed ? rows[rows.length - 1] : _.maxBy(rows, 'r');
+                if (after.r === last.r) {
+                    break;
+                }
+                await new Promise(resolve => setImmediate(resolve));
             }
         }
         catch (error) {

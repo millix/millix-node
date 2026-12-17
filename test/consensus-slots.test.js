@@ -931,6 +931,53 @@ test('a queued payment can take one stalled slot after outstanding validators ge
     assert.ok(consensus._consensusRoundState.second.active);
 });
 
+for (const expiry of ['remote timeout', 'local deadline']) {
+    test(`one full window and a ${expiry} can release a zero-vote slot for a general payment`, async t => {
+        const {consensus, repository, reads, requests, round, first, advance} = await fullWallet(t);
+        const wait = config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+        round.roundStartedAt = Date.now();
+        requests[0].resolve({type: 'validation_start'});
+        await flush();
+        advance(wait - 1);
+        await consensus.doValidateTransaction();
+        assert.equal(reads.length, 2);
+        advance(1);
+        if (expiry === 'remote timeout') {
+            consensus.processTransactionValidationResponse({
+                transaction_id: 'first', cause: 'consensus_timeout', request_id: requests[0].requestID
+            }, requests[0].ws);
+        }
+        else {
+            await consensus.doConsensusTransactionValidationWatchDog();
+        }
+
+        const fallback = t.mock.method(repository, 'findUnstableTransaction', async () => [transaction('general')]);
+        const probe = consensus.doValidateTransaction();
+        assert.equal(reads.length, 3);
+        reads[2].resolve([]);
+        await probe;
+        await first;
+        assert.equal(fallback.mock.callCount(), 1);
+        assert.ok(consensus._stalledTransactions.has('first'));
+        assert.equal(consensus.getRetryTransactionList().first, Date.now() + 60000);
+        assert.equal(round.consensus_round_count, 0);
+        assert.equal(round.consensus_round_validation_count, 0);
+        assert.equal(consensus.transactionValidationCount, 0);
+        assertSlots(consensus, 1, 0);
+    });
+}
+
+test('an unanswered admission alone does not shorten the zero-vote window', async t => {
+    const {consensus, reads, round, advance} = await fullWallet(t);
+    round.roundStartedAt = Date.now();
+    advance(config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    await consensus.doValidateTransaction();
+    assert.equal(reads.length, 2);
+    assert.equal(round.yieldTo, undefined);
+    assertSlots(consensus, 2, 0);
+});
+
 test('a counted vote during a slot handoff resumes the same round and preserves the vote', async t => {
     const {consensus, reads, round, requests, addValidator} = await fullWallet(t);
     const probe = consensus.doValidateTransaction();
@@ -939,6 +986,7 @@ test('a counted vote during a slot handoff resumes the same round and preserves 
     addValidator('free');
     round.requestPeerValidation();
     assert.equal(requests.length, 2);
+    consensus._stalledTransactions.add('first');
     const vote = {transaction_id: 'first', valid: false, cause: 'transaction_double_spend'};
     consensus.processTransactionValidationResponse(vote, requests[0].ws);
     assert.equal(round.yieldTo, undefined);
@@ -946,6 +994,7 @@ test('a counted vote during a slot handoff resumes the same round and preserves 
     assert.equal(requests[2].ws.nodeID, 'free');
     assert.equal(requests[2].transactionID, 'first');
     assert.equal(consensus.getRejectedTransactionList().has('first'), false);
+    assert.equal(consensus._stalledTransactions.has('first'), false);
     assertSlots(consensus, 2, 0);
 });
 

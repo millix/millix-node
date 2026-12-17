@@ -4,7 +4,9 @@ import cache from '../core/cache';
 import config from '../core/config/config';
 import console from '../core/console';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
+import escrow from '../core/wallet/escrow';
 import network from '../net/network';
+import peer from '../net/peer';
 
 function setup(version) {
     const consensus = new WalletTransactionConsensus();
@@ -239,4 +241,121 @@ test('capacity notifications have bounded storage and expire without waking disc
     assert.ok(consensus._watchCapacity(ws, 'fresh'));
     consensus.clearState();
     assert.equal(consensus._capacityWaiters.size, 0);
+});
+
+function requester(t) {
+    const {consensus, ws} = setup(config.NODE_MILLIX_VERSION);
+    const registry = network._nodeRegistry;
+    const whitelist = config.CONSENSUS_WHITELIST;
+    t.after(() => {
+        consensus.clearState();
+        network._nodeRegistry = registry;
+        config.CONSENSUS_WHITELIST = whitelist;
+    });
+    const other = {...ws, nodeID: 'other', connectionID: 'other'};
+    network._nodeRegistry = {[ws.nodeID]: [ws]};
+    const round = consensus._consensusRoundState.payment = {
+        active: true, requestPeerValidation: t.mock.fn(), consensus_round_count: 0,
+        consensus_round_response: [{}], consensus_round_node_discard: new Set()
+    };
+    const stats = consensus._getRoundStats(round);
+    let ms = Date.now();
+    t.mock.method(Date, 'now', () => ms);
+    const timers = t.mock.method(global, 'setTimeout', () => {});
+    const watch = () => consensus._backOffValidator(ws.nodeID, 'capacity', {
+        transactionID: 'payment', stats, requestID: 'attempt', connectionID: ws.connectionID, earliestRetryAt: ms + 1000
+    });
+    const wake = () => consensus.processTransactionValidationAvailable({request_id: 'attempt'}, ws);
+    return {consensus, ws, other, round, stats, timers, watch, wake, advance: delta => ms += delta};
+}
+
+test('a vacancy takes priority over untried peers for exactly one request, still requiring admission and a vote', async t => {
+    const {consensus, ws, other, round, stats, advance} = requester(t);
+    const transaction = {transaction_id: 'payment', transaction_input_list: [], transaction_output_list: []};
+    t.mock.method(consensus, '_loadVerifiedTransaction', async () => ({transaction}));
+    t.mock.method(consensus, '_verifyTransactionPayload', async () => {});
+    const requests = [];
+    t.mock.method(peer, 'transactionValidationRequest', (data, socket) => new Promise(resolve => requests.push({data, socket, resolve})));
+    const done = consensus._startConsensusRound('payment');
+    await new Promise(resolve => setImmediate(resolve));
+    const request_id = requests[0].data.request_id;
+    requests[0].resolve({request_id, type: 'node_not_available', reason: 'capacity', notify_available: true});
+    await new Promise(resolve => setImmediate(resolve));
+    network._nodeRegistry.other = [other];
+    advance(1000);
+    consensus.processTransactionValidationAvailable({request_id}, ws);
+    consensus.processTransactionValidationAvailable({request_id}, ws);
+    assert.deepEqual(requests.map(request => request.socket), [ws, ws]);
+    assert.notEqual(requests[1].data.request_id, request_id);
+    assert.equal(stats.capacityNotifications, 1);
+    assert.equal(stats.capacityHintRequests, 1);
+    assert.equal(stats.accepted, 0);
+    assert.equal(consensus._roundStatus(round).votes, 0);
+    requests[1].resolve({type: 'validation_start'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stats.capacityHintAccepted, 1);
+    assert.equal(stats.accepted, 1);
+    assert.equal(consensus._roundStatus(round).votes, 0);
+    assert.equal(requests[2].socket, other);
+    consensus.clearState();
+    await done;
+});
+
+test('a fresh capacity hint preserves the sender, version, escrow, whitelist and per-round exclusions', t => {
+    const {consensus, ws, other, watch, wake, advance} = requester(t);
+    watch();
+    advance(2000);
+    wake();
+    network._nodeRegistry.other = [other];
+    const select = excluded => consensus._selectNodesForConsensusRound(1, excluded, {});
+    assert.deepEqual(select(), [ws]);
+    assert.deepEqual(select(new Set([ws.nodeID])), [other]);
+    network._nodeRegistry[ws.nodeID] = [{...ws, connectionID: 'replacement'}];
+    assert.deepEqual(select(), [other]);
+    network._nodeRegistry[ws.nodeID] = [ws];
+    config.CONSENSUS_WHITELIST = [other.nodeID];
+    assert.deepEqual(select(), [other]);
+    config.CONSENSUS_WHITELIST = [];
+    ws.features = {version: '1.22.0'};
+    assert.deepEqual(select(), [other]);
+    ws.features = other.features;
+    t.mock.method(escrow, 'isNodeVersionAccepted', candidate => candidate !== ws);
+    assert.deepEqual(select(), [other]);
+});
+
+test('an immediate vacancy waits for the retry floor and cannot wake a replacement round', t => {
+    const {consensus, round, timers, watch, wake, advance} = requester(t);
+    watch();
+    wake();
+    wake();
+    assert.equal(timers.mock.callCount(), 1);
+    const [retry, wait] = timers.mock.calls[0].arguments;
+    assert.equal(wait, 1000);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
+    advance(wait);
+    assert.equal(consensus._selectNodesForConsensusRound(1).length, 1);
+    round.roundStats = undefined;
+    retry();
+    assert.equal(round.requestPeerValidation.mock.callCount(), 0);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
+});
+
+test('an unused hint expires and leaves the original bounded fallback for lost notifications', t => {
+    const {consensus, ws, other, watch, wake, advance} = requester(t);
+    const wait = watch();
+    assert.ok(wait >= 50000 && wait <= 60000);
+    advance(1000);
+    wake();
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), [ws]);
+    advance(4000);
+    wake();
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
+    advance(wait - 5000);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), [ws]);
+    const next = watch();
+    advance(next - 1);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
+    advance(1);
+    network._nodeRegistry.other = [other];
+    assert.deepEqual(consensus._selectNodesForConsensusRound(2), [other, ws]);
 });

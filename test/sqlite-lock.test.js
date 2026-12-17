@@ -47,6 +47,22 @@ test('plain reads retry transient lock errors and report one diagnostic without 
     assert.equal(warn.mock.callCount(), 2);
 });
 
+test('a locked prepared read releases its statement and retries with the current bindings', async t => {
+    mockDelays(t);
+    const warn = t.mock.method(console, 'warn', () => {});
+    const statements = new Map();
+    const locked = {all: (parameters, done) => done(busy()), finalize: t.mock.fn()};
+    const ready = {all: (parameters, done) => done(null, parameters)};
+    const db = {prepare: t.mock.fn((sql, done) => done.call(ready))};
+    db.prepare.mock.mockImplementationOnce((sql, done) => done.call(locked));
+    const read = value => result(done => sqliteLock.execute(db, 'all', 'SELECT ?', [value], done, statements));
+    assert.deepEqual(await read(1), [1]);
+    assert.equal(locked.finalize.mock.callCount(), 1);
+    assert.equal(warn.mock.calls[0].arguments[1].retries, 1);
+    assert.deepEqual(await read(2), [2]);
+    assert.equal(db.prepare.mock.callCount(), 2);
+});
+
 test('persistent lock retries are bounded and preserve the original error', async t => {
     const advance = mockDelays(t);
     const warn = t.mock.method(console, 'warn', () => {});
