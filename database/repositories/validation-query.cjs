@@ -1,3 +1,5 @@
+const competingInputs = require('./sqlite-competing-inputs.cjs');
+
 // Positional JSON rows let both engines check the signed fields and current
 // flags in one query without multiplying input, output and signature rows.
 // Exclude mutable flags from the comparison with the previous verified read.
@@ -29,9 +31,9 @@ function objectFields(columns) {
 // A single path, never a fan-out. The unique (transaction_id, input_position)
 // key and hop limit bound this even with corrupt links or a cycle. Unstable
 // funding rows are just hints. The caller follows the signed input IDs.
-const fundingPath = `IN (
+const fundingPath = id => `IN (
     WITH RECURSIVE funding(id, stable, hop) AS (
-        SELECT transaction_id, is_stable, 0 FROM \`transaction\` WHERE transaction_id = ?
+        SELECT transaction_id, is_stable, 0 FROM \`transaction\` WHERE transaction_id = ${id}
         UNION ALL
         SELECT a.transaction_id, a.is_stable, f.hop + 1
         FROM funding f
@@ -46,9 +48,15 @@ const fundingPath = `IN (
     SELECT id FROM funding
 )`;
 
-function singleValidationQuery(header, aggregate, addressTable, prefetch) {
+function singleValidationQuery(header, aggregate, addressTable, prefetch, withSpends = false) {
     const key = addressTable ? `, 'key_public', (SELECT a.\`value\` FROM ${addressTable} a
                  WHERE a.address_base = transaction_signature.address_base AND a.address_attribute_type_id = ? AND a.status <> 3)` : '';
+    // Probe the exact signed output being checked now, never any speculative
+    // ancestor. Both index searches reuse the requested funding ID (?2).
+    const spends = withSpends ? `,
+        CASE WHEN t.transaction_id = ?2 THEN
+            (SELECT JSON_GROUP_ARRAY(transaction_id) FROM (${competingInputs.funding}))
+        END AS competing_ids` : '';
     return `SELECT ${header},
         (SELECT ${aggregate}(JSON_OBJECT(${objectFields(inputFields)}))
          FROM transaction_input WHERE transaction_id = t.transaction_id) AS transaction_input_list,
@@ -59,8 +67,8 @@ function singleValidationQuery(header, aggregate, addressTable, prefetch) {
         (SELECT ${aggregate}(transaction_id_parent)
          FROM transaction_parent WHERE transaction_id_child = t.transaction_id) AS transaction_parent_list,
         (SELECT ${aggregate}(JSON_ARRAY(${parts[5][1]}))
-         FROM transaction_output_attribute WHERE transaction_id = t.transaction_id) AS attributes
-        FROM \`transaction\` t WHERE t.transaction_id ${prefetch ? fundingPath : '= ?'}`;
+         FROM transaction_output_attribute WHERE transaction_id = t.transaction_id) AS attributes${spends}
+        FROM \`transaction\` t WHERE t.transaction_id ${prefetch ? fundingPath(withSpends ? '?2' : '?') : '= ?'}`;
 }
 
 // SQLite only. ?2 is the requested ID, after the public key type. The
@@ -73,7 +81,8 @@ const sqliteQueries = new Map([null, 'address_attribute', 'shard_zero.address_at
     address, [false, true].map(prefetch => singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', address, prefetch))
 ]));
 const attachedFunding = sqliteQueries.get('shard_zero.address_attribute')[1] + rootGuard;
+const attachedFundingWithSpends = singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', 'shard_zero.address_attribute', true, true) + rootGuard;
 const sqliteProbes = [...sqliteQueries].flatMap(([address, queries]) => queries.map(sql => [sql, address ? 2 : 1]));
-sqliteProbes.push([attachedFunding, 2]);
+sqliteProbes.push([attachedFunding, 2], [attachedFundingWithSpends, 4]);
 
-module.exports = {parts, fields, singleValidationQuery, sqliteQueries, sqliteProbes, attachedFunding};
+module.exports = {parts, fields, singleValidationQuery, sqliteQueries, sqliteProbes, attachedFunding, attachedFundingWithSpends};

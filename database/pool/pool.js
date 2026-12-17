@@ -8,6 +8,7 @@ const WRITE_WAIT_WARN_MS = 250;
 const SLOW_OPERATION_MS = 1000;
 const LOG_INTERVAL_MS = 5000;
 const RUNNING_REPEAT_MS = 30000;
+const BACKGROUND_READ_GRACE_MS = 50;
 
 function isRead(type, sql) {
     // get/all can execute writes with RETURNING, including after a CTE.
@@ -102,6 +103,10 @@ export class Pool {
         this._execSQL('all', {sql}, ...parameters);
     }
 
+    allBackground(sql, ...parameters) {
+        this._execSQL('all', {sql, background: true}, ...parameters);
+    }
+
     get(sql, ...parameters) {
         this._execSQL('get', {sql}, ...parameters);
     }
@@ -139,6 +144,7 @@ export class Pool {
                 read: isRead(type, data.sql), queuedAt: performance.now()
             };
             if (job.read) {
+                job.background = data.background;
                 this.queue.push(job);
             }
             else {
@@ -185,9 +191,45 @@ export class Pool {
         for (let i = this.size - 1; i >= 0 && this.queue.length && !this.queue[0].broadcast; i--) {
             const worker = this.workerList[i];
             if (!worker.job) {
-                this._dispatch(worker, this.queue.shift());
+                const job = this._nextRead(i);
+                if (!job) break;
+                this._dispatch(worker, job);
             }
         }
+    }
+
+    _nextRead(index) {
+        const head = this.queue[0];
+        if (!head.background) {
+            return this.queue.shift();
+        }
+
+        // A single-worker pool drains its shared FIFO above. On larger
+        // pools keep scans off the writer and run just one page at a time.
+        const available = index !== 0 && !this.workerList.some(worker => worker.job?.background);
+        const grace = BACKGROUND_READ_GRACE_MS - (performance.now() - head.queuedAt);
+        if (!available || grace > 0) {
+            // Stop at the first ATTACH, DETACH or close barrier.
+            const next = this.queue.findIndex(job => !job.background);
+            if (next > 0 && this.queue[next].read) {
+                return this.queue.splice(next, 1)[0];
+            }
+            if (!available) return;
+
+            // Even with idle readers, avoid competing for disk during a
+            // burst of validation reads. Continuous traffic must still let
+            // a page through once the grace period expires.
+            if (this.workerList.some(worker => worker.job?.read)) {
+                this.backgroundTimer ??= setTimeout(() => {
+                    this.backgroundTimer = undefined;
+                    this.drainQueue();
+                }, Math.ceil(grace));
+                return;
+            }
+        }
+        clearTimeout(this.backgroundTimer);
+        this.backgroundTimer = undefined;
+        return this.queue.shift();
     }
 
     // Measure connection occupancy from dispatch through the worker reply.
@@ -275,6 +317,7 @@ export class Pool {
 
     _fail(error) {
         clearInterval(this.slowTimer);
+        clearTimeout(this.backgroundTimer);
         this.failure = error;
         this.closed = true;
         for (const job of new Set([...this.queue, ...this.writeQueue])) {

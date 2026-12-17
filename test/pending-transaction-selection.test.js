@@ -230,15 +230,36 @@ test('two stalled payments cannot reclaim both slots when a fresh candidate is a
     assert.equal(consensus._stalledTransactions.has('second'), false);
 });
 
-test('wallet retry cleanup preserves a slot for fresh work through the watchdog grace period', async t => {
+test('a wallet attempt that expired at six of eight votes cannot claim a fresh handoff after retry cleanup', async t => {
     const {main, other, consensus, now} = await setup(t, wallet.getConsensus());
     t.after(() => consensus.clearState());
+    const previousCount = config.CONSENSUS_ROUND_NODE_COUNT;
+    t.after(() => config.CONSENSUS_ROUND_NODE_COUNT = previousCount);
+    config.CONSENSUS_ROUND_NODE_COUNT = 8;
     let ms = now * 1000;
     t.mock.method(Date, 'now', () => ms);
     for (const [index, id] of ['first', 'second'].entries()) {
         await addTransaction(main, id, now - 600 + index, now - 600, walletKey);
-        consensus._setAside(id, 60000, true);
+        const round = consensus._consensusRoundState[id] = {
+            active                  : true,
+            is_wallet_transaction   : true,
+            consensus_round_count   : 0,
+            consensus_round_response: [{}],
+            requestPeerValidation   : () => {},
+            roundStartedAt          : ms - config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX
+        };
+        consensus._validationWatchDogState[id] = {timestamp: round.roundStartedAt};
+        for (let peer = 0; peer < 6; peer++) {
+            await consensus.processTransactionValidationResponse({
+                transaction_id: id, valid: false, cause: 'transaction_double_spend'
+            }, {nodeID: 'peer-' + peer});
+        }
+        round.consensus_round_response[0]['peer-6'] = {timestamp: ms};
+        round.consensus_round_response[0]['peer-7'] = {timestamp: ms};
+        assert.equal(consensus._isStalledFirstRound(round, ms), false);
     }
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.deepEqual(consensus.getRetryTransactionList(), {first: ms + 60000, second: ms + 60000});
     await addTransaction(other, 'fresh', now - 60, now, walletKey);
     const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
     ms += 60001;

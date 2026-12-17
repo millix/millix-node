@@ -103,14 +103,17 @@ test('a chain prefetches funding bodies and checks competitors independently at 
     }
 });
 
-test('a locally invalid competing spend arriving after a funding read still wins on signed evidence', {timeout: 30000}, async t => {
-    const {main, ids, transactions, owner, address, validateTip} = await chain(t);
-    const target = transactions[4];
-    const rival = buildTransaction({
+function earlierSpend(target, owner, address) {
+    return buildTransaction({
         inputList: target.transaction_input_list, signerList: [owner],
         outputList: [{...address, amount: target.transaction_output_list.find(output => output.output_position === 0).amount}],
         transactionDate: target.transaction_date - 1
     });
+}
+
+test('a locally invalid competing spend arriving after a funding read still wins on signed evidence', {timeout: 30000}, async t => {
+    const {main, ids, transactions, owner, address, validateTip} = await chain(t);
+    const rival = earlierSpend(transactions[4], owner, address);
     const read = main.getTransactionObject.bind(main);
     let arrived = false;
     t.mock.method(main, 'getTransactionObject', async (id, options) => {
@@ -195,22 +198,27 @@ test('disputed ancestors use one fresh paired read per hop and each request chec
     const {main, shard, ids, transactions, owner, address, context, consensus, validateTip} = await attachedChain(t);
     context.work = new ValidationWork();
     const read = t.mock.method(main.database, 'all');
-    const lookup = t.mock.method(shard, 'listCompetingTransactionInputs');
+    const queries = t.mock.method(shard.database, 'all');
+    const probes = () => queries.mock.calls.filter(call => call.arguments[0].includes('FROM shard_zero.transaction_input i'));
     await validateTip();
-    assert.equal(context.work.snapshot().pairedFundingReads, ids.length - 4);
+    const timing = context.work.snapshot();
+    assert.equal(timing.pairedFundingReads, ids.length - 4);
+    assert.equal(timing.combinedFundingLookups, ids.length - 4);
+    assert.equal(timing.lookups, ids.length - 1);
+    assert.equal(timing.pairedLookups, ids.length - 1);
     assert.equal(read.mock.callCount(), 4);
-    assert.equal(context.work.snapshot().prefetchedAncestors, 0);
-    assert.deepEqual(lookup.mock.calls.map(call => call.arguments[0]), ids.slice(1).reverse());
+    assert.equal(timing.prefetchedAncestors, 0);
+    // Three standalone probes, then one worker job per funding step.
+    assert.equal(queries.mock.callCount(), ids.length + 3);
+    assert.deepEqual(probes().map(call => call.arguments[1].slice(-3)), ids.slice(1).map((id, i) => [ids[i], 0, id]).reverse());
+    const [sql, parameters] = probes().at(-1).arguments;
+    const plan = await promisify(shard.database.all).call(shard.database, 'EXPLAIN QUERY PLAN ' + sql, parameters);
+    assert.equal(plan.filter(row => /SEARCH i USING INDEX .*\(output_transaction_id=\? AND output_position=\?\)/.test(row.detail)).length, 2);
     assert.ok(ids.slice(1).every(id => !context.work.shared.bodies.has(id)));
 
     // The second request shares eligible immutable evidence only. An earlier
     // flagged contender in zero must be discovered and its signature verified.
-    const target = transactions[4];
-    const rival = buildTransaction({
-        inputList: target.transaction_input_list, signerList: [owner],
-        outputList: [{...address, amount: target.transaction_output_list.find(output => output.output_position === 0).amount}],
-        transactionDate: target.transaction_date - 1
-    });
+    const rival = earlierSpend(transactions[4], owner, address);
     await store(t, main, rival);
     await promisify(main.database.run).call(main.database, 'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?', [rival.transaction_id]);
     const check = t.mock.method(signature, 'verify');
@@ -218,7 +226,42 @@ test('disputed ancestors use one fresh paired read per hop and each request chec
     next.work = new ValidationWork(context.work.shared);
     await assert.rejects(consensus._validateSpend(ids.at(-1), next, 0), {cause: 'transaction_double_spend', transaction_id_fail: ids[4]});
     assert.ok(check.mock.calls.some(call => call.arguments[1] === rival.transaction_signature_list[0].signature));
-    assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === ids[4]).length, 2);
+    assert.equal(probes().filter(call => call.arguments[1].at(-1) === ids[4]).length, 2);
+});
+
+test('a prune discards combined candidates and an unreadable index cannot count as no competition', {skip: isMysql}, async t => {
+    const {shard, ids, transactions, owner, address, consensus, validateTip} = await attachedChain(t);
+    const rival = earlierSpend(transactions[4], owner, address);
+    const read = shard._allRows.bind(shard);
+    let moved = false;
+    let blocked = false;
+    const calls = t.mock.method(shard, '_allRows', async (sql, params) => {
+        const probe = sql.includes('FROM shard_zero.transaction_input i') && params.at(-1) === ids[4];
+        if (probe && blocked) {
+            throw new Error('unreadable index');
+        }
+        const rows = await read(sql, params);
+        if (probe && sql.includes('AS competing_ids') && !moved) {
+            // Simulate the destination snapshot opening before the source.
+            moved = true;
+            await store(t, shard, rival);
+            await promisify(shard.database.run).call(shard.database,
+                'UPDATE `transaction` SET status = 3 WHERE transaction_id = ?', [rival.transaction_id]);
+            shard._pruneRevision = Symbol();
+        }
+        return rows;
+    });
+    const checks = t.mock.method(signature, 'verify');
+    await assert.rejects(validateTip(), {cause: 'transaction_double_spend', transaction_id_fail: ids[4]});
+    assert.ok(moved);
+    assert.ok(checks.mock.calls.some(call => call.arguments[1] === rival.transaction_signature_list[0].signature));
+    // On the next walk the combined destination probe itself sees the rival.
+    await assert.rejects(consensus._validateTransaction(ids.at(-1)), {cause: 'transaction_double_spend', transaction_id_fail: ids[4]});
+    blocked = true;
+    await assert.rejects(consensus._validateTransaction(ids.at(-1)), {cause: 'peer_error', transaction_id_fail: ids[4]});
+    const probes = calls.mock.calls.filter(({arguments: [sql, params]}) =>
+        sql.includes('FROM shard_zero.transaction_input i') && params.at(-1) === ids[4]);
+    assert.deepEqual(probes.map(call => call.arguments[0].includes('AS competing_ids')), [true, false, true, true, false]);
 });
 
 test('a new root copy, a prune or an unreadable attached query forces the ordinary ordered read', {skip: isMysql}, async t => {

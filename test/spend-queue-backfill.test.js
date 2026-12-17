@@ -115,17 +115,19 @@ test('SQLite walks the wallet cursor index without sorting or skipping fully spe
 test('seeds the wallet backlog offline in bounded pages without retaining tickets', async t => {
     const {sync, main, second} = await setup(t, false, 12000);
     const session = await sync.initialize();
+    const pageSize = config.DATABASE_ENGINE === 'sqlite' ? 32 : 200;
     const read = main.getWalletSpendQueuePage.bind(main);
     let pages = 0;
     t.mock.method(main, 'getWalletSpendQueuePage', async (...args) => {
         const page = await read(...args);
-        assert.ok(page.length <= 200);
+        assert.equal(args[3], pageSize);
+        assert.ok(page.length <= pageSize);
         pages++;
         return page;
     });
     const write = session.walletQueue.enqueueBatch.bind(session.walletQueue);
     t.mock.method(session.walletQueue, 'enqueueBatch', async items => {
-        assert.ok(items.length <= 200);
+        assert.ok(items.length <= pageSize);
         return write(items);
     });
     sync.startSpendQueueBackfill(session);

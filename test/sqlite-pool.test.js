@@ -14,7 +14,7 @@ async function openPool(t, size) {
     await writeFile(script, 'CREATE TABLE entries(value INTEGER UNIQUE);');
     const pool = new Pool(directory, 'test.sqlite', script, size);
     const db = {pool};
-    for (const method of ['get', 'all', 'run', 'exec', 'close']) {
+    for (const method of ['get', 'all', 'allBackground', 'run', 'exec', 'close']) {
         db[method] = promisify(pool[method]).bind(pool);
     }
     t.after(async () => {
@@ -172,10 +172,10 @@ test('a failed transaction rolls back before the next write, and idle writers ca
 });
 
 test('one worker preserves read and write order, and close drains all accepted work', {timeout: 15000}, async t => {
-    const {run, all, close} = await openPool(t, 1);
+    const {run, all, allBackground, close} = await openPool(t, 1);
     const work = Promise.all([
         run('INSERT INTO entries VALUES (1)'),
-        all(rows),
+        allBackground(rows),
         run('INSERT INTO entries VALUES (2)'),
         all(rows),
         close()
@@ -184,6 +184,67 @@ test('one worker preserves read and write order, and close drains all accepted w
     const [, first, , second] = await work;
     assert.deepEqual(first, [{value: 1}]);
     assert.deepEqual(second, [{value: 1}, {value: 2}]);
+});
+
+test('one background page runs per pool, leaving the writer free and respecting attachment barriers', {timeout: 15000}, async t => {
+    const {pool, allBackground, all, run, exec} = await openPool(t, 3);
+    const [writer, reader, scanner] = pool.workerList;
+    let release;
+    const post = scanner.postMessage.bind(scanner);
+    t.mock.method(scanner, 'postMessage').mock.mockImplementationOnce(message => {
+        release = () => post(message);
+    });
+    const first = allBackground(rows);
+    const second = allBackground(rows);
+    const foreground = all(rows);
+    const write = run('INSERT INTO entries VALUES (1)');
+    const attach = exec("ATTACH DATABASE ':memory:' AS shard_zero");
+    const later = all('SELECT name FROM shard_zero.sqlite_master');
+    try {
+        assert.ok(scanner.job.background);
+        assert.ok(!reader.job.background);
+        assert.equal(writer.job.message.type, 'run');
+        await Promise.all([foreground, write]);
+        assert.ok(!reader.job && !writer.job);
+        assert.ok(pool.queue[0].background);
+        assert.ok(pool.queue[1].broadcast);
+        assert.ok(pool.queue[2].read);
+    }
+    finally {
+        release();
+    }
+    await Promise.all([first, attach]);
+    assert.deepEqual(await second, [{value: 1}]);
+    assert.deepEqual(await later, []);
+});
+
+test('a busy reader gives priority to foreground work but cannot starve the next background page', {timeout: 15000}, async t => {
+    const {pool, allBackground, all} = await openPool(t, 3);
+    t.mock.timers.enable({apis: ['setTimeout']});
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const [writer, reader, busy] = pool.workerList;
+    let release;
+    const post = busy.postMessage.bind(busy);
+    t.mock.method(busy, 'postMessage').mock.mockImplementationOnce(message => {
+        release = () => post(message);
+    });
+    const first = all(rows);
+    try {
+        const page = allBackground(rows);
+        assert.ok(!reader.job && !writer.job);
+        assert.deepEqual(await all(rows), []);
+        assert.ok(pool.queue[0].background);
+        now = 50;
+        t.mock.timers.tick(now);
+        assert.ok(reader.job.background);
+        assert.deepEqual(await page, []);
+        assert.ok(busy.job);
+    }
+    finally {
+        release();
+    }
+    await first;
 });
 
 test('ATTACH covers every connection before later reads, and survives writer replacement without replaying the lost job', {timeout: 15000}, async t => {

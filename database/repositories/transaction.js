@@ -363,7 +363,7 @@ export default class Transaction {
         for (const schema of ['shard_zero', 'main']) {
             const [end] = await this._allRows(`SELECT
                 (SELECT MAX(rowid) FROM ${schema}.transaction_output) AS output_end,
-                (SELECT MAX(rowid) FROM ${schema}.transaction_input) AS input_end`, []);
+                (SELECT MAX(rowid) FROM ${schema}.transaction_input) AS input_end`, [], {background: true});
             if (end.output_end !== null) {
                 await this._readWalletSyncPages(schema, addressKeyIdentifier, end.output_end, true, ids);
             }
@@ -375,7 +375,9 @@ export default class Transaction {
     }
 
     async _readWalletSyncPages(schema, key, end, outputs, ids) {
-        const pageSize = 512;
+        // Each candidate requires another index probe. Small physical pages
+        // let validation reads take a turn even on a cold ledger.
+        const pageSize = 64;
         const source = outputs ?
             `SELECT rowid AS r, create_date AS ts, transaction_id, output_position
              FROM ${schema}.transaction_output INDEXED BY idx_transaction_output_address_key_identifier_create_date` :
@@ -407,7 +409,7 @@ export default class Transaction {
                 SELECT MAX(wallet_sync.r) AS cursor, ${outputs ? 'ts, ' : ''}COUNT(*) AS size,
                        JSON_GROUP_ARRAY(transaction_id) FILTER (WHERE NOT EXISTS (${matching})) AS ids
                 FROM (${page} ORDER BY ${outputs ? 'ts, ' : ''}r LIMIT ?) AS wallet_sync
-                ${outputs ? 'GROUP BY ts ORDER BY ts' : ''}`, [...parameters, pageSize]);
+                ${outputs ? 'GROUP BY ts ORDER BY ts' : ''}`, [...parameters, pageSize], {background: true});
             for (const row of rows) {
                 for (const id of JSON.parse(row.ids)) {
                     ids.add(id);
@@ -417,6 +419,7 @@ export default class Transaction {
                 return;
             }
             after = rows[rows.length - 1];
+            await new Promise(resolve => setImmediate(resolve));
         }
     }
 
@@ -613,9 +616,10 @@ export default class Transaction {
         return this._allRows(sql.replace('{columns}', 'COUNT(*) AS total'), parameters).then(rows => rows[0].total);
     }
 
-    _allRows(sql, parameters) {
+    _allRows(sql, parameters, {background = false} = {}) {
         return new Promise((resolve, reject) => {
-            this.database.all(sql, parameters, (err, rows) => err ? reject(err) : resolve(rows));
+            const read = background && this.database.allBackground || this.database.all;
+            read.call(this.database, sql, parameters, (err, rows) => err ? reject(err) : resolve(rows));
         });
     }
 
@@ -1520,18 +1524,18 @@ export default class Transaction {
         return validationQuery.sqliteQueries.get(addressTable || null)[prefetch ? 1 : 0];
     }
 
-    async readAttachedFunding(transactionID, funding) {
+    async readAttachedFunding(transactionID, funding, probe) {
         const root = database.getRepository('transaction');
         if (this.database.shardZero !== 'shard_zero' || !root || root === this ||
             root._missingSignatureRecoveries.has(transactionID)) {
             return;
         }
         const revision = this._pruneRevision;
-        const stored = await this.getTransactionObject(transactionID, {
-            readOnly: true, forValidation: true, requireRootMiss: true, funding
-        });
-        if (revision === this._pruneRevision) {
-            return stored;
+        const options = {readOnly: true, forValidation: true, requireRootMiss: true, funding, probe};
+        const stored = await this.getTransactionObject(transactionID, options);
+        // A move between snapshots invalidates both the body and the probe.
+        if (stored && revision === this._pruneRevision) {
+            return {stored, competingIDs: options.competingIDs};
         }
     }
 
@@ -1548,8 +1552,13 @@ export default class Transaction {
         if (options.requireRootMiss && (!prefetch || addressTable !== 'shard_zero.address_attribute')) {
             return null;
         }
-        const sql = options.requireRootMiss ? validationQuery.attachedFunding : this._singleValidationQuery(keyType && addressTable, !!prefetch);
+        const probe = options.requireRootMiss && options.probe;
+        const sql = probe ? validationQuery.attachedFundingWithSpends :
+                    options.requireRootMiss ? validationQuery.attachedFunding : this._singleValidationQuery(keyType && addressTable, !!prefetch);
         const parameters = keyType ? [keyType, transactionID] : [transactionID];
+        if (probe) {
+            parameters.push(probe.position, probe.spenderID);
+        }
         const rows = await this._allRows(sql, parameters).catch(error => {
             if (!prefetch || options.requireRootMiss) {
                 throw error;
@@ -1565,6 +1574,16 @@ export default class Transaction {
         const stored = rows.find(row => row.transaction_id === transactionID);
         if (!stored || (rows.length > 1 && (!prefetch || new Set(rows.map(row => row.transaction_id)).size !== rows.length))) {
             throw new Error('Unrequested or duplicate validation transaction');
+        }
+        if (probe) {
+            const ids = JSON.parse(stored.competing_ids);
+            if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) {
+                throw new Error('Incomplete competing input lookup');
+            }
+            options.competingIDs = ids;
+            for (const row of rows) {
+                delete row.competing_ids;
+            }
         }
         if (prefetch) {
             for (const row of rows) {
@@ -3655,9 +3674,7 @@ export default class Transaction {
     }
 
     _readSpendQueueRows(sql, parameters) {
-        return new Promise((resolve, reject) => {
-            this.database.all(sql, parameters, (error, rows) => error ? reject(error) : resolve(rows));
-        });
+        return this._allRows(sql, parameters, {background: true});
     }
 
     async getSpendQueueEnd(source, walletKey) {
@@ -3904,7 +3921,7 @@ export default class Transaction {
                               )
                         )
                     ) AS candidates
-                    FROM (${page}) AS checkup GROUP BY checkup.id ORDER BY checkup.id`, bindings);
+                    FROM (${page}) AS checkup GROUP BY checkup.id ORDER BY checkup.id`, bindings, {background: true});
                 if (!rows.length) {
                     break;
                 }

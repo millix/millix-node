@@ -153,6 +153,7 @@ test('a watchdog tick expires all stalled second rounds without repeating the st
     const {consensus, stop, start, vote, advance} = setup(t);
     consensus._lastTransactionValidatedTimestamp = undefined;
     const first = start('first');
+    first.is_wallet_transaction = true;
     const second = start('second');
     for (let i = 0; i < 8; i++) {
         await vote('first', i);
@@ -163,5 +164,11 @@ test('a watchdog tick expires all stalled second rounds without repeating the st
     assert.equal(first.resolve.mock.callCount(), 1);
     assert.equal(second.resolve.mock.callCount(), 1);
     assert.deepEqual(consensus._validationWatchDogState, {});
+    // Both attempts expired. Only the wallet payment gets a scheduled retry.
+    const retryAt = Date.now() + 60000;
+    assert.deepEqual(consensus.getRetryTransactionList(), {first: retryAt});
+    assert.deepEqual(consensus.getRejectedTransactionList(), new Set(['first', 'second']));
+    assert.equal(consensus._stalledTransactions.get('first'), retryAt + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
+    assert.equal(consensus._stalledTransactions.get('second'), Date.now() + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
     assert.equal(stop.mock.callCount(), 0);
 });

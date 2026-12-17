@@ -11,6 +11,9 @@ import async from 'async';
 import _ from 'lodash';
 import eventBus from '../event-bus';
 
+// Cold SQLite pages can require a random header lookup per output. Return
+// the connection to the pool between small batches, even on a forced scan.
+const SQLITE_SPEND_QUEUE_PAGE_SIZE = 32;
 const SPEND_QUEUE_PAGE_SIZE = 200;
 const SPEND_QUEUE_PAGE_DELAY = 10;
 const SPEND_QUEUE_RETRY_DELAYS = [250, 1000, 4000];
@@ -547,6 +550,7 @@ export class WalletSync {
     async _backfillSpendQueues(session, walletKey, outputKeys, force, signal) {
         const startedAt = Date.now();
         const sources = force ? ['inputs', 'outputs'] : ['wallet'];
+        const pageSize = config.DATABASE_ENGINE === 'sqlite' ? SQLITE_SPEND_QUEUE_PAGE_SIZE : SPEND_QUEUE_PAGE_SIZE;
         console.log('[wallet-sync] starting spend queue backfill', {force});
         try {
             // Give service startup and event handlers a turn before the first read.
@@ -570,8 +574,8 @@ export class WalletSync {
                         let after;
                         while (!signal.aborted) {
                             const page = await this._retrySpendPage(() => source === 'wallet'
-                                ? repository.getWalletSpendQueuePage(walletKey, after, end, SPEND_QUEUE_PAGE_SIZE)
-                                : repository.getSpendQueuePage(source, after, end, SPEND_QUEUE_PAGE_SIZE), signal);
+                                ? repository.getWalletSpendQueuePage(walletKey, after, end, pageSize)
+                                : repository.getSpendQueuePage(source, after, end, pageSize), signal);
                             if (signal.aborted || !page.length) break;
                             const batches = await this._getSpendQueueBatches(session, source, page, outputKeys, signal);
                             for (const [queue, tasks] of batches) {
@@ -580,7 +584,7 @@ export class WalletSync {
                             const {cursor, cursor_date} = page[page.length - 1];
                             after = {cursor, cursor_date};
                             await signal.wait(SPEND_QUEUE_PAGE_DELAY);
-                            if (page.length < SPEND_QUEUE_PAGE_SIZE) break;
+                            if (page.length < pageSize) break;
                         }
                     }
                 }

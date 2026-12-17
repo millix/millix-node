@@ -4,20 +4,61 @@ import {mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import {Pool} from '../database/pool/pool';
 import {describeOperation} from '../database/pool/sqlite-operation';
 import Transaction from '../database/repositories/transaction';
 import {isMysql, openTestDatabase} from './database';
 
-async function setup(t) {
+async function setup(t, pooled = false) {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'millix-wallet-sync-'));
-    t.after(() => rm(directory, {force: true, recursive: true}));
     const root = await openTestDatabase(t, 'main');
-    const db = await openTestDatabase(t, 'shard');
+    const db = pooled ?
+        new Pool(directory, 'shard.sqlite', path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 3) :
+        await openTestDatabase(t, 'shard');
+    if (pooled) {
+        await db.initialize();
+        t.after(() => promisify(db.close).call(db));
+    }
+    t.after(() => rm(directory, {force: true, recursive: true}));
     const file = path.join(directory, 'root.sqlite');
     await promisify(root.run).call(root, 'VACUUM INTO ?', [file]);
     await promisify(db.run).call(db, 'ATTACH DATABASE ? AS shard_zero', [file]);
     return {repository: new Transaction(db), exec: promisify(db.exec).bind(db), all: promisify(db.all).bind(db)};
 }
+
+test('real SQLite pools dispatch wallet and spend pages as background work but give competing reads priority',
+    {skip: isMysql, timeout: 15000}, async t => {
+        const {repository, exec} = await setup(t, true);
+        await exec(`
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 130)
+            INSERT INTO transaction_output
+                (transaction_id, shard_id, output_position, address, address_key_identifier, amount)
+            SELECT 'tx-' || n, 's', 0, 'address', 'wallet', 1 FROM seq;
+            INSERT INTO transaction_input
+                (transaction_id, shard_id, input_position, output_transaction_id, output_position, address_key_identifier)
+            SELECT transaction_id, 's', 0, 'parent', 0, 'wallet' FROM transaction_output;`);
+        const pool = repository.database;
+        const dispatched = t.mock.method(pool, '_dispatch');
+        const end = await repository.getSpendQueueEnd('wallet', 'wallet');
+        await Promise.all([
+            repository.getTransactionToSyncWallet('wallet'),
+            repository.getWalletSpendQueuePage('wallet', null, end, 32),
+            repository.listCompetingTransactionInputs('target', [{output_transaction_id: 'parent', output_position: 0}], true)
+        ]);
+        const counts = {};
+        for (const {arguments: [worker, job]} of dispatched.mock.calls) {
+            const label = describeOperation(job.message).maintenance;
+            if (label === 'competingInputs') {
+                assert.ok(!job.background);
+            }
+            else {
+                assert.ok(job.background);
+                assert.notEqual(worker, pool.workerList[0]);
+            }
+            if (label) counts[label] = (counts[label] || 0) + 1;
+        }
+        assert.deepEqual(counts, {walletSyncOutputs: 3, walletSyncInputs: 3, spendQueuePage: 1, competingInputs: 1});
+    });
 
 test('wallet sync seeks inside timestamp ties and returns distinct local leaves and outgoing payments from both databases',
     {skip: isMysql}, async t => {

@@ -814,7 +814,7 @@ class Wallet {
 
     // firstShards skips failed reads. Remember them so an unavailable copy
     // produces an abstention rather than a not-found or invalid vote.
-    async readVerifiedTransaction(transactionID, work) {
+    async readVerifiedTransaction(transactionID, work, probe) {
         let unavailable = false;
         const damaged = new Set();
         const previous = work?.funding;
@@ -843,9 +843,13 @@ class Wallet {
             const {repository} = previous;
             if (database.getRepository('transaction', repository.database.shardID) === repository) {
                 const funding = new Map();
-                const stored = await repository.readAttachedFunding(transactionID, funding);
-                const pair = stored && verified(repository, stored, funding);
+                const result = await repository.readAttachedFunding(transactionID, funding, probe);
+                const pair = result && verified(repository, result.stored, funding);
                 if (pair) {
+                    if (probe && Object.keys(database.shards).length === 2 &&
+                        database.getRepository('transaction', repository.database.shardID) === repository) {
+                        probe.competingIDs = result.competingIDs;
+                    }
                     work.counts.pairedFundingReads++;
                     return pair;
                 }

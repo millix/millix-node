@@ -1,13 +1,13 @@
 // Fixed SQL shared with the SQLite worker. Only these parameterized SELECTs
 // can reuse a prepared statement. Even a paired probe binds each value once.
-function probes(single) {
+function probes(single, first = 1) {
     function query(schema) {
         const from = `${schema}transaction_input i
             CROSS JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id`;
         if (single) {
             return `SELECT i.transaction_id, i.output_transaction_id, i.output_position
                     FROM ${from}
-                    WHERE i.output_transaction_id = ?1 AND i.output_position = ?2 AND i.transaction_id <> ?3`;
+                    WHERE i.output_transaction_id = ?${first} AND i.output_position = ?${first + 1} AND i.transaction_id <> ?${first + 2}`;
         }
         // Drive the join from the bounded input list. The array index
         // identifies the exact output pair without repeating its ID.
@@ -22,4 +22,4 @@ function probes(single) {
     return {root, main, paired: `${root} UNION ALL ${main}`};
 }
 
-module.exports = {single: probes(true), batch: probes(false)};
+module.exports = {single: probes(true), batch: probes(false), funding: probes(true, 2).paired};

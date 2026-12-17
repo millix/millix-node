@@ -820,6 +820,157 @@ test('outgoing rounds reserve a validator until its reply, including the admissi
     await Promise.all([first, second]);
 });
 
+async function twoPayments(t, validators = []) {
+    const fixture = setupValidators(t, validators);
+    const {consensus, reads} = fixture;
+    const original = config.CONSENSUS_ROUND_NODE_COUNT;
+    config.CONSENSUS_ROUND_NODE_COUNT = 8;
+    const first = consensus.doValidateTransaction();
+    await select(reads[0], 'newer');
+    const second = consensus.doValidateTransaction();
+    await select(reads[1], 'near');
+    t.after(async() => {
+        config.CONSENSUS_ROUND_NODE_COUNT = original;
+        consensus.clearState();
+        await Promise.all([first, second]);
+    });
+    const vote = (nodeID, transaction_id = 'near') => consensus.processTransactionValidationResponse(
+        {transaction_id, valid: false, cause: 'transaction_double_spend'}, {nodeID});
+    for (let i = 0; i < 6; i++) {
+        vote('voter-' + i);
+    }
+    return {...fixture, ...consensus._consensusRoundState, vote};
+}
+
+test('a vacancy helps a 6/8 round without moving pending requests, votes or the deadline', async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const {consensus, requests, addValidator, near, newer, vote} = await twoPayments(t, ['offered']);
+    const {ws, requestID} = requests[0];
+    requests[0].resolve({type: 'node_not_available', reason: 'capacity', notify_available: true, request_id: requestID});
+    await flush();
+    const started = now;
+    consensus._validationWatchDogState.near = {timestamp: started};
+    addValidator('pending');
+    newer.requestPeerValidation();
+    assert.equal(requests[1].transactionID, 'near');
+    addValidator('reserved');
+    newer.requestPeerValidation();
+    assert.equal(requests[2].transactionID, 'newer');
+    now += 1000;
+    consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+    consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+    assert.equal(requests.length, 4);
+    assert.equal(requests[3].transactionID, 'near');
+    assert.equal(requests[3].ws, ws);
+    assert.equal(near.roundStats.priorityRequests, 2);
+    assert.equal(near.roundStats.capacityHintRequests, 1);
+    assert.equal(consensus._roundStatus(near).votes, 6);
+    assert.equal(consensus._roundStatus(near).pending, 2);
+
+    // Both missing votes are covered. A spare cannot take priority.
+    addValidator('next');
+    newer.requestPeerValidation();
+    assert.equal(requests[4].transactionID, 'newer');
+    assert.equal(requests[4].ws.nodeID, 'next');
+    assert.equal(newer.consensus_round_response[0].reserved.requestID, requests[2].requestID);
+    vote('pending');
+    vote('pending');
+    assert.equal(consensus._roundStatus(near).votes, 7);
+    assert.equal(near.consensus_round_double_spend_count, 0);
+    assert.equal(consensus._validationWatchDogState.near.timestamp, started);
+    vote('offered');
+    assert.equal(near.consensus_round_double_spend_count, 1);
+    assert.equal(near.consensus_round_count, 1);
+    assert.equal(consensus._roundStatus(near).votes, 0);
+});
+
+test('a priority decline leaves the next turn to the other payment', async t => {
+    const {requests, addValidator, newer, near} = await twoPayments(t);
+    addValidator('full');
+    newer.requestPeerValidation();
+    addValidator('free');
+    requests[0].resolve({type: 'node_not_available', reason: 'capacity'});
+    await flush();
+    assert.equal(near.roundStats.declined, 1);
+    assert.deepEqual(requests.map(request => request.transactionID), ['near', 'newer']);
+    assert.equal(newer.roundStats.priorityRequests, undefined);
+});
+
+test('a vacancy excluded by the preferred round remains usable by the watching payment', async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const {consensus, requests, addValidator, newer, near} = await twoPayments(t, ['voter-0']);
+    const {ws, requestID} = requests[0];
+    requests[0].resolve({type: 'node_not_available', reason: 'capacity', notify_available: true, request_id: requestID});
+    await flush();
+    addValidator('alternative');
+    now += 1000;
+    consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+    assert.deepEqual(requests.slice(1).map(request => [request.transactionID, request.ws.nodeID]),
+        [['near', 'alternative'], ['newer', 'voter-0']]);
+    assert.equal(newer.roundStats.capacityHintRequests, 1);
+    assert.equal(near.roundStats.priorityRequests, 1);
+});
+
+test('a delayed vacancy can help a close round after the watcher fills its reserve slots', async t => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const {consensus, timers, requests, near, newer} = await twoPayments(t, ['offered']);
+    const {ws, requestID} = requests[0];
+    requests[0].resolve({type: 'node_not_available', reason: 'capacity', notify_available: true, request_id: requestID});
+    await flush();
+    consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+    const [wake, wait] = timers.mock.calls.at(-1).arguments;
+    assert.equal(wait, 1000);
+    for (let i = 0; i < 10; i++) {
+        newer.consensus_round_response[0]['busy-' + i] = {timestamp: now};
+    }
+    now += wait;
+    wake();
+    assert.deepEqual(requests.map(request => request.transactionID), ['newer', 'near']);
+    assert.equal(near.roundStats.capacityHintRequests, 1);
+    assert.equal(consensus._roundStatus(newer).pending, 10);
+});
+
+test('priority respects voter exclusions, paused or draining rounds and watchdog expiry', async t => {
+    const {consensus, requests, addValidator, newer, near} = await twoPayments(t);
+    addValidator('voter-1');
+    newer.requestPeerValidation();
+    near.yieldTo = 'waiting';
+    addValidator('draining');
+    newer.requestPeerValidation();
+    delete near.yieldTo;
+    near.active = false;
+    near.paused = true;
+    addValidator('paused');
+    newer.requestPeerValidation();
+    near.active = true;
+    delete near.paused;
+    consensus._validationWatchDogState.near = {timestamp: Date.now() - config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX};
+    addValidator('expired');
+    newer.requestPeerValidation();
+    assert.deepEqual(requests.map(request => request.transactionID), ['newer', 'newer', 'newer', 'newer']);
+    assert.equal(consensus._roundStatus(near).pending, 0);
+});
+
+test('a 7/8 round gets first pick over a 6/8 round, and a 5/8 round has no priority', async t => {
+    const {consensus, requests, addValidator, newer, near, vote} = await twoPayments(t);
+    for (let i = 0; i < 5; i++) {
+        vote('other-' + i, 'newer');
+    }
+    near.yieldTo = 'waiting';
+    assert.equal(consensus._priorityRound(Date.now()), undefined);
+    delete near.yieldTo;
+    vote('other-5', 'newer');
+    vote('other-6', 'newer');
+    addValidator('free');
+    near.requestPeerValidation();
+    assert.equal(requests[0].transactionID, 'newer');
+    assert.equal(consensus._roundStatus(newer).votes, 7);
+    assert.equal(consensus._priorityRound(Date.now()), near);
+});
+
 test('outgoing progress distinguishes votes, admissions, pending acknowledgments and declines every 30 seconds', async t => {
     const {consensus, reads, requests, log} = setupValidators(t, ['one', 'two', 'three', 'four']);
     let now = Date.now();
