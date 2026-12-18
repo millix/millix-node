@@ -134,14 +134,11 @@ export class WalletSync {
 
                 database.applyShards(shardID => {
                     const transactionRepository = database.getRepository('transaction', shardID);
-                    return transactionRepository.listTransactionSpendingOutput({
-                        output_transaction_id: transactionID,
-                        output_position      : outputPosition
-                    }).then(transactionSpendingOutputList => {
+                    return transactionRepository.listTransactionSpendingOutput(transactionID, outputPosition).then(transactionSpendingOutputList => {
                         let spendingTransaction = undefined;
                         for (let transactionSpendingOutput of transactionSpendingOutputList) {
                             if (transactionSpendingOutput.status !== 3 && (transactionSpendingOutput.is_stable === 0 || transactionSpendingOutput.is_double_spend === 0)) {
-                                spendingTransaction = spendingTransaction === undefined ? spendingTransaction : _.minBy([
+                                spendingTransaction = spendingTransaction === undefined ? transactionSpendingOutput : _.minBy([
                                     spendingTransaction,
                                     transactionSpendingOutput
                                 ], t => t.transaction_date.getTime());
@@ -154,7 +151,7 @@ export class WalletSync {
                     // skip if we already know that the tx is spent
                     if (spendingTransactionList.length > 0) {
                         return database.applyShardZeroAndShardRepository('transaction', outputShardID, transactionRepository => {
-                            return transactionRepository.updateTransactionOutput(transactionID, outputPosition, _.minBy(spendingTransactionList, t => t.transaction_date.getTime()));
+                            return transactionRepository.updateTransactionOutput(transactionID, outputPosition, _.minBy(spendingTransactionList, t => t.transaction_date.getTime()).transaction_date);
                         }).then(() => {
                             callback();
                         });
@@ -234,14 +231,11 @@ export class WalletSync {
 
                 database.applyShards(shardID => {
                     const transactionRepository = database.getRepository('transaction', shardID);
-                    return transactionRepository.listTransactionSpendingOutput({
-                        output_transaction_id: transactionID,
-                        output_position      : outputPosition
-                    }).then(transactionSpendingOutputList => {
+                    return transactionRepository.listTransactionSpendingOutput(transactionID, outputPosition).then(transactionSpendingOutputList => {
                         let spendingTransaction = undefined;
                         for (let transactionSpendingOutput of transactionSpendingOutputList) {
                             if (transactionSpendingOutput.status !== 3 && (transactionSpendingOutput.is_stable === 0 || transactionSpendingOutput.is_double_spend === 0)) {
-                                spendingTransaction = spendingTransaction === undefined ? spendingTransaction : _.minBy([
+                                spendingTransaction = spendingTransaction === undefined ? transactionSpendingOutput : _.minBy([
                                     spendingTransaction,
                                     transactionSpendingOutput
                                 ], t => t.transaction_date.getTime());
@@ -254,7 +248,7 @@ export class WalletSync {
                     // skip if we already know that the tx is spent
                     if (spendingTransactionList.length > 0) {
                         return database.applyShardZeroAndShardRepository('transaction', outputShardID, transactionRepository => {
-                            return transactionRepository.updateTransactionOutput(transactionID, outputPosition, _.minBy(spendingTransactionList, t => t.transaction_date.getTime()));
+                            return transactionRepository.updateTransactionOutput(transactionID, outputPosition, _.minBy(spendingTransactionList, t => t.transaction_date.getTime()).transaction_date);
                         }).then(() => {
                             callback();
                         });
