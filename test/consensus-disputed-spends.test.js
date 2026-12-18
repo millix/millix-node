@@ -3,12 +3,11 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {promisify} from 'node:util';
 import secp256k1 from 'secp256k1';
 import {isMysql} from './database';
-import {Pool} from '../database/pool/pool';
+import {setup, setupTracked, validationTimings} from './consensus-fixture';
 import {openLedger} from './transaction-ledger';
-import {buildTransaction, escrowInput, newKey, now, VERSION, walletAddress} from './helper';
+import {buildTransaction, escrowInput, newKey, walletAddress} from './helper';
 import cache from '../core/cache';
 import config from '../core/config/config';
 import console from '../core/console';
@@ -21,101 +20,6 @@ import walletUtils from '../core/wallet/wallet-utils';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import network from '../net/network';
 import peer from '../net/peer';
-
-// Two outputs of the same stable transaction can have different winning spends.
-// Each later transaction is signed and stored before setting any local flags.
-async function setup(t) {
-    const {main, update} = await openLedger(t);
-    const owner = newKey();
-    const address = walletAddress(owner);
-    const fee = config.TRANSACTION_FEE_PROXY;
-    const amount = 2000 + 2 * fee;
-    let date = now() - 45;
-    const store = async (inputList, amounts, version = VERSION.transaction_signed, transactionDate = date++) => {
-        const transaction = buildTransaction({
-            inputList,
-            outputList: amounts.map(amount => ({...address, amount})),
-            signerList: [owner],
-            transactionDate,
-            version
-        });
-        await main.addTransactionFromObject({
-            ...structuredClone(transaction),
-            transaction_date: new Date(transaction.transaction_date * 1000).toISOString()
-        }, true);
-        t.after(() => {
-            main.clearTransactionObjectCache(transaction.transaction_id);
-            cache.removeCacheItem('validation', transaction.transaction_id);
-        });
-        return transaction;
-    };
-    const funding = await store([escrowInput(address, 2 * amount + fee)], [amount, amount]);
-    await main.setTransactionAsStable(funding.transaction_id);
-    await main.setOutputAsStable(funding.transaction_id);
-    const input = (source, position = 0) => {
-        const output = source.transaction_output_list.find(item => item.output_position === position);
-        return {
-            ...escrowInput(address, output.amount, source.transaction_date, position),
-            output_transaction_id: source.transaction_id
-        };
-    };
-    const refresh = (inputs, extra = 0, transactionDate) => {
-        const total = inputs.reduce((sum, item) => sum + item.amount, 0);
-        return store(inputs, [total - fee + extra], VERSION.transaction_refresh, transactionDate);
-    };
-    const payment = (source = funding) => {
-        const spend = input(source);
-        return store([spend], [spend.amount - fee]);
-    };
-    const markInvalid = async transaction => {
-        await main.invalidateTransaction(transaction.transaction_id);
-        main.clearTransactionObjectCache(transaction.transaction_id);
-    };
-
-    const consensus = new WalletTransactionConsensus();
-    consensus.clearState();
-    const sockets = new Map();
-    t.mock.method(network, 'getWebSocketByID', id => sockets.get(id));
-    t.mock.method(wallet, 'requestTransactionFromNetwork', async () => {});
-    t.mock.method(peer, 'transactionSyncByWebSocket', async () => {});
-    t.mock.method(peer, 'transactionValidationResponse', (message, socket, final) => {
-        if (final || message.type === 'node_not_available') {
-            socket.resolve(message);
-        }
-    });
-    const request = (transaction, nodeID = 'peer', validator = consensus, version = config.NODE_MILLIX_VERSION) => new Promise(resolve => {
-        const ws = {nodeID, connectionID: nodeID, features: {version}, resolve};
-        sockets.set(nodeID, ws);
-        validator.processTransactionValidationRequest({transaction_id: transaction.transaction_id}, ws);
-    });
-    return {main, funding, input, store, refresh, payment, markInvalid, request, consensus, update};
-}
-
-// The in-memory SQLite fixture has no write revisions. Use the node's pool
-// and worker boundary for the tests that require a known quiet interval.
-async function setupTracked(t) {
-    const fixture = await setup(t);
-    if (isMysql) {
-        return fixture;
-    }
-    const {main} = fixture;
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'millix-validation-'));
-    const pool = new Pool(dir, 'root.sqlite', null, 2);
-    t.after(async () => {
-        await promisify(pool.close).call(pool);
-        await rm(dir, {recursive: true, force: true});
-    });
-    await promisify(main.database.run).call(main.database, 'VACUUM INTO ?', [path.join(dir, 'root.sqlite')]);
-    pool.shardID = main.database.shardID;
-    await pool.initialize();
-    main.database = main.addressRepository.database = pool;
-    return {...fixture, update: (sql, id) => promisify(pool.run).call(pool, sql, [id])};
-}
-
-function validationTimings(log) {
-    return log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'))
-        .map(call => JSON.parse(call.arguments[2]));
-}
 
 test('a cold request verifies every signer, deduplicating only identical address checks inside each transaction', async t => {
     const {funding, input, refresh, request} = await setup(t);
@@ -1885,4 +1789,317 @@ test('a change to the winning spend reopens every linked negative decision', {ti
     assert.equal(validationTimings(log).at(-1).resultCache, 'invalidated');
     assert.ok((await request(parent)).valid);
     assert.ok((await request(loser)).valid);
+});
+
+// Keep the ledger, but replace the validator and its in-memory caches. Writes
+// in the callback happen while the proof database is completely closed.
+async function useDiskProofs(t, validator) {
+    const folder = await mkdtemp(path.join(os.tmpdir(), 'millix-proofs-'));
+    t.after(async () => {
+        await validator.stop();
+        await rm(folder, {recursive: true, force: true});
+    });
+    await validator._openValidationProofStore(folder);
+    return async whileStopped => {
+        await validator.stop();
+        await whileStopped?.();
+        validator = new WalletTransactionConsensus();
+        validator.clearState();
+        await validator._openValidationProofStore(folder);
+        return validator;
+    };
+}
+
+for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) {
+    test(`disk proof for ${cause} preserves the failed ancestor across an unrelated write and restart`, {timeout: 30000}, async t => {
+        const {consensus, payment, failed, first, second, request} = await failedFundingChildren(t, cause);
+        const restart = await useDiskProofs(t, consensus);
+        const loss = await request(first);
+        assert.equal(loss.cause, cause);
+        assert.equal(loss.transaction_id_fail, failed.transaction_id);
+        const validator = await restart(() => payment(first));
+        const expand = t.mock.method(validator, '_validateSpendInputs');
+        const log = t.mock.method(console, 'log', () => {});
+        const expected = {...loss, transaction_id: second.transaction_id};
+        assert.deepEqual(await request(second, 'peer', validator), expected);
+        assert.deepEqual(expand.mock.calls.map(call => call.arguments[0].transaction.transaction_id), [second.transaction_id]);
+        const [timing] = validationTimings(log);
+        assert.equal(timing.diskProofHits, 1);
+        assert.equal(timing.negativeFundingShortcuts, 1);
+        assert.ok(timing.diskProofMs >= 0);
+
+        // Saving the child must leave the ledger's quiet revision unchanged.
+        await validator._proofStore.drain();
+        assert.deepEqual(await request(second, 'peer', validator), expected);
+        assert.equal(validationTimings(log).at(-1).resultCache, 'hit');
+        assert.equal(validationTimings(log).at(-1).diskProofReads, 0);
+    });
+}
+
+test('a linked disk proof preserves the original invalid address message through two children', {timeout: 30000}, async t => {
+    const {consensus, funding, input, store, payment, request} = await setupTracked(t);
+    const restart = await useDiskProofs(t, consensus);
+    const wrong = {...input(funding), address_key_identifier: walletAddress(newKey()).address_key_identifier};
+    const failed = await store([wrong], [wrong.amount - config.TRANSACTION_FEE_PROXY]);
+    const parent = await payment(failed);
+    const child = await payment(parent);
+    const loss = await request(failed);
+    assert.equal(loss.cause, 'transaction_invalid');
+    assert.equal(loss.message, 'invalid input address');
+    await request(parent);
+    const expected = {...loss, transaction_id: child.transaction_id};
+    assert.deepEqual(await request(child), expected);
+
+    const validator = await restart();
+    const walks = t.mock.method(validator, '_validateTransaction');
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(child, 'peer', validator), expected);
+    assert.equal(validationTimings(log)[0].diskProofHits, 1);
+    assert.equal(walks.mock.callCount(), 0);
+});
+
+test('a disk proof survives RAM expiry but needs a new evidence check before another quiet hit', {timeout: 30000}, async t => {
+    const {consensus, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    await useDiskProofs(t, consensus);
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    t.mock.method(ntp, 'now', () => new Date(time));
+    const loss = await request(first);
+    await consensus._proofStore.drain();
+    const log = t.mock.method(console, 'log', () => {});
+    const checks = t.mock.method(consensus, '_checkValidationEvidence');
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    time += 2 * 3600000;
+    assert.equal(consensus._validationResults.get(first.transaction_id), undefined);
+    assert.deepEqual(await request(first), loss);
+    assert.deepEqual(await request(first), loss);
+    assert.equal(checks.mock.callCount(), 1);
+    assert.equal(walks.mock.callCount(), 0);
+    const [cold, hot] = validationTimings(log);
+    assert.equal(cold.diskProofHits, 1);
+    assert.equal(hot.resultCache, 'hit');
+    assert.equal(hot.diskProofReads, 0);
+});
+
+for (const during of [false, true]) {
+    test(`a rival loses its other input ${during ? 'during a disk proof comparison' : 'while the proof store is closed'}`, {timeout: 30000}, async t => {
+        const {consensus, funding, input, refresh, failed, winner, first, request} = await failedFundingChildren(t, 'transaction_double_spend');
+        const restart = await useDiskProofs(t, consensus);
+        assert.equal((await request(failed)).cause, 'transaction_double_spend');
+        assert.equal((await request(first)).cause, 'transaction_double_spend');
+        const change = () => refresh([input(funding, 1)], 0, winner.transaction_date - 1);
+        const validator = await restart(during ? undefined : change);
+        assert.ok(validator._proofStore.has(first.transaction_id));
+        const log = t.mock.method(console, 'log', () => {});
+        const gate = during && holdRead(t, validator, '_checkValidationEvidence');
+        const pending = request(first, 'peer', validator);
+        if (during) {
+            await gate.snapshot;
+            await change();
+            gate.release();
+        }
+        assert.ok((await pending).valid);
+        const [timing] = validationTimings(log);
+        assert.ok(timing.diskProofReads > 0);
+        assert.equal(timing.diskProofHits, 0);
+        if (!during) {
+            assert.ok(timing.diskProofInvalidations > 0);
+        }
+        assert.ok((await request(failed, 'peer', validator)).valid);
+    });
+}
+
+test('a promoted disk proof detects a write at the end of a later RAM recheck', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, failed, winner, first, payment, request} = await failedFundingChildren(t, 'transaction_double_spend');
+    const restart = await useDiskProofs(t, consensus);
+    await request(failed);
+    const loss = await request(first);
+    const validator = await restart();
+    assert.deepEqual(await request(first, 'peer', validator), loss);
+    assert.ok(validator._validationResults.get(first.transaction_id).group.diskKey);
+    await payment(first);
+    const gate = holdRead(t, validator, '_checkValidationEvidence');
+    const pending = request(first, 'peer', validator);
+    await gate.snapshot;
+    await refresh([input(funding, 1)], 0, winner.transaction_date - 1);
+    gate.release();
+    assert.ok((await pending).valid);
+});
+
+test('a different clock offset after restart permits a disk proof when corrected time advanced', {timeout: 30000}, async t => {
+    const {consensus, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const restart = await useDiskProofs(t, consensus);
+    const loss = await request(first);
+    const previous = ntp.offset;
+    t.after(() => ntp.offset = previous);
+    const validator = await restart(() => {
+        ntp.offset = previous + 125;
+        t.mock.method(ntp, 'now', () => new Date(Date.now() + ntp.offset));
+    });
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(first, 'peer', validator), loss);
+    assert.equal(validationTimings(log)[0].diskProofHits, 1);
+});
+
+test('disabled and unavailable disk proof storage leave memory validation operational', {timeout: 30000}, async t => {
+    const {consensus, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const folder = await mkdtemp(path.join(os.tmpdir(), 'millix-disabled-'));
+    t.after(async () => {
+        await consensus.stop();
+        await rm(folder, {recursive: true, force: true});
+    });
+    const errors = t.mock.method(console, 'error', () => {});
+    await consensus._openValidationProofStore(folder, 0);
+    assert.ok(!consensus._proofStore);
+    assert.equal(errors.mock.callCount(), 0);
+    const loss = await request(first);
+    assert.equal(loss.cause, 'transaction_invalid_amount');
+    consensus.clearState();
+    await consensus._openValidationProofStore(path.join(folder, 'absent'));
+    assert.ok(!consensus._proofStore);
+    assert.equal(errors.mock.callCount(), 1);
+    assert.deepEqual(await request(first), loss);
+    assert.equal(consensus._validationResults.get(first.transaction_id).result.cause, loss.cause);
+});
+
+test('a disk proof cannot override a new stable funding boundary', {timeout: 30000}, async t => {
+    const {consensus, main, failed, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const restart = await useDiskProofs(t, consensus);
+    assert.equal((await request(first)).cause, 'transaction_invalid_amount');
+    const validator = await restart(async () => {
+        await main.setTransactionAsStable(failed.transaction_id);
+        await main.setOutputAsStable(failed.transaction_id);
+    });
+    const log = t.mock.method(console, 'log', () => {});
+    assert.ok((await request(first, 'peer', validator)).valid);
+    assert.equal(validationTimings(log)[0].diskProofHits, 0);
+    // A direct request must still prove the stable transaction's inputs.
+    assert.equal((await request(failed, 'peer', validator)).cause, 'transaction_invalid_amount');
+});
+
+test('a disk proof cannot reject a child whose other input defeats the earlier spender', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, request, overspend, winner} = await stableOverspendWithWinner(t);
+    const restart = await useDiskProofs(t, consensus);
+    await refresh([input(funding, 1), input(overspend)]);
+    const loser = await refresh([input(funding, 1)]);
+    const child = await refresh([input(loser), input(winner)]);
+    const loss = await request(loser);
+    assert.equal(loss.cause, 'transaction_double_spend');
+    const validator = await restart();
+    assert.ok(validator._proofStore.has(loser.transaction_id));
+    assert.ok((await request(child, 'peer', validator)).valid);
+    assert.deepEqual(await request(loser, 'peer', validator), loss);
+});
+
+test('a local invalid flag and a proxy rejection cannot create disk proofs', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, markInvalid, request} = await setupTracked(t);
+    const restart = await useDiskProofs(t, consensus);
+    const valid = await refresh([input(funding)]);
+    await markInvalid(valid);
+    const proxy = await refresh([input(funding, 1)], 1);
+    consensus.addTransactionToCache(proxy);
+    assert.ok((await request(valid)).valid);
+    assert.equal((await request(proxy)).cause, 'transaction_invalid_amount');
+    const validator = await restart();
+    assert.equal(validator._proofStore.has(valid.transaction_id), false);
+    assert.equal(validator._proofStore.has(proxy.transaction_id), false);
+});
+
+for (const change of ['depth policy', 'clock rollback']) {
+    test(`a disk proof cannot override a ${change}`, {timeout: 30000}, async t => {
+        const {consensus, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+        const restart = await useDiskProofs(t, consensus);
+        assert.equal((await request(first)).cause, 'transaction_invalid_amount');
+        const validator = await restart(() => {
+            if (change === 'depth policy') {
+                const limit = config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX;
+                t.after(() => config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = limit);
+                config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = 1;
+            }
+            else {
+                t.mock.method(ntp, 'now', () => new Date((first.transaction_date - config.TRANSACTION_CLOCK_SKEW_TOLERANCE) * 1000));
+            }
+        });
+        const log = t.mock.method(console, 'log', () => {});
+        const result = await request(first, 'peer', validator);
+        assert.equal(result.message || result.cause, change === 'depth policy' ? 'transaction_validation_max_depth' : 'transaction_date_invalid');
+        assert.equal(validationTimings(log)[0].diskProofHits, 0);
+    });
+}
+
+test('explicit invalidation removes a disk proof and every child depending on it before restart', {timeout: 30000}, async t => {
+    const {consensus, funding, failed, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const restart = await useDiskProofs(t, consensus);
+    await request(failed);
+    const loss = await request(first);
+    // Invalidation can arrive before the child write has finished.
+    consensus.invalidateValidationResult(funding.transaction_id);
+    const validator = await restart();
+    assert.equal(validator._proofStore.has(failed.transaction_id), false);
+    assert.equal(validator._proofStore.has(first.transaction_id), false);
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(first, 'peer', validator), loss);
+    assert.equal(validationTimings(log)[0].diskProofReads, 0);
+});
+
+test('a disk proof invalidated during its read cannot be promoted or bypass a fresh walk', {timeout: 30000}, async t => {
+    const {consensus, failed, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const restart = await useDiskProofs(t, consensus);
+    const loss = await request(first);
+    const validator = await restart();
+    assert.ok(validator._proofStore.has(first.transaction_id));
+    const log = t.mock.method(console, 'log', () => {});
+    const expand = t.mock.method(validator, '_validateSpendInputs');
+    const gate = holdRead(t, validator._proofStore, 'get');
+    const pending = request(first, 'peer', validator);
+    await gate.snapshot;
+    validator.invalidateValidationResult(failed.transaction_id);
+    gate.release();
+    assert.deepEqual(await pending, loss);
+    assert.ok(expand.mock.calls.some(call => call.arguments[0].transaction.transaction_id === failed.transaction_id));
+    assert.equal(validationTimings(log)[0].diskProofHits, 0);
+});
+
+test('a disk proof comparison retains one slot through timeout and serves a late peer', {timeout: 30000}, async t => {
+    const {consensus, first, request} = await failedFundingChildren(t, 'transaction_double_spend');
+    const restart = await useDiskProofs(t, consensus);
+    const loss = await request(first);
+    const validator = await restart();
+    assert.ok(validator._proofStore.has(first.transaction_id));
+    const log = t.mock.method(console, 'log', () => {});
+    const gate = holdRead(t, validator, '_checkValidationEvidence');
+    const pending = request(first, 'early', validator);
+    await gate.snapshot;
+    validator._transactionValidationState.early.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await validator.doConsensusTransactionValidationWatchDog();
+    assert.equal((await pending).cause, 'consensus_timeout');
+    assert.ok(validator._validationJobs.has(first.transaction_id));
+    const late = request(first, 'late', validator);
+    gate.release();
+    assert.deepEqual(await late, loss);
+    assert.equal(validator._validationJobs.size, 0);
+    assert.equal(validator._checkValidationEvidence.mock.callCount(), 1);
+    const [timing] = validationTimings(log);
+    assert.equal(timing.requesters, 2);
+    assert.equal(timing.background, true);
+    assert.equal(timing.diskProofHits, 1);
+});
+
+test('reset during a disk proof read prevents the old job from publishing its verdict', {timeout: 30000}, async t => {
+    const {consensus, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const restart = await useDiskProofs(t, consensus);
+    await request(first);
+    const validator = await restart();
+    assert.ok(validator._proofStore.has(first.transaction_id));
+    const jobs = t.mock.method(validator, '_validateTransactionInConsensusRound');
+    const gate = holdRead(t, validator._proofStore, 'get');
+    peer.transactionValidationResponse.mock.resetCalls();
+    request(first, 'peer', validator);
+    await gate.snapshot;
+    validator.clearState();
+    gate.release();
+    await jobs.mock.calls[0].result;
+    assert.equal(validator._validationJobs.size, 0);
+    assert.equal(validator._validationResults.get(first.transaction_id), undefined);
+    assert.equal(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2]).length, 0);
 });

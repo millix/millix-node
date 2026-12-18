@@ -1,6 +1,7 @@
 import {deserialize, serialize} from 'v8';
 import _ from 'lodash';
 import config from '../config/config';
+import genesisConfig from '../genesis/genesis-config';
 import ntp from '../ntp';
 import database from '../../database/database';
 import walletUtils from './wallet-utils';
@@ -12,20 +13,36 @@ const MAX_RESULTS = 256;
 const MAX_VERDICTS = 65536;
 const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
-// These in-memory rules can change independently of the signed records.
-export function validationPolicy() {
+// Increment when verification semantics change independently of the settings.
+const PROOF_VERSION = 1;
+
+function validationRules() {
     const addresses = database.getRepository('address');
-    return JSON.stringify([
+    return [
         [...(addresses?.supportedVersionSet || [])],
         addresses?.addressVersionList?.map(row => [row.version, row.regex_pattern]),
-        config.MODE_TEST_NETWORK, config.WALLET_TRANSACTION_SUPPORTED_VERSION,
+        config.MODE_TEST_NETWORK, genesisConfig.genesis_transaction, config.WALLET_TRANSACTION_SUPPORTED_VERSION,
         config.TRANSACTION_CLOCK_SKEW_TOLERANCE, config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN,
         config.ESCROW_ACTIVATION_DATE, config.ESCROW_MULTISIG_ACTIVATION_DATE,
         config.TRANSACTION_INPUT_MAX, config.TRANSACTION_OUTPUT_MAX, config.TRANSACTION_PARENT_MAX,
         config.TRANSACTION_SIGNATURE_MAX, config.BRIDGE_TRANSACTION_VERSION_BURN,
         config.BRIDGE_TRANSACTION_VERSION_MINT, config.ADDRESS_VERSION_BRIDGE,
-        config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX, ntp.offset
-    ]);
+        config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX
+    ];
+}
+
+export function validationPolicy() {
+    return JSON.stringify([...validationRules(), ntp.offset]);
+}
+
+// Each startup measures a new offset. A disk proof also requires a synced,
+// nondecreasing clock and a fresh comparison under the live policy.
+function diskPolicy() {
+    return JSON.stringify([PROOF_VERSION, ...validationRules()]);
+}
+
+export function provesInvalidSpend(error) {
+    return ['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause);
 }
 
 export function stableFunding({stored, stable}) {
@@ -45,26 +62,52 @@ function describeRecord(pair) {
 function fundingSources(transactions) {
     const sources = new Map();
     for (const {transaction} of transactions.values()) {
-        for (const input of transaction.transaction_input_list || []) {
-            const id = input.output_transaction_id;
-            // Track one position per source. For a multi-output spend,
-            // conservatively treat any other use of this source as overlap.
-            if (!sources.has(id)) {
-                sources.set(id, input.output_position);
-            }
-            else if (sources.get(id) !== input.output_position) {
-                sources.set(id, null);
-            }
-            if (sources.size > MAX_VERDICTS) {
-                return;
-            }
+        if (!addFundingSources(sources, transaction)) {
+            return;
         }
     }
     return sources;
 }
 
+export function addFundingSources(sources, transaction) {
+    for (const input of transaction.transaction_input_list || []) {
+        const id = input.output_transaction_id;
+        // Track one position per source. For a multi-output spend,
+        // conservatively treat any other use of this source as overlap.
+        if (!sources.has(id)) {
+            sources.set(id, input.output_position);
+        }
+        else if (sources.get(id) !== input.output_position) {
+            sources.set(id, null);
+        }
+        if (sources.size > MAX_VERDICTS) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function decode(group) {
-    return group.extended ? restoreCompact(group.snapshot) : deserialize(group.snapshot);
+    if (!group.extended) {
+        return deserialize(group.snapshot);
+    }
+    const evidence = restoreCompact(group.snapshot);
+    // On disk, shared snapshots are addressed by content. Restore their
+    // union as one RAM group without promoting any new ancestor verdicts.
+    for (const snapshot of group.linkedSnapshots || []) {
+        const part = restoreCompact(snapshot);
+        for (const [id, record] of part.transactions) {
+            const previous = evidence.transactions.get(id);
+            if (previous && !previous.digest.equals(record.digest)) {
+                throw new Error('inconsistent funding evidence');
+            }
+            evidence.transactions.set(id, record);
+        }
+        for (const probe of part.probes) {
+            evidence.probes.push(probe);
+        }
+    }
+    return evidence;
 }
 
 // Ignore local bookkeeping such as spent_date. Only the signed body and
@@ -92,6 +135,68 @@ function snapshot({transactions, probes}) {
     return serialize({transactions: records, probes, missing: new Set()});
 }
 
+function rejection(result) {
+    return result?.valid === false && provesInvalidSpend(result) && result.message !== 'transaction_date_invalid';
+}
+
+// Only the detached, independent verdicts are eligible. A disputed walk can
+// prove a rival invalid even when the requested payment itself was valid.
+function persist(store, group, results) {
+    const failures = new Map([...results].filter(([, result]) => rejection(result)));
+    if (!failures.size) {
+        return;
+    }
+    const {created, verifiedAt, maxDepth, expandedDepth} = group;
+    const dependencies = new Set();
+    const snapshots = [];
+    for (const part of [group, ...group.funding]) {
+        for (const id of part.dependencies) {
+            dependencies.add(id);
+        }
+        // Ordinary linked funding snapshots contain full records. Store only
+        // their digests and probes, exactly as for a disputed walk.
+        if (part.extended) {
+            snapshots.push(part.snapshot, ...(part.linkedSnapshots || []));
+        }
+        else {
+            snapshots.push(compactSnapshot(decode(part), describeRecord));
+        }
+    }
+    const metadata = serialize({policy: diskPolicy(), created, verifiedAt, maxDepth, expandedDepth, failures});
+    store.save({ids: [...failures.keys()], dependencies: [...dependencies], metadata, snapshots});
+}
+
+// Only called with authenticated bytes from this node's proof store. The
+// index is a lookup hint. Every restored alias must be in the signed group.
+export function diskCandidate(id, {key: diskKey, ids, metadata, snapshots}) {
+    const {policy, created, verifiedAt, maxDepth, expandedDepth, failures} = deserialize(metadata);
+    const bytes = snapshots.reduce((sum, chunk) => sum + chunk.length, 0);
+    if (policy !== diskPolicy() || !Number.isSafeInteger(created) || !Number.isSafeInteger(verifiedAt) ||
+        !Number.isInteger(maxDepth) || !Number.isInteger(expandedDepth) || expandedDepth < 0 ||
+        expandedDepth > maxDepth || maxDepth > config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX ||
+        !(failures instanceof Map) || failures.size > MAX_VERDICTS || !ids.includes(id) ||
+        !snapshots.length || bytes > MAX_EVIDENCE_BYTES) {
+        return;
+    }
+    const [snapshot, ...linkedSnapshots] = snapshots;
+    const group = {diskKey, extended: true, snapshot, linkedSnapshots, bytes, maxDepth, expandedDepth, funding: new Set()};
+    const evidence = decode(group);
+    const results = new Map();
+    for (const key of ids) {
+        const result = failures.get(key);
+        if (!rejection(result) || result.transaction_id !== key || result.type !== 'validation_response' ||
+            !evidence.transactions.has(key) || !evidence.transactions.has(result.transaction_id_fail)) {
+            return;
+        }
+        results.set(key, result);
+    }
+    // Rebuild the overlap index from freshly matched signed inputs, including
+    // stable leaves whose inputs were never probed during the original walk.
+    evidence.sources = new Map();
+    const clockMatches = () => ntp.initialized && Date.now() >= created && ntp.now().getTime() >= verifiedAt;
+    return {group, evidence, results, clockMatches};
+}
+
 export default class ValidationResultCache {
     constructor() {
         this.entries = new Map();
@@ -106,8 +211,10 @@ export default class ValidationResultCache {
 
     _deleteGroup(group) {
         if (this.groups.delete(group)) {
-            this.bytes -= group.snapshot.length;
-            this.entries.delete(group.root);
+            this.bytes -= group.bytes;
+            if (this.entries.get(group.root)?.group === group) {
+                this.entries.delete(group.root);
+            }
             for (const key of group.ids) {
                 if (this.ancestors.get(key)?.group === group) {
                     this.ancestors.delete(key);
@@ -167,7 +274,44 @@ export default class ValidationResultCache {
         return entry;
     }
 
-    save(job, result) {
+    _makeRoom(bytes, count) {
+        while (this.groups.size >= MAX_RESULTS || this.entries.size + this.ancestors.size + count > MAX_VERDICTS ||
+               this.bytes + bytes > MAX_EVIDENCE_BYTES) {
+            this._evict();
+        }
+    }
+
+    _insert(group, results) {
+        this.bytes += group.bytes;
+        this.groups.add(group);
+        for (const [key, result] of results) {
+            const index = key === group.root ? this.entries : this.ancestors;
+            index.set(key, {group, result, snapshot: group.snapshot, fundingOnly: key !== group.root && !group.extended});
+        }
+    }
+
+    // Promotion is only allowed after every record and spender set matched
+    // during one quiet ledger interval. Never overwrite newer live decisions.
+    promote(id, {group, evidence, results}, policy, canShare) {
+        for (const key of results.keys()) {
+            if (this.get(key, true)) {
+                results.delete(key);
+            }
+        }
+        if (!results.has(id)) {
+            return;
+        }
+        this._makeRoom(group.bytes, results.size);
+        Object.assign(group, {
+            root: id, ids: new Set(results.keys()), dependencies: new Set(evidence.transactions.keys()),
+            sources: evidence.sources, records: evidence.transactions.size,
+            created: Date.now(), lifetime: DISPUTE_LIFETIME_MS, verifiedAt: ntp.now().getTime(), policy, canShare
+        });
+        this._insert(group, results);
+        return this.entries.get(id);
+    }
+
+    save(job, result, store) {
         const {id, evidence, policy, canShare} = job;
         if (!cacheableEvidence(job)) {
             return;
@@ -211,10 +355,7 @@ export default class ValidationResultCache {
         for (const key of results.keys()) {
             this.ancestors.delete(key);
         }
-        while (this.groups.size >= MAX_RESULTS || this.entries.size + this.ancestors.size + results.size > MAX_VERDICTS ||
-               this.bytes + data.length > MAX_EVIDENCE_BYTES) {
-            this._evict();
-        }
+        this._makeRoom(data.length, results.size);
         // Link immutable snapshots instead of copying a potentially large
         // funding chain into every child. Never extend the inherited expiry.
         const created = extended ? Date.now() : evidence.oldestProof ?? Date.now();
@@ -225,18 +366,21 @@ export default class ValidationResultCache {
             }
             lifetime = Math.min(lifetime, proof.created + proof.lifetime - created);
         }
-        this.bytes += data.length;
         const group = {
             root: id, ids: new Set(results.keys()), dependencies: new Set(evidence.transactions.keys()),
             created, lifetime, funding, sources: fundingSources(evidence.transactions),
             maxDepth: evidence.maxDepth, expandedDepth: evidence.expandedDepth,
             records: evidence.transactions.size + (evidence.skippedRecords || 0),
-            verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data
+            verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data, bytes: data.length
         };
-        this.groups.add(group);
-        for (const [key, reply] of results) {
-            const index = key === id ? this.entries : this.ancestors;
-            index.set(key, {group, result: reply, snapshot: data, fundingOnly: key !== id && !extended});
+        this._insert(group, results);
+        if (extended && store && ntp.initialized) {
+            try {
+                persist(store, group, results);
+            }
+            catch {
+                // A failed encoding must leave the completed in-memory result usable.
+            }
         }
         return results.size;
     }

@@ -2,5 +2,6 @@ const environment = {};
 
 environment['MODE_TEST_NETWORK']          = false;
 environment['CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET'] = true;
+environment['CONSENSUS_VALIDATION_PROOF_CACHE_MIB'] = 64; // 0 disables persistent proofs
 
 export default environment;

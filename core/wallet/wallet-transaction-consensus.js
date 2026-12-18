@@ -11,6 +11,7 @@ import wallet from './wallet';
 import walletUtils from './wallet-utils';
 import console from '../console';
 import task from '../task';
+import ntp from '../ntp';
 import cache from '../cache';
 import walletSync from './wallet-sync';
 import mutex from '../mutex';
@@ -18,7 +19,10 @@ import {NodeVersion} from '../utils/utils';
 import escrow from './escrow';
 import ValidationWork from './validation-work';
 import FundingProofCache from './funding-proof-cache';
-import ValidationResultCache, {sameValidationRecord, stableFunding, validationPolicy} from './validation-result-cache';
+import ValidationProofStore from './validation-proof-store';
+import ValidationResultCache, {
+    addFundingSources, diskCandidate, provesInvalidSpend, sameValidationRecord, stableFunding, validationPolicy
+} from './validation-result-cache';
 import backlogMetrics from '../backlog-metrics';
 import {countBacklog} from '../../database/repositories/eligible-backlog';
 
@@ -55,10 +59,6 @@ function intersects(first, second) {
         }
     }
     return false;
-}
-
-function provesInvalidSpend(error) {
-    return ['transaction_invalid', 'transaction_invalid_amount', 'transaction_double_spend'].includes(error?.cause);
 }
 
 export class WalletTransactionConsensus {
@@ -115,13 +115,44 @@ export class WalletTransactionConsensus {
         this.transactionValidationCount             = 0;
     }
 
-    initialize() {
+    async initialize() {
         this.clearState();
         task.scheduleTask('wallet_transaction_consensus_do_transaction_validation', () => this.doValidateTransaction(), 15000);
         this._backlogSample = null;
         this._sampleBacklog();
         task.scheduleTask(BACKLOG_TASK, () => this._sampleBacklog(), BACKLOG_INTERVAL);
-        return Promise.resolve();
+        await this._openValidationProofStore(config.DATABASE_CONNECTION.FOLDER);
+    }
+
+    // The wallet can stop and restart without exiting the process. Serialize
+    // opens and closes, detaching synchronously from any unfinished jobs.
+    _openValidationProofStore(folder, maxBytes = config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB * 1024 * 1024) {
+        const closed = this._closeValidationProofStore();
+        const opening = this._proofStoreTask = closed.then(async () => {
+            if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || this._proofStoreTask !== opening) {
+                return;
+            }
+            try {
+                const store = await new ValidationProofStore(folder, maxBytes).open();
+                if (this._proofStoreTask === opening) {
+                    this._proofStore = store;
+                }
+                else {
+                    await store.close();
+                }
+            }
+            catch (error) {
+                console.error('[wallet-transaction-consensus] persistent proofs unavailable', error);
+            }
+        });
+        return opening;
+    }
+
+    _closeValidationProofStore() {
+        const store = this._proofStore;
+        this._proofStore = null;
+        this._proofStoreTask = (this._proofStoreTask || Promise.resolve()).then(() => store?.close());
+        return this._proofStoreTask;
     }
 
     stop() {
@@ -135,6 +166,7 @@ export class WalletTransactionConsensus {
         this._validationResults = new ValidationResultCache();
         this._fundingProofs = new FundingProofCache();
         this._proxyRevision = Symbol();
+        return this._closeValidationProofStore();
     }
 
     // Keep SQL out of the stats request, wallet selection and watchdog. The
@@ -202,6 +234,7 @@ export class WalletTransactionConsensus {
     invalidateValidationResult(transactionID) {
         this._validationResults?.invalidate(transactionID);
         this._fundingProofs?.delete(transactionID);
+        this._proofStore?.invalidate(transactionID);
         cache.removeCacheItem('validation', transactionID);
     }
 
@@ -371,7 +404,11 @@ export class WalletTransactionConsensus {
         proof.probes = proof.probes.filter(probe => !checked.has(probe.transactionID) || probe.spenders?.length);
         work.counts.fundingRechecks += proof.transactions.size;
         const valid = await this._checkValidationEvidence(job, proof);
-        if (!valid || !context.evidence.startRevision() || this._validationResults.get(id, true) !== entry) {
+        if (!context.evidence.startRevision() || this._validationResults.get(id, true) !== entry) {
+            return false;
+        }
+        if (!valid) {
+            this._discardValidationResult(id, entry, work);
             return false;
         }
         group.canShare = context.evidence.startRevision;
@@ -840,16 +877,28 @@ export class WalletTransactionConsensus {
             context.branchDependencies++;
         }
         const before = context.branchDependencies;
-        const completed = candidate && !contested && !stable && this._validationResults.get(transactionID, true);
+        const eligible = candidate && !contested && !stable;
+        let completed = eligible && this._validationResults.get(transactionID, true);
+        let fromDisk = false;
         let reusedRejection = false;
         context.active.add(transactionID);
         try {
+            if (eligible && !completed && !context.validationSlot.job.skipFundingResults && !context.validationSlot.job.skipDiskProofs &&
+                !context.skipFundingRechecks && !context.evidence.usedProxy && !context.work.uncacheable &&
+                this._proofStore?.has(transactionID)) {
+                completed = await this._restoreRejection(context.validationSlot.job, transactionID, context.evidence.startRevision);
+                this._checkValidationTime(context, depth);
+                fromDisk = !!completed;
+            }
             // The funding read has checked the requested ID and hash. An
             // independent rejection can also prove the payload itself failed.
             const result = completed?.result;
             if (result?.valid === false && provesInvalidSpend(result) && result.message !== 'transaction_date_invalid' &&
                 await this._reuseFundingResult(completed, pair, context, depth)) {
                 reusedRejection = true;
+                if (fromDisk) {
+                    context.work.counts.diskProofHits++;
+                }
                 // Propagate the original failed link through _rejectSpend,
                 // leaving the request and response fields to the caller.
                 throw _.cloneDeep(_.pick(result, ['cause', 'transaction_id_fail', 'transaction_input_double_spend', 'message']));
@@ -1151,6 +1200,65 @@ export class WalletTransactionConsensus {
         return this._checkValidationEvidence(job, this._validationResults.comparison(job.evidence));
     }
 
+    _discardValidationResult(id, entry, work) {
+        this._validationResults.delete(id);
+        if (entry.group.diskKey) {
+            this._proofStore?.delete(entry.group.diskKey);
+            work.counts.diskProofInvalidations++;
+        }
+    }
+
+    // Revision tokens are process-local. A disk result can only become a
+    // live verdict after a full comparison inside an admitted, shared job.
+    async _restoreRejection(job, id, canShare = this._captureValidationRevisions()) {
+        const store = this._proofStore;
+        const {work} = job;
+        const generation = store.generation;
+        const policy = validationPolicy();
+        const current = () => this._validationJobs.get(job.id) === job && store === this._proofStore &&
+            generation === store.generation && canShare() && policy === validationPolicy();
+        if (!ntp.initialized || !canShare() || (job.policy && job.policy !== policy)) {
+            return;
+        }
+        this._retainDisputedJob(job);
+        work.counts.diskProofReads++;
+        const row = await work.measure('diskProof', () => store.get(id)).catch(() => undefined);
+        if (!row || !current()) {
+            job.skipDiskProofs = true;
+            return;
+        }
+        let proof;
+        try {
+            proof = diskCandidate(id, row);
+        }
+        catch {
+            // A previous runtime may have used an incompatible encoding.
+        }
+        if (proof && !proof.clockMatches()) {
+            job.skipDiskProofs = true;
+            return;
+        }
+        if (proof) {
+            if (id === job.id) {
+                work.counts.rechecks++;
+            }
+            else {
+                work.counts.fundingRechecks += proof.evidence.transactions.size;
+            }
+            const matches = await work.measure('recheck', () => this._checkValidationEvidence(job, proof.evidence))
+                                      .catch(() => undefined);
+            if (!current() || !proof.clockMatches() || matches === undefined) {
+                job.skipDiskProofs = true;
+                return;
+            }
+            if (matches) {
+                return this._validationResults.promote(id, proof, policy, canShare);
+            }
+        }
+        work.counts.diskProofInvalidations++;
+        store.delete(row.key);
+    }
+
     // A whole-payment decision needs an exact match. For independent
     // funding steps, collect mismatches by the transaction that used them.
     async _checkValidationEvidence(job, evidence, changed) {
@@ -1191,6 +1299,9 @@ export class WalletTransactionConsensus {
                     }
                     changed.add(id);
                 }
+                else if (evidence.sources && !addFundingSources(evidence.sources, after.transaction)) {
+                    return false;
+                }
             }
         }
 
@@ -1217,13 +1328,24 @@ export class WalletTransactionConsensus {
     }
 
     async _validateTransactionInConsensusRound(job) {
+        if (!job.cached && this._proofStore?.has(job.id)) {
+            const entry = await this._restoreRejection(job, job.id);
+            if (entry && entry.group.canShare() && this._validationResults.get(job.id) === entry) {
+                job.cached = entry;
+                job.canShare = entry.group.canShare;
+                job.resultCache = 'rechecked';
+                job.work.counts.diskProofHits++;
+            }
+        }
         while (this._validationJobs.get(job.id) === job) {
             let error;
             if (job.cached) {
                 // One normal slot covers the comparison and any fresh walk
                 // it calls for, even if more peers join during the reads.
-                job.evidence = this._validationResults.restore(job.cached);
-                job.recheck = true;
+                if (!job.canShare) {
+                    job.evidence = this._validationResults.restore(job.cached);
+                    job.recheck = true;
+                }
                 if (!job.cached.result.valid) {
                     error = _.cloneDeep(job.cached.result);
                 }
@@ -1249,10 +1371,18 @@ export class WalletTransactionConsensus {
             while (job.recheck && unchanged && this._canContinueValidation(job)) {
                 job.recheck = false;
                 job.canShare = this._captureValidationRevisions();
+                // A restored group can contain several linked snapshots even
+                // when it has no live funding references. Check the revision
+                // on later RAM comparisons too, including a single requester.
+                const requireQuiet = job.cached && (job.cached.group.diskKey !== undefined || job.canShare());
                 job.work.counts.rechecks++;
                 unchanged = await job.work.measure('recheck', () => this._validationEvidenceMatches(job)).catch(() => false);
                 if (this._validationJobs.get(job.id) !== job) {
                     return;
+                }
+                if (requireQuiet && !job.canShare()) {
+                    job.skipDiskProofs = true;
+                    unchanged = false;
                 }
             }
             // Expiration, an explicit eviction or a rule change during the
@@ -1274,10 +1404,14 @@ export class WalletTransactionConsensus {
             }
             if (!unchanged && this._canContinueValidation(job)) {
                 job.recheck = false;
-                job.canShare = null;
                 if (job.cached) {
                     if (this._validationResults.get(job.id) === job.cached) {
-                        this._validationResults.delete(job.id);
+                        if (job.canShare?.()) {
+                            this._discardValidationResult(job.id, job.cached, job.work);
+                        }
+                        else {
+                            this._validationResults.delete(job.id);
+                        }
                     }
                     job.cached = null;
                     job.resultCache = 'invalidated';
@@ -1285,6 +1419,7 @@ export class WalletTransactionConsensus {
                 else {
                     job.restarts++;
                 }
+                job.canShare = null;
                 job.work.funding = undefined;
                 continue;
             }
@@ -1338,7 +1473,7 @@ export class WalletTransactionConsensus {
         }
         else if (!error || provesInvalidSpend(error)) {
             this._fundingProofs.save(job);
-            cachedVerdicts = this._validationResults.save(job, result) || 0;
+            cachedVerdicts = this._validationResults.save(job, result, this._proofStore) || 0;
         }
         else if (recipients.length && error.cause === 'transaction_not_found') {
             // A missing ancestor may arrive before the short retry interval.

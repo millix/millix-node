@@ -133,21 +133,25 @@ if (!argv.natPmp) {
 process.title = 'millix-node';
 
 let shutdown = false;
-process.on('SIGINT', async function() {
+async function shutdownNode(signal) {
     if (!shutdown) {
         shutdown = true;
-        console.log('\n[main] gracefully shutting down from SIGINT (Crtl-C)');
+        console.log('\n[main] gracefully shutting down from', signal);
+        await services.stop();
         console.log('[main] closing all db connections');
         await db.close();
         console.log('[main] all db connections closed');
 
-        if (pidFile && fs.existsSync(pidFile)) {
+        // A replacement process may have claimed this file during the drain.
+        if (pidFile && fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, 'utf8')) === process.pid) {
             fs.unlinkSync(pidFile);
         }
 
         process.exit(0);
     }
-}).on('unhandledRejection', (reason, p) => {
+}
+
+process.on('SIGINT', shutdownNode).on('SIGTERM', shutdownNode).on('unhandledRejection', (reason, p) => {
     console.error('[millix-node] unhandled rejection at promise:', reason);
 });
 const checkPIDFile = () => {

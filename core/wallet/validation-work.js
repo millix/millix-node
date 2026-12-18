@@ -13,13 +13,14 @@ export default class ValidationWork {
         this.shared = shared || {bodies: new Map(), rows: 0};
         this.signatureScope = signatureScope || this.shared;
         this.startedAt = performance.now();
-        this.durations = {read: 0, lookup: 0, payload: 0, recheck: 0};
+        this.durations = {read: 0, lookup: 0, payload: 0, recheck: 0, diskProof: 0};
         this.competitors = new Set();
         this.counts = {
             reads: 0, sharedReads: 0, readBatches: 0, prefetchedAncestors: 0, pairedFundingReads: 0, reusedProofs: 0,
             lookups: 0, pairedLookups: 0, combinedFundingLookups: 0, inputs: 0, contestedInputs: 0,
             signatures: 0, sharedSignatures: 0, maxDepth: 0, rechecks: 0,
-            fundingHits: 0, fundingRechecks: 0, fundingInvalidations: 0, fundingShortcuts: 0, negativeFundingShortcuts: 0
+            fundingHits: 0, fundingRechecks: 0, fundingInvalidations: 0, fundingShortcuts: 0, negativeFundingShortcuts: 0,
+            diskProofReads: 0, diskProofHits: 0, diskProofInvalidations: 0
         };
         this.signatureMs = 0;
     }
@@ -83,6 +84,7 @@ export default class ValidationWork {
             readMs: Math.round(durations.read),
             lookupMs: Math.round(durations.lookup),
             recheckMs: Math.round(durations.recheck),
+            diskProofMs: Math.round(durations.diskProof * 100) / 100,
             payloadMs: Math.round(durations.payload),
             signatureMs: Math.round(this.signatureMs * 100) / 100,
             verifier: validationVerifier,

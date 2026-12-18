@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import ValidationResultCache, {sameValidationRecord, validationPolicy} from '../core/wallet/validation-result-cache';
+import ValidationResultCache, {diskCandidate, sameValidationRecord, validationPolicy} from '../core/wallet/validation-result-cache';
 import FundingProofCache from '../core/wallet/funding-proof-cache';
 import database from '../database/database';
 
@@ -142,6 +142,40 @@ test('superseding an ancestor verdict preserves separate snapshots and their acc
     cache.invalidate('parent');
     assert.equal(cache.entries.size, 0);
     assert.equal(cache.bytes, 0);
+});
+
+test('only independent negative verdicts go to disk, even inside a valid payment with ordinary funding', () => {
+    const cache = new ValidationResultCache();
+    const parent = job('parent', 'large'.repeat(10000));
+    parent.evidence.probes.push({transactionID: 'parent', input: {output_transaction_id: 'source', output_position: -1}});
+    cache.save(parent, {valid: true});
+    const walk = job('winner');
+    const failure = {cause: 'transaction_invalid_amount', transaction_id_fail: 'failed'};
+    Object.assign(walk.evidence, {
+        disputed: true, maxDepth: 3, expandedDepth: 2, funding: new Set([cache.get('parent').group]),
+        verdicts: new Map([['failed', failure], ['ancestor', null]])
+    });
+    for (const id of ['ancestor', 'failed']) {
+        walk.evidence.transactions.set(id, {transaction: {transaction_id: id}, stable: false});
+    }
+    let row;
+    cache.save(walk, {valid: true}, {save(data) { row = data; }});
+    assert.deepEqual(row.ids, ['failed']);
+    assert.deepEqual(new Set(row.dependencies), new Set(['winner', 'ancestor', 'failed', 'parent']));
+    assert.equal(row.snapshots.length, 2);
+    assert.ok(row.snapshots.every(chunk => chunk.length < 1024));
+    const proof = diskCandidate('failed', row);
+    assert.ok(sameValidationRecord(proof.evidence.transactions.get('parent'), parent.evidence.transactions.get('parent')));
+    assert.equal(proof.evidence.probes[0].input.output_position, -1);
+    assert.equal(proof.results.get('failed').cause, failure.cause);
+    assert.equal(diskCandidate('winner', {...row, ids: ['winner']}), undefined);
+    assert.equal(diskCandidate('failed', {...row, ids: ['failed', 'ancestor']}), undefined);
+    const restored = new ValidationResultCache();
+    restored.promote('failed', proof, validationPolicy(), () => true);
+    assert.equal(restored.bytes, row.snapshots.reduce((size, chunk) => size + chunk.length, 0));
+    restored.invalidate('parent');
+    assert.equal(restored.bytes, 0);
+    assert.equal(restored.get('failed'), undefined);
 });
 
 test('linked proofs share the byte budget, carry deep probes and expire with the earliest decision', t => {

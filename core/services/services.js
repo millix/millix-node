@@ -78,7 +78,7 @@ class Service {
             return;
         }
         this.initialized = false;
-        wallet.stop();
+        const stopped = wallet.stop();
         cache.stop();
         network.stop();
         peer.stop();
@@ -93,6 +93,7 @@ class Service {
         logManager.stop();
         jobEngine.stop();
         fileExchange.close();
+        return stopped;
     }
 }
 

@@ -2439,7 +2439,7 @@ class Wallet {
     stop() {
         this.initialized = false;
         walletSync.close().then(_ => _).catch(_ => _);
-        walletTransactionConsensus.stop();
+        const stopped = walletTransactionConsensus.stop();
         clearTimeout(this.autoAggregateStartupTimer);
         task.removeTask('transaction_propagate');
         task.removeTask('auto_aggregate_transaction');
@@ -2459,6 +2459,7 @@ class Wallet {
         eventBus.removeAllListeners('transaction_spend_request');
         eventBus.removeAllListeners('transaction_output_spend_request');
         eventBus.removeAllListeners('transaction_output_spend_response');
+        return stopped;
     }
 }
 

@@ -157,7 +157,7 @@ An inbound validation occupies one slot per transaction. Peers requesting the sa
 
 Once a walk encounters competing spends, a disputed local record or a proven invalid link, it keeps its slot until completion. Each expired requester receives one `consensus_timeout`. The walk can finish in the background even after all requesters time out or disconnect. A fresh request for the same payment can join that walk with its own deadline. The validator announces a vacancy only when the slot is released.
 
-The validator keeps conclusive disputed and broken-chain decisions for up to two hours from completion. Direct requests for independently proven ancestors can reuse their own verdicts from that walk. A stable shortcut, a competitor checked with an input omitted or a conclusion that depended on another branch cannot supply a standalone verdict. The decisions share a single evidence snapshot and expire or invalidate together. Ordinary decisions last up to 90 seconds. Hits and successful evidence comparisons never extend either lifetime.
+The validator keeps conclusive disputed and broken-chain decisions in memory for up to two hours from completion. Direct requests for independently proven ancestors can reuse their own verdicts from that walk. A stable shortcut, a competitor checked with an input omitted or a conclusion that depended on another branch cannot supply a standalone verdict. The decisions share a single evidence snapshot and expire or invalidate together. Ordinary decisions last up to 90 seconds. Memory hits and successful comparisons of a live entry never extend either lifetime.
 
 The cache holds up to 256 snapshots, 65,536 verdicts and 8 MiB of serialized evidence. Under pressure it evicts expired and ordinary snapshots first. Large disputed walks use digests of the normalized records and flags alongside the exact spenders checked for each output. The cache skips proxy-backed decisions, time-sensitive rejections, incomplete or unreliable reads, timeouts and other abstentions. A missing transaction has its own two-second retry delay that a database write can end early.
 
@@ -169,6 +169,18 @@ The validator can reuse a proven `transaction_invalid`, `transaction_invalid_amo
 
 The child decision references the original evidence, including competing spends and stable leaves. It expires no later than that evidence. A write triggers a comparison of the affected snapshots before reuse. If a later branch touches a skipped transaction or conflicts with one of its inputs, the validator retries the walk with funding shortcuts disabled. Evicting a snapshot also removes decisions that depend on it.
 
+#### Persistent rejection proofs
+
+The node also saves independently proven rejections and the evidence needed to check them in `millix_validation_proofs.sqlite` in the node's data folder. SQLite and MySQL nodes both use this local file. Replying to a peer leaves the ledger's transaction status, stability and double-spend flags unchanged. The cache uses a separate private authentication key in `millix_validation_proofs.key`. Losing the key discards the old proofs. If the cache is unavailable the validator continues with memory and ordinary validation.
+
+Set `CONSENSUS_VALIDATION_PROOF_CACHE_MIB` in `core/config/environment.js` before starting the node. The default is 64 MiB including indexes. Set it to `0` to disable persistent reads and writes. Proofs have no fixed disk expiry. The oldest groups are evicted first when the file reaches its limit. A bounded queue saves proofs after replying and can skip new saves under load.
+
+After a restart or memory eviction, a disk match occupies a normal validation slot. The node checks the network, validation rules and clock, then compares every referenced record and spender set in batches. A match starts a new two-hour memory window. A mismatch retires the stale proof. A write during the comparison forces fresh validation. Different payments still have to pass their own input and conflict checks.
+
+Run `node --require ./test/setup.js --test --test-force-exit benchmark/consensus-rejections.js` to compare cold, disk and memory validation of the same 81-level rejected funding chain on SQLite.
+
+#### Reuse during validation
+
 Different payments can also share individual verified steps of a funding chain. Each validator keeps up to 8,192 steps and 8 MiB of serialized funding data for up to 90 seconds, separate from the completed decisions. A step covers one verified payload and, when its inputs were fully checked and uncontested, the absence of other spenders of those outputs. A previously stable ancestor may need further checks if another branch reveals a conflict.
 
 After a possible write, the validator compares cached steps in batches. A changed record or a new competing spender invalidates the affected step. Other steps remain reusable, including those on either side of the change. Every new decision includes the funding records and spend checks it relied on. Ordinary decisions expire by the oldest reused step's deadline.
@@ -178,6 +190,8 @@ If the last requester times out before a dispute is detected, the validator rele
 In `validator timeout` and `validation timing`, `background: true` indicates that a disputed walk continued after a requester timed out or the last requester disconnected. The completion log reports how many verdicts the walk saved in `cachedVerdicts`, including the requested payment.
 
 Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts whole-payment comparisons. `fundingRechecks` counts funding records compared after possible writes, `fundingInvalidations` counts individual steps removed during those comparisons, and `fundingHits` counts reused records, including records covered by a complete proof. `fundingShortcuts` counts branches skipped using a positive verdict. `negativeFundingShortcuts` counts branches skipped using a proven rejection. Both counters include attempts later retried. `recheckMs` includes both types of comparisons. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered.
+
+`diskProofReads` counts attempted proof loads, `diskProofHits` counts confirmed disk proofs used directly or for funding, and `diskProofInvalidations` counts stale proofs discarded during validation. `diskProofMs` measures time spent loading and authenticating the proof. Ledger comparisons contribute to `recheckMs`.
 
 | `resultCache` | Work performed |
 | --- | --- |
