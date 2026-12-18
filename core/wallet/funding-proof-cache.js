@@ -23,17 +23,24 @@ export default class FundingProofCache {
         }
     }
 
-    save(job) {
-        const {evidence, policy, canShare} = job;
-        if (!evidence?.steps?.size || !cacheableEvidence(job)) {
-            return;
+    save(job, {timedOut = false} = {}) {
+        const {evidence, policy} = job;
+        // A timeout may interrupt a late requester's evidence comparison.
+        // Its new revision cannot certify reads taken before the comparison.
+        const canShare = timedOut ? evidence?.startRevision : job.canShare;
+        if (!canShare || !evidence?.steps?.size || !cacheableEvidence(job)) {
+            return 0;
         }
         const created = Date.now();
         const verifiedAt = ntp.now().getTime();
-        // A very large walk should not serialize links just to evict them.
-        // Steps finish in funding order, with the closest links last.
-        const steps = evidence.steps.size > MAX_STEPS ? [...evidence.steps].slice(-MAX_STEPS) : evidence.steps;
-        for (const id of steps) {
+        let saved = 0;
+        let bytes = 0;
+        // Steps are collected on descent. Bound serialization even for a
+        // very long walk and leave room for progress beyond earlier hits.
+        for (const id of evidence.steps) {
+            if (timedOut && (id === job.id || this.entries.get(id)?.created >= job.startedAt)) {
+                continue;
+            }
             const pair = evidence.transactions.get(id);
             // Legacy signer keys depend on a separate address lookup.
             if (pair.fundingProof || pair.stored?.transaction_signature_list.some(signer => signer.signer_data == null)) {
@@ -49,13 +56,21 @@ export default class FundingProofCache {
             if (snapshot.length > MAX_BYTES) {
                 continue;
             }
+            if (bytes + snapshot.length > MAX_BYTES) {
+                break;
+            }
             this.delete(id);
             while (this.entries.size >= MAX_STEPS || this.bytes + snapshot.length > MAX_BYTES) {
                 this.delete(this.entries.keys().next().value);
             }
             this.entries.set(id, {snapshot, stable: stableFunding(pair), policy, canShare, created, verifiedAt});
             this.bytes += snapshot.length;
+            bytes += snapshot.length;
+            if (++saved === MAX_STEPS) {
+                break;
+            }
         }
+        return saved;
     }
 
     get(id, policy) {

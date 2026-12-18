@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import ValidationResultCache, {validationPolicy} from '../core/wallet/validation-result-cache';
+import ValidationResultCache, {sameValidationRecord, validationPolicy} from '../core/wallet/validation-result-cache';
 import FundingProofCache from '../core/wallet/funding-proof-cache';
 import database from '../database/database';
 
@@ -87,4 +87,59 @@ test('proxy, incomplete, untrusted or time-dependent evidence cannot create a fu
         cache.save(validation);
         assert.equal(cache.entries.size, 0);
     }
+});
+
+test('a large dispute shares one compact proof across verdicts and evicts them together', () => {
+    const cache = new ValidationResultCache();
+    const walk = job('dispute');
+    walk.evidence.disputed = true;
+    walk.evidence.verdicts = new Map();
+    for (let i = 0; i < 128; i++) {
+        const id = 'ancestor-' + i;
+        walk.evidence.transactions.set(id, {transaction: {transaction_id: id}, stable: false});
+        walk.evidence.verdicts.set(id, null);
+    }
+    const failure = {cause: 'transaction_invalid_amount', transaction_id_fail: 'ancestor-0'};
+    walk.evidence.verdicts.set('ancestor-0', failure);
+    assert.equal(cache.save(walk, {valid: true}), 129);
+    const parent = cache.get('ancestor-0');
+    const root = cache.get('dispute');
+    assert.equal(parent.snapshot, root.snapshot);
+    assert.equal(cache.bytes, root.snapshot.length);
+    assert.equal(parent.result.cause, failure.cause);
+    const records = cache.restore(parent).transactions;
+    assert.equal(records.size, 129);
+    const current = walk.evidence.transactions.get('ancestor-0');
+    assert.ok(records.get('ancestor-0').digest);
+    assert.ok(sameValidationRecord(records.get('ancestor-0'), current));
+    assert.ok(!sameValidationRecord(records.get('ancestor-0'), {...current, stable: true}));
+    for (let i = 0; i < 300; i++) {
+        cache.save(job('ordinary-' + i), {valid: true});
+    }
+    assert.equal(cache.get('ancestor-0'), parent);
+    assert.equal(cache.get('dispute'), root);
+    assert.equal(cache.groups.size, 256);
+    cache.invalidate('ancestor-127');
+    assert.equal(cache.get('ancestor-0'), undefined);
+    assert.equal(cache.get('dispute'), undefined);
+    assert.equal(cache.entries.size, 255);
+});
+
+test('superseding an ancestor verdict preserves separate snapshots and their accounting', () => {
+    const cache = new ValidationResultCache();
+    for (const id of ['one', 'two']) {
+        const walk = job(id);
+        walk.evidence.disputed = true;
+        walk.evidence.transactions.set('parent', {transaction: {transaction_id: 'parent'}, stable: false});
+        walk.evidence.verdicts = new Map([['parent', null]]);
+        cache.save(walk, {valid: true});
+    }
+    assert.equal(cache.bytes, cache.get('one').snapshot.length + cache.get('two').snapshot.length);
+    cache.invalidate('one');
+    assert.equal(cache.get('one'), undefined);
+    assert.equal(cache.get('parent').group, cache.get('two').group);
+    assert.equal(cache.bytes, cache.get('two').snapshot.length);
+    cache.invalidate('parent');
+    assert.equal(cache.entries.size, 0);
+    assert.equal(cache.bytes, 0);
 });

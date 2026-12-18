@@ -4,9 +4,12 @@ import config from '../config/config';
 import ntp from '../ntp';
 import database from '../../database/database';
 import walletUtils from './wallet-utils';
+import {compactSnapshot, recordDigest, restoreCompact} from './compact-validation-evidence';
 
 export const LIFETIME_MS = 90000;
+const DISPUTE_LIFETIME_MS = 2 * 60 * 60 * 1000;
 const MAX_RESULTS = 256;
+const MAX_VERDICTS = 65536;
 const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
 // These in-memory rules can change independently of the signed records.
@@ -18,6 +21,9 @@ export function validationPolicy() {
         config.MODE_TEST_NETWORK, config.WALLET_TRANSACTION_SUPPORTED_VERSION,
         config.TRANSACTION_CLOCK_SKEW_TOLERANCE, config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN,
         config.ESCROW_ACTIVATION_DATE, config.ESCROW_MULTISIG_ACTIVATION_DATE,
+        config.TRANSACTION_INPUT_MAX, config.TRANSACTION_OUTPUT_MAX, config.TRANSACTION_PARENT_MAX,
+        config.TRANSACTION_SIGNATURE_MAX, config.BRIDGE_TRANSACTION_VERSION_BURN,
+        config.BRIDGE_TRANSACTION_VERSION_MINT, config.ADDRESS_VERSION_BRIDGE,
         config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX, ntp.offset
     ]);
 }
@@ -30,9 +36,16 @@ function disputed(pair) {
     return pair.disputed ?? !!walletUtils.hasDisputedTransactionStatus(pair.stored);
 }
 
+function describeRecord(pair) {
+    return {transaction: pair.transaction, stable: stableFunding(pair), disputed: disputed(pair)};
+}
+
 // Ignore local bookkeeping such as spent_date. Only the signed body and
 // the flags that determine whether we need proof can affect the walk.
 export function sameValidationRecord(before, after) {
+    if (before.digest) {
+        return !!after?.transaction && before.digest.equals(recordDigest(describeRecord(after)));
+    }
     return !!after?.transaction && stableFunding(before) === stableFunding(after) &&
            disputed(before) === disputed(after) && _.isEqual(before.transaction, after.transaction);
 }
@@ -47,7 +60,7 @@ export function cacheableEvidence({id, evidence, work, policy, canShare}) {
 function snapshot({transactions, probes}) {
     const records = new Map();
     for (const [id, pair] of transactions) {
-        records.set(id, {transaction: pair.transaction, stable: stableFunding(pair), disputed: disputed(pair)});
+        records.set(id, describeRecord(pair));
     }
     return serialize({transactions: records, probes, missing: new Set()});
 }
@@ -55,34 +68,62 @@ function snapshot({transactions, probes}) {
 export default class ValidationResultCache {
     constructor() {
         this.entries = new Map();
+        this.ancestors = new Map();
+        this.groups = new Set();
         this.bytes = 0;
     }
 
     delete(id) {
-        const entry = this.entries.get(id);
-        if (entry) {
-            this.bytes -= entry.snapshot.length;
-            this.entries.delete(id);
+        this._deleteGroup((this.ancestors.get(id) || this.entries.get(id))?.group);
+    }
+
+    _deleteGroup(group) {
+        if (this.groups.delete(group)) {
+            this.bytes -= group.snapshot.length;
+            this.entries.delete(group.root);
+            for (const key of group.ids) {
+                if (this.ancestors.get(key)?.group === group) {
+                    this.ancestors.delete(key);
+                }
+            }
         }
     }
 
+    _evict() {
+        // A steady stream of ordinary payments can fill the cache in
+        // seconds. Prefer to keep expensive proofs while they are useful.
+        const now = Date.now();
+        let ordinary;
+        for (const group of this.groups) {
+            if (now < group.created || now - group.created >= group.lifetime) {
+                this._deleteGroup(group);
+                return;
+            }
+            if (!ordinary && !group.extended) {
+                ordinary = group;
+            }
+        }
+        this._deleteGroup(ordinary || this.groups.values().next().value);
+    }
+
     invalidate(id) {
-        for (const [key, entry] of this.entries) {
-            if (entry.dependencies.has(id)) {
-                this.delete(key);
+        for (const group of this.groups) {
+            if (group.dependencies.has(id)) {
+                this._deleteGroup(group);
             }
         }
     }
 
     get(id) {
-        const entry = this.entries.get(id);
+        const entry = this.ancestors.get(id) || this.entries.get(id);
         if (!entry) {
             return;
         }
-        const age = Date.now() - entry.created;
-        if (age < 0 || age >= LIFETIME_MS || ntp.now().getTime() < entry.verifiedAt || entry.policy !== validationPolicy()) {
-            this.delete(id);
-            return;
+        const {group} = entry;
+        const age = Date.now() - group.created;
+        if (age < 0 || age >= group.lifetime || ntp.now().getTime() < group.verifiedAt || group.policy !== validationPolicy()) {
+            this._deleteGroup(group);
+            return this.get(id);
         }
         return entry;
     }
@@ -92,9 +133,10 @@ export default class ValidationResultCache {
         if (!cacheableEvidence(job)) {
             return;
         }
+        const extended = !!evidence.disputed || result.valid === false;
         let data;
         try {
-            data = snapshot(evidence);
+            data = extended ? compactSnapshot(evidence, describeRecord) : snapshot(evidence);
         }
         catch {
             return;
@@ -102,19 +144,49 @@ export default class ValidationResultCache {
         if (data.length > MAX_EVIDENCE_BYTES) {
             return;
         }
-        this.delete(id);
-        while (this.entries.size >= MAX_RESULTS || this.bytes + data.length > MAX_EVIDENCE_BYTES) {
-            this.delete(this.entries.keys().next().value);
+        // Direct requests for independently proven ancestors share one
+        // snapshot, expiry and revision. Never duplicate a whole subchain.
+        const results = new Map([[id, _.cloneDeep(result)]]);
+        if (extended && evidence.verdicts) {
+            for (const [ancestor, failure] of evidence.verdicts) {
+                if (ancestor === id || !evidence.transactions.has(ancestor)) {
+                    continue;
+                }
+                results.set(ancestor, {
+                    ..._.cloneDeep(failure), transaction_id: ancestor, type: 'validation_response', valid: !failure
+                });
+                if (results.size >= MAX_VERDICTS) {
+                    break;
+                }
+            }
+        }
+        // Prefer the newest independent proof. Keep an existing direct
+        // decision with its narrower dependencies in case another branch
+        // invalidates this larger snapshot. It still needs its own recheck.
+        this._deleteGroup(this.entries.get(id)?.group);
+        for (const key of results.keys()) {
+            this.ancestors.delete(key);
+        }
+        while (this.groups.size >= MAX_RESULTS || this.entries.size + this.ancestors.size + results.size > MAX_VERDICTS ||
+               this.bytes + data.length > MAX_EVIDENCE_BYTES) {
+            this._evict();
         }
         this.bytes += data.length;
-        this.entries.set(id, {
-            created: evidence.oldestProof ?? Date.now(), verifiedAt: ntp.now().getTime(), policy, canShare,
-            dependencies: new Set(evidence.transactions.keys()),
-            result: _.cloneDeep(result), snapshot: data
-        });
+        const group = {
+            root: id, ids: new Set(results.keys()), dependencies: new Set(evidence.transactions.keys()),
+            created: extended ? Date.now() : evidence.oldestProof ?? Date.now(),
+            lifetime: extended ? DISPUTE_LIFETIME_MS : LIFETIME_MS,
+            verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data
+        };
+        this.groups.add(group);
+        for (const [key, reply] of results) {
+            const index = key === id ? this.entries : this.ancestors;
+            index.set(key, {group, result: reply, snapshot: data});
+        }
+        return results.size;
     }
 
     restore(entry) {
-        return deserialize(entry.snapshot);
+        return entry.group.extended ? restoreCompact(entry.snapshot) : deserialize(entry.snapshot);
     }
 }

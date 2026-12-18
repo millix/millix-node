@@ -1073,3 +1073,449 @@ test('a write during a funding comparison cannot promote stale records', {timeou
     assert.equal(reply.cause, 'transaction_double_spend');
     assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
 });
+
+function timeoutTimings(log) {
+    return log.mock.calls.filter(call => call.arguments[0].endsWith('] validator timeout'))
+        .map(call => JSON.parse(call.arguments.at(-1)));
+}
+
+// Expire a live requester at a known step without moving the cache clock.
+function expireAt(t, consensus, ...transactions) {
+    const validate = consensus._validateSpend.bind(consensus);
+    t.mock.method(consensus, '_validateSpend', (id, context, ...args) => {
+        if (id === transactions[0]?.transaction_id) {
+            transactions.shift();
+            context.validationSlot.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+        }
+        return validate(id, context, ...args);
+    });
+}
+
+for (const change of ['no write', 'an unrelated write', 'a new competitor']) {
+    test(`a timeout preserves local checks on a linear chain for a retry with ${change}`, {timeout: 30000}, async t => {
+        const {consensus, funding, input, refresh, payment, request, update} = await setupTracked(t);
+        const ancestor = await payment();
+        const parent = await payment(ancestor);
+        const target = await payment(parent);
+        const log = t.mock.method(console, 'log', () => {});
+        expireAt(t, consensus, funding);
+        assert.equal((await request(target)).cause, 'consensus_timeout');
+        assert.equal(timeoutTimings(log)[0].fundingSaved, 2);
+        assert.equal(consensus._validationResults.get(target.transaction_id), undefined);
+        assert.equal(cache.getCacheItem('validation', target.transaction_id), null);
+        assert.deepEqual([...consensus._fundingProofs.entries.keys()], [parent.transaction_id, ancestor.transaction_id]);
+
+        if (change === 'a new competitor') {
+            await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+        }
+        else if (change === 'an unrelated write') {
+            await update('UPDATE transaction_output SET spent_date = 100 WHERE transaction_id = ?', target.transaction_id);
+        }
+        const verify = t.mock.method(consensus, '_verifyTransactionPayload');
+        const result = await request(target);
+        const retry = validationTimings(log).at(-1);
+        assert.equal(retry.resultCache, 'miss');
+        assert.equal(retry.fundingRechecks, change === 'no write' ? 0 : 2);
+        if (change === 'a new competitor') {
+            assert.equal(result.cause, 'transaction_double_spend');
+            assert.equal(result.transaction_id_fail, ancestor.transaction_id);
+            assert.equal(retry.fundingInvalidations, 1);
+            assert.equal(retry.fundingHits, 1);
+        }
+        else {
+            assert.ok(result.valid);
+            assert.equal(retry.fundingHits, 2);
+            assert.equal(retry.maxDepth, 3);
+            assert.equal(retry.lookups, 1);
+            assert.deepEqual(verify.mock.calls.map(call => call.arguments[0].transaction_id), [target.transaction_id, funding.transaction_id]);
+        }
+    });
+}
+
+test('repeated timeouts add new steps without extending the first ones', {timeout: 30000}, async t => {
+    const {consensus, funding, payment, request} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const target = await payment(parent);
+    const log = t.mock.method(console, 'log', () => {});
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    expireAt(t, consensus, ancestor, funding);
+    assert.equal((await request(target)).cause, 'consensus_timeout');
+    time += 45000;
+    assert.equal((await request(target)).cause, 'consensus_timeout');
+    assert.deepEqual(timeoutTimings(log).map(row => [row.fundingHits, row.fundingSaved]), [[0, 1], [1, 1]]);
+    time += 45000;
+    const verify = t.mock.method(consensus, '_verifyTransactionPayload');
+    assert.ok((await request(target)).valid);
+    assert.equal(validationTimings(log).at(-1).fundingHits, 1);
+    assert.deepEqual(verify.mock.calls.map(call => call.arguments[0].transaction_id),
+        [target.transaction_id, parent.transaction_id, funding.transaction_id]);
+});
+
+test('a timeout keeps completed sibling work but never an unverified prefetched source', {timeout: 30000}, async t => {
+    const {consensus, funding, input, payment, refresh, request} = await setupTracked(t);
+    const first = await payment();
+    const second = await refresh([input(funding, 1)], 1);
+    const target = await refresh([input(first), input(second)]);
+    expireAt(t, consensus, second);
+    assert.equal((await request(target)).cause, 'consensus_timeout');
+    assert.deepEqual(new Set(consensus._fundingProofs.entries.keys()), new Set([first.transaction_id, funding.transaction_id]));
+    const retry = await request(target);
+    assert.equal(retry.cause, 'transaction_invalid_amount');
+    assert.equal(retry.transaction_id_fail, second.transaction_id);
+});
+
+test('only the final watchdog timeout saves steps and a suspended probe is excluded', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const bad = await refresh([input(funding)], 1);
+    const parent = await payment(bad);
+    const target = await payment(parent);
+    const log = t.mock.method(console, 'log', () => {});
+    const lookup = consensus._loadCompetingInputs.bind(consensus);
+    let entered, release;
+    const blocked = new Promise(resolve => entered = resolve);
+    const gate = new Promise(resolve => release = resolve);
+    t.after(release);
+    t.mock.method(consensus, '_loadCompetingInputs', async (transaction, ...args) => {
+        if (transaction.transaction_id === bad.transaction_id && entered) {
+            entered();
+            entered = null;
+            await gate;
+        }
+        return lookup(transaction, ...args);
+    });
+    const first = request(target, 'a');
+    const second = request(target, 'b');
+    await blocked;
+    consensus._transactionValidationState.a.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await first).cause, 'consensus_timeout');
+    assert.equal(consensus._fundingProofs.entries.size, 0);
+    consensus._transactionValidationState.b.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await second).cause, 'consensus_timeout');
+    assert.deepEqual(timeoutTimings(log).map(timing => timing.fundingSaved), [0, 1]);
+    assert.deepEqual([...consensus._fundingProofs.entries.keys()], [parent.transaction_id]);
+
+    const retry = await request(target, 'a');
+    assert.equal(retry.cause, 'transaction_invalid_amount');
+    assert.equal(retry.transaction_id_fail, bad.transaction_id);
+    assert.equal(validationTimings(log).at(-1).fundingHits, 1);
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(validationTimings(log).length, 1);
+    assert.equal(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2]).length, 3);
+});
+
+test('timeout during a late join comparison keeps the revision from before the walk', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const parent = await payment();
+    const target = await payment(parent);
+    const log = t.mock.method(console, 'log', () => {});
+    const comparison = holdRead(t, consensus, '_validationEvidenceMatches');
+    const validate = consensus._validateSpend.bind(consensus);
+    let second;
+    t.mock.method(consensus, '_validateSpend', async (id, ...args) => {
+        if (!second && id === funding.transaction_id) {
+            await refresh([input(funding)], 0, parent.transaction_date - 1);
+            second = request(target, 'b');
+        }
+        return validate(id, ...args);
+    });
+    const first = request(target, 'a');
+    await comparison.snapshot;
+    for (const slot of Object.values(consensus._transactionValidationState)) {
+        slot.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    }
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.ok((await Promise.all([first, second])).every(reply => reply.cause === 'consensus_timeout'));
+    assert.equal(consensus._fundingProofs.entries.get(parent.transaction_id).canShare(), false);
+    const retry = await request(target);
+    assert.equal(retry.cause, 'transaction_double_spend');
+    assert.equal(retry.transaction_id_fail, parent.transaction_id);
+    assert.equal(validationTimings(log).at(-1).fundingInvalidations, 1);
+    comparison.release();
+});
+
+for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) {
+    test(`one walk answers later requests for each independently rejected ancestor (${cause})`, {timeout: 30000}, async t => {
+        const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+        const disputed = cause === 'transaction_double_spend';
+        if (disputed) {
+            await refresh([input(funding, 1)]);
+        }
+        const failed = await refresh([input(funding, 1)], disputed ? 0 : 1);
+        const parent = await payment(failed);
+        const target = await payment(parent);
+        const walks = t.mock.method(consensus, '_validateTransaction');
+        const start = Date.now();
+        let time = start;
+        t.mock.method(Date, 'now', () => time);
+
+        const result = await request(target);
+        assert.equal(result.valid, false);
+        assert.equal(result.cause, cause);
+        assert.equal(result.transaction_id_fail, failed.transaction_id);
+        if (disputed) {
+            assert.deepEqual(result.transaction_input_double_spend, {
+                output_transaction_id: funding.transaction_id,
+                output_position: 1,
+                output_shard_id: input(funding, 1).output_shard_id
+            });
+        }
+        for (const elapsed of [91000, 3600000]) {
+            time = start + elapsed;
+            for (const transaction of [failed, parent, target]) {
+                assert.deepEqual(await request(transaction), {...result, transaction_id: transaction.transaction_id});
+            }
+            assert.equal(walks.mock.callCount(), 1);
+        }
+    });
+}
+
+test('a cached ancestor rejection survives an unrelated write but changes when the winner loses another input', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const winner = await refresh([input(funding, 1), input(funding)]);
+    const loser = await refresh([input(funding, 1)]);
+    const parent = await payment(loser);
+    const target = await payment(parent);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const result = await request(target);
+    assert.equal(result.cause, 'transaction_double_spend');
+    assert.equal(result.transaction_id_fail, loser.transaction_id);
+
+    await payment(target);
+    assert.deepEqual(await request(parent), {...result, transaction_id: parent.transaction_id});
+    assert.equal(walks.mock.callCount(), 1);
+
+    // The original output still has the same two spenders. Only the
+    // competition for the winner's other input changes.
+    await refresh([input(funding)], 0, winner.transaction_date - 1);
+    for (const transaction of [parent, loser, target]) {
+        assert.ok((await request(transaction)).valid);
+    }
+});
+
+async function stableOverspendWithWinner(t) {
+    const fixture = await setupTracked(t);
+    const {main, funding, input, refresh} = fixture;
+    const overspend = await refresh([input(funding)], 1);
+    const winner = await refresh([input(funding)]);
+    await main.setTransactionAsStable(overspend.transaction_id);
+    await main.setOutputAsStable(overspend.transaction_id);
+    return {...fixture, overspend, winner};
+}
+
+for (const winnerFirst of [true, false]) {
+    test(`a cached double-spend loser can fund a child whose ${winnerFirst ? 'first' : 'last'} input defeats its rival`, {timeout: 30000}, async t => {
+        const {funding, input, refresh, request, overspend, winner} = await stableOverspendWithWinner(t);
+        await refresh([input(funding, 1), input(overspend)]);
+        const loser = await refresh([input(funding, 1)]);
+        const inputs = [input(winner), input(loser)];
+        const child = await refresh(winnerFirst ? inputs : inputs.reverse());
+
+        // Alone, the earlier rival can rely on the stable overspend. In
+        // the child, the other input forces that overspend to prove its value.
+        const loss = await request(loser);
+        assert.equal(loss.cause, 'transaction_double_spend');
+        assert.equal(loss.transaction_id_fail, loser.transaction_id);
+        assert.ok((await request(child)).valid);
+        assert.deepEqual(await request(loser), loss);
+    });
+
+    test(`a sibling rejection with the winner ${winnerFirst ? 'first' : 'last'} leaves the parent valid on its own`, {timeout: 30000}, async t => {
+        const {input, refresh, payment, request, overspend, winner} = await stableOverspendWithWinner(t);
+        const parent = await payment(overspend);
+        const inputs = [input(winner), input(parent)];
+        const child = await refresh(winnerFirst ? inputs : inputs.reverse());
+        const loss = await request(child);
+        assert.equal(loss.cause, 'transaction_invalid_amount');
+        assert.equal(loss.transaction_id_fail, overspend.transaction_id);
+
+        // Even a direct rejection of the stable transaction cannot replace
+        // the stability check when the parent is requested without its sibling.
+        assert.equal((await request(overspend)).cause, 'transaction_invalid_amount');
+        assert.ok((await request(parent)).valid);
+        assert.deepEqual(await request(child), loss);
+    });
+}
+
+test('a disputed walk keeps its slot across the reply deadline and accepts a fresh attempt', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const winner = await refresh([input(funding)]);
+    const target = await payment();
+    const limit = config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX;
+    config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = 1;
+    t.after(() => config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = limit);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const lookup = holdRead(t, consensus, '_getValidInputOnDoubleSpend');
+    const available = t.mock.method(peer, 'transactionValidationAvailable', () => {});
+    const timers = t.mock.method(global, 'setTimeout');
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    const first = request(target, 'a');
+    await lookup.snapshot;
+    const job = consensus._validationJobs.get(target.transaction_id);
+    const deadline = timers.mock.calls.find(call => call.result === job.timer);
+    assert.equal(deadline.arguments[1], config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    clearTimeout(job.timer);
+    time += config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    deadline.arguments[0]();
+    assert.equal((await first).cause, 'consensus_timeout');
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(job.nodes.size, 0);
+    assert.equal(consensus._validationJobs.size, 1);
+    assert.equal(consensus._validationResults.get(target.transaction_id), undefined);
+
+    assert.equal((await request(winner, 'b')).reason, 'capacity');
+    const waiting = network.getWebSocketByID('b');
+    waiting.nodeConnectionReady = true;
+    consensus.processTransactionValidationRequest({
+        transaction_id: winner.transaction_id, request_id: 'ticket', notify_available: true
+    }, waiting);
+    assert.equal(available.mock.callCount(), 0);
+    const retry = request(target, 'a');
+    assert.equal(consensus._transactionValidationState.a.job, job);
+    lookup.release();
+    assert.equal((await retry).cause, 'transaction_double_spend');
+    assert.equal(walks.mock.callCount(), 1);
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.deepEqual(consensus._transactionValidationState, {});
+    assert.equal(available.mock.callCount(), 1);
+    assert.equal(available.mock.calls[0].arguments[0], 'ticket');
+    assert.deepEqual(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2])
+        .map(call => call.arguments[0].cause), ['consensus_timeout', 'transaction_double_spend']);
+});
+
+test('a broken chain finishes without a waiter and expires two hours from completion', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, markInvalid, request} = await setupTracked(t);
+    const bad = await refresh([input(funding)], 1);
+    await markInvalid(bad);
+    const parent = await payment(bad);
+    const target = await payment(parent);
+    const log = t.mock.method(console, 'log', () => {});
+    const walks = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    const start = Date.now();
+    let time = start;
+    t.mock.method(Date, 'now', () => time);
+    expireAt(t, consensus, bad);
+    assert.equal((await request(target)).cause, 'consensus_timeout');
+    assert.ok(timeoutTimings(log)[0].background);
+    await walks.mock.calls[0].result;
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.equal(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2]).length, 1);
+    assert.equal(validationTimings(log)[0].cachedVerdicts, 3);
+
+    time = start + 2 * 3600000 - 1;
+    for (const transaction of [parent, bad, target]) {
+        const reply = await request(transaction);
+        assert.equal(reply.transaction_id, transaction.transaction_id);
+        assert.equal(reply.cause, 'transaction_invalid_amount');
+        assert.equal(reply.transaction_id_fail, bad.transaction_id);
+    }
+    assert.equal(walks.mock.callCount(), 1);
+    time++;
+    assert.equal((await request(target)).cause, 'transaction_invalid_amount');
+    assert.equal(walks.mock.callCount(), 2);
+});
+
+test('a disputed winner and its fully checked funding survive an hour, a stable shortcut does not', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const winner = await refresh([input(funding)]);
+    await payment();
+    const target = await payment(winner);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    assert.ok((await request(target)).valid);
+    const later = Date.now() + 3600000;
+    t.mock.method(Date, 'now', () => later);
+    assert.ok((await request(winner)).valid);
+    assert.ok((await request(target)).valid);
+    assert.equal(walks.mock.callCount(), 1);
+    assert.equal(consensus._validationResults.get(funding.transaction_id), undefined);
+});
+
+test('a disputed walk that ends with missing evidence frees capacity without caching an abstention', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, markInvalid, request} = await setupTracked(t);
+    const contender = await refresh([input(funding), {...input(funding), output_transaction_id: 'C'.repeat(50)}]);
+    const target = await payment();
+    await markInvalid(contender);
+    const walks = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    expireAt(t, consensus, contender);
+    assert.equal((await request(target)).cause, 'consensus_timeout');
+    await walks.mock.calls[0].result;
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.equal(consensus._validationResults.entries.size, 0);
+    assert.equal((await request(target)).cause, 'peer_error');
+    assert.equal(walks.mock.callCount(), 2);
+});
+
+test('a fresh disputed walk replaces an expired ancestor entry and a clean restart gets the ordinary expiry', {timeout: 30000}, async t => {
+    const {consensus, payment, request, update} = await setupTracked(t);
+    const parent = await payment();
+    const target = await payment(parent);
+    const setFlag = flag => update('UPDATE transaction_output SET is_double_spend = ' + flag + ' WHERE transaction_id = ?', target.transaction_id);
+    await setFlag(1);
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    assert.ok((await request(parent)).valid);
+    time += 91000;
+    assert.ok((await request(target)).valid);
+    time += 3600000;
+    assert.ok((await request(parent)).valid);
+    assert.equal(walks.mock.callCount(), 2);
+
+    await setFlag(0);
+    assert.ok((await request(target)).valid);
+    assert.equal(walks.mock.callCount(), 3);
+    time += 90000;
+    assert.ok((await request(target)).valid);
+    assert.equal(walks.mock.callCount(), 4);
+});
+
+test('a changed decision can restart with no peers and save the corrected verdict', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const winner = await refresh([input(funding), input(funding, 1)]);
+    const target = await payment();
+    assert.equal((await request(target)).cause, 'transaction_double_spend');
+    await refresh([input(funding, 1)], 0, winner.transaction_date - 1);
+    const comparison = holdRead(t, consensus, '_validationEvidenceMatches');
+    const jobs = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    const first = request(target);
+    await comparison.snapshot;
+    consensus._transactionValidationState.peer.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await first).cause, 'consensus_timeout');
+    assert.equal(consensus._validationJobs.size, 1);
+    comparison.release();
+    await jobs.mock.calls[0].result;
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.ok((await request(target)).valid);
+    assert.equal(jobs.mock.callCount(), 1);
+    assert.equal(consensus._validationResults.get(winner.transaction_id), undefined);
+});
+
+test('reset cancels a detached disputed walk without publishing a result or releasing its replacement', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    await refresh([input(funding)]);
+    const target = await payment();
+    const lookup = holdRead(t, consensus, '_getValidInputOnDoubleSpend');
+    const jobs = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    request(target, 'a');
+    await lookup.snapshot;
+    consensus.removeValidationRequester({nodeID: 'a', connectionID: 'a'});
+    assert.equal(consensus._validationJobs.size, 1);
+    consensus.clearState();
+    const next = holdRead(t, consensus, '_loadVerifiedTransaction');
+    const replacement = request(target, 'b');
+    await next.snapshot;
+    lookup.release();
+    await jobs.mock.calls[0].result;
+    assert.equal(consensus._validationResults.entries.size, 0);
+    assert.equal(consensus._validationJobs.size, 1);
+    assert.equal(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2]).length, 0);
+    next.release();
+    assert.equal((await replacement).cause, 'transaction_double_spend');
+    assert.equal(consensus._validationJobs.size, 0);
+});

@@ -24,6 +24,7 @@ import {countBacklog} from '../../database/repositories/eligible-backlog';
 
 
 const MAX_VALIDATOR_RETRY_WAIT = 60 * 1000;
+const VALIDATOR_CAPACITY_RETRY_WAIT = 5000;
 const VALIDATOR_REQUEST_WAIT = 15 * 1000;
 const VALIDATOR_POLL_INTERVAL = 4000;
 const VALIDATOR_RESERVE = 2;
@@ -42,6 +43,7 @@ function provesInvalidSpend(error) {
 
 export class WalletTransactionConsensus {
     clearState() {
+        this._clearValidationDeadlines();
         for (const consensusData of Object.values(this._consensusRoundState || {})) {
             consensusData.resolve?.();
         }
@@ -107,6 +109,7 @@ export class WalletTransactionConsensus {
         task.removeTask(BACKLOG_TASK);
         this._backlogRead = null;
         this._capacityWaiters?.clear();
+        this._clearValidationDeadlines();
         this._transactionValidationState = {};
         this._validationJobs?.clear();
         this._validationResults = new ValidationResultCache();
@@ -239,14 +242,22 @@ export class WalletTransactionConsensus {
     _rememberForValidation(pair, context) {
         const {transaction_id: id, transaction_input_list: inputs} = pair.transaction;
         context.transactions.set(id, pair);
+        if (context.evidence) {
+            pair.disputed = !!walletUtils.hasDisputedTransactionStatus(pair.stored);
+            if (pair.disputed) {
+                this._markDisputed(context);
+            }
+        }
         // Even two stable ancestors can compete with one another. Index
         // signed inputs as we read them, before taking any stability shortcut.
         for (const input of inputs) {
             const key = outputKey(input);
             const previous = context.spenders.get(key);
             if (previous && previous !== id) {
+                this._markDisputed(context);
                 context.contested.add(previous);
                 context.contested.add(id);
+                context.evidence?.steps.delete(previous);
             }
             else {
                 context.spenders.set(key, id);
@@ -374,7 +385,7 @@ export class WalletTransactionConsensus {
                 if (error?.cause === 'transaction_not_found') {
                     context.evidence?.missing.add(transactionID);
                 }
-                else if (context.evidence) {
+                else if (context.evidence && error?.cause !== 'consensus_timeout') {
                     context.evidence.unavailable = true;
                 }
                 throw error;
@@ -434,6 +445,7 @@ export class WalletTransactionConsensus {
                 return {response_type: 'transaction_valid', data: transaction};
             }
             if (context.rejected.has(transactionID)) {
+                context.branchDependencies++;
                 continue;
             }
             try {
@@ -456,6 +468,7 @@ export class WalletTransactionConsensus {
     // share that funding chain. A previously accepted child also loses its
     // proof if we subsequently disprove one of its stable ancestors.
     _rejectSpend(transactionID, error, context) {
+        this._markDisputed(context);
         const rejected = new Set([transactionID]);
         for (const id of rejected) {
             if (context.rejected.has(id)) {
@@ -463,6 +476,7 @@ export class WalletTransactionConsensus {
             }
             context.rejected.set(id, error);
             context.evidence?.steps.delete(id);
+            context.evidence?.verdicts.delete(id);
             for (const child of context.dependents.get(id) || []) {
                 rejected.add(child);
             }
@@ -518,6 +532,54 @@ export class WalletTransactionConsensus {
         throw {cause: 'peer_error', transaction_id_fail: id};
     }
 
+    _clearValidationDeadlines() {
+        for (const job of this._validationJobs?.values() || []) {
+            clearTimeout(job.timer);
+        }
+    }
+
+    _markDisputed(context) {
+        if (!context.evidence || context.evidence.disputed) {
+            return;
+        }
+        const job = context.validationSlot?.job;
+        if (!job || this._validationJobs.get(job.id) !== job) {
+            return;
+        }
+        // Keep the worker until completion, but base the cache lifetime
+        // on the final walk if a dependency change forces a restart.
+        context.evidence.disputed = true;
+        if (!job.disputed) {
+            job.disputed = true;
+            this._scheduleValidationDeadline(job);
+        }
+    }
+
+    // A disputed walk may be blocked in a read across several peer deadlines.
+    // Keep one timer for the next reply even when the watchdog runs less often.
+    _scheduleValidationDeadline(job) {
+        if (job.timer || !job.nodes.size) {
+            return;
+        }
+        const first = job.nodes.values().next().value;
+        const deadline = this._transactionValidationState[first].timestamp + config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+        job.timer = setTimeout(() => {
+            job.timer = null;
+            if (this._validationJobs.get(job.id) !== job) {
+                return;
+            }
+            const now = Date.now();
+            for (const nodeID of job.nodes) {
+                const slot = this._transactionValidationState[nodeID];
+                if (now - slot.timestamp >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX) {
+                    this._timeoutValidation(nodeID, slot);
+                }
+            }
+            this._scheduleValidationDeadline(job);
+        }, Math.max(0, deadline - Date.now()));
+        job.timer?.unref?.();
+    }
+
     _hasLiveRequester(job, now) {
         if (this._validationJobs.get(job.id) === job) {
             for (const id of job.nodes) {
@@ -529,10 +591,26 @@ export class WalletTransactionConsensus {
         return false;
     }
 
+    _canContinueValidation(job) {
+        if (!job.nodes.size) {
+            return job.background && this._validationJobs.get(job.id) === job;
+        }
+        if (this._hasLiveRequester(job, Date.now())) {
+            return true;
+        }
+        if (!job.disputed || this._validationJobs.get(job.id) !== job) {
+            return false;
+        }
+        for (const id of job.nodes) {
+            this._timeoutValidation(id, this._transactionValidationState[id]);
+        }
+        return job.background;
+    }
+
     _checkValidationTime({nodeID, validationSlot, proxyTimeStart, proxyTimeLimit}, depth) {
-        if (nodeID) {
+        if (nodeID || validationSlot) {
             const job = (validationSlot || this._transactionValidationState[nodeID])?.job;
-            if (!job || !this._hasLiveRequester(job, Date.now())) {
+            if (!job || !this._canContinueValidation(job)) {
                 throw {cause: 'consensus_timeout', depth};
             }
         }
@@ -541,8 +619,8 @@ export class WalletTransactionConsensus {
         }
     }
 
-    _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit} = {}) {
-        const validationSlot = nodeID && this._transactionValidationState[nodeID];
+    _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit, validationJob} = {}) {
+        const validationSlot = nodeID ? this._transactionValidationState[nodeID] : validationJob && {job: validationJob};
         return {
             nodeID, proxyTimeStart, proxyTimeLimit,
             validationSlot,
@@ -552,6 +630,7 @@ export class WalletTransactionConsensus {
             active: new Set(),
             spenders: new Map(),
             contested: new Set(),
+            branchDependencies: 0,
             verifiedPayloads: new Set(),
             validated: new Set(),
             dependents: new Map(),
@@ -566,8 +645,11 @@ export class WalletTransactionConsensus {
             await Promise.resolve();
             const {job} = context.validationSlot;
             job.policy = validationPolicy();
-            job.evidence = context.evidence = {transactions: context.transactions, missing: new Set(), probes: [], steps: new Set()};
             job.canShare = this._captureValidationRevisions();
+            job.evidence = context.evidence = {
+                transactions: context.transactions, missing: new Set(), probes: [], steps: new Set(),
+                startRevision: job.canShare, verdicts: new Map()
+            };
         }
         const transactionID = typeof transaction === 'object' ? transaction.transaction_id : transaction;
         if (typeof transaction === 'object') {
@@ -593,10 +675,12 @@ export class WalletTransactionConsensus {
         // A proven loser can also appear as a funding transaction in the
         // same request. Its stored stable flag cannot override that proof.
         if (context.rejected.has(transactionID)) {
+            context.branchDependencies++;
             context.work.counts.reusedProofs++;
             throw context.rejected.get(transactionID);
         }
         if (context.validated.has(transactionID)) {
+            context.branchDependencies++;
             context.work.counts.reusedProofs++;
             return;
         }
@@ -604,7 +688,17 @@ export class WalletTransactionConsensus {
         const pair = await this._readForValidation(transactionID, context);
         const {transaction, stored} = pair;
         this._checkValidationTime(context, depth);
-        const disputed = walletUtils.hasDisputedTransactionStatus(stored);
+        const disputed = pair.disputed ?? walletUtils.hasDisputedTransactionStatus(stored);
+        // A direct request cannot rely on a sibling's verdict, a skipped
+        // contested input, or expansion of a normally stable source forced
+        // by another branch. Track these influences across the entire subtree.
+        const candidate = depth > 0 && !contestedInput && context.evidence;
+        if (candidate && !disputed && context.contested.has(transactionID) && stableFunding(pair)) {
+            // A direct request for this ID would expand it too. Only the
+            // ancestors above it may depend on the missing shortcut.
+            context.branchDependencies++;
+        }
+        const before = context.branchDependencies;
         context.active.add(transactionID);
         try {
             if (!context.verifiedPayloads.has(transactionID)) {
@@ -616,24 +710,26 @@ export class WalletTransactionConsensus {
             }
             // Re-evaluate the shortcut on every visit. Another path may
             // have exposed a conflict since we verified the signed payload.
-            if (depth > 0 && !contestedInput && !context.contested.has(transactionID) && !disputed && stableFunding(pair)) {
+            const unopposed = !contestedInput && !disputed && !context.contested.has(transactionID);
+            if (depth > 0 && unopposed && stableFunding(pair)) {
                 context.evidence?.steps.add(transactionID);
                 return;
             }
             if (depth >= config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX) {
                 throw {cause: 'transaction_validation_max_depth', transaction_id_fail: transactionID};
             }
-            const unopposed = !contestedInput && !disputed && !context.contested.has(transactionID);
-            const reuseProbes = unopposed && pair.fundingProof?.canShare() && !stableFunding(pair);
-            const clean = await this._validateSpendInputs(transaction, context, depth, contestedInput, reuseProbes);
-            if (unopposed && clean) {
-                context.evidence?.steps.add(transactionID);
-            }
+            await this._validateSpendInputs(pair, context, depth, contestedInput, unopposed);
             context.validated.add(transactionID);
+            if (candidate && before === context.branchDependencies) {
+                context.evidence.verdicts.set(transactionID, null);
+            }
         }
         catch (error) {
             if (provesInvalidSpend(error)) {
                 this._rejectSpend(transactionID, error, context);
+                if (candidate && before === context.branchDependencies) {
+                    context.evidence.verdicts.set(transactionID, error);
+                }
             }
             // Abstain when disputed history is incomplete. Full nodes can
             // fetch the missing ancestor for the next check.
@@ -688,13 +784,15 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _validateSpendInputs(transaction, context, depth, contestedInput, reuseProbes) {
+    async _validateSpendInputs(pair, context, depth, contestedInput, unopposed) {
+        const {transaction} = pair;
         const transactionID = transaction.transaction_id;
         let inputTotalAmount = 0;
         // Recreate empty probes in this job's own evidence. Still check all
         // addresses, amounts, conflicts, depth and dependencies in order.
+        const reuseProbes = unopposed && pair.fundingProof?.canShare() && !stableFunding(pair);
         let byOutput = reuseProbes ? {} : undefined;
-        let clean = true;
+        let clean = unopposed;
         const sources = new Map();
         const sourceIDs = new Set(transaction.transaction_input_list.map(input => input.output_transaction_id));
         const spendReference = input => _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id']);
@@ -737,6 +835,10 @@ export class WalletTransactionConsensus {
                 else {
                     byOutput = await context.work.measure('lookup', () => this._loadCompetingInputs(transaction, contestedInput, context.work));
                 }
+                if (context.evidence && !context.evidence.disputed &&
+                    (probe?.competingIDs ? probe.competingIDs.length : Object.keys(byOutput).length)) {
+                    this._markDisputed(context);
+                }
             }
             const spenders = byOutput[outputKey(input)];
             // Record even an empty probe, including those folded into a funding read.
@@ -759,6 +861,12 @@ export class WalletTransactionConsensus {
         if (_.sumBy(transaction.transaction_output_list, 'amount') > inputTotalAmount) {
             throw {cause: 'transaction_invalid_amount', transaction_id_fail: transactionID};
         }
+        // The payload and every local input check are complete. A deadline
+        // deeper in the chain can preserve this work. Only the caller marks
+        // the spend validated, after every source has independently passed.
+        if (clean && !context.contested.has(transactionID)) {
+            context.evidence?.steps.add(transactionID);
+        }
         for (const [sourceID, input] of sources) {
             try {
                 await this._validateSpend(sourceID, context, depth + 1);
@@ -775,6 +883,7 @@ export class WalletTransactionConsensus {
         // actual funding dependencies, never the competing alternatives.
         for (const sourceID of sources.keys()) {
             if (context.rejected.has(sourceID)) {
+                context.branchDependencies++;
                 throw context.rejected.get(sourceID);
             }
             if (!context.dependents.has(sourceID)) {
@@ -782,7 +891,6 @@ export class WalletTransactionConsensus {
             }
             context.dependents.get(sourceID).add(transactionID);
         }
-        return clean;
     }
 
     // A decline is final for that attempt. Keep just a short-lived return
@@ -802,9 +910,16 @@ export class WalletTransactionConsensus {
         const {job} = this._transactionValidationState[nodeID];
         delete this._transactionValidationState[nodeID];
         job.nodes.delete(nodeID);
-        if (job.nodes.size) {
+        if (!job.nodes.size && !job.disputed) {
+            this._releaseValidationJob(job);
+        }
+    }
+
+    _releaseValidationJob(job) {
+        if (this._validationJobs.get(job.id) !== job) {
             return;
         }
+        clearTimeout(job.timer);
         this._validationJobs.delete(job.id);
         // Wake at most one waiting requester per released slot. Broadcasting
         // a vacancy would send every waiting peer back at the same time.
@@ -824,6 +939,9 @@ export class WalletTransactionConsensus {
     removeValidationRequester({nodeID, connectionID}) {
         const slot = this._transactionValidationState[nodeID];
         if (slot && slot.connectionID === connectionID) {
+            if (slot.job.disputed && slot.job.nodes.size === 1) {
+                slot.job.background = true;
+            }
             this._releaseValidationSlot(nodeID);
         }
         if (this._capacityWaiters.get(nodeID)?.connectionID === connectionID) {
@@ -831,15 +949,25 @@ export class WalletTransactionConsensus {
         }
     }
 
-    _timeoutValidation(nodeID, slot) {
+    _timeoutValidation(nodeID, slot, preserveSteps = true) {
         // The validation loop and the watchdog can observe the same deadline.
         // Only the owner of the current slot can send its final response.
         if (this._transactionValidationState[nodeID] !== slot) {
             return;
         }
+        const {job} = slot;
+        const timing = job.work.snapshot();
+        if (job.disputed) {
+            job.background = true;
+            timing.background = true;
+        }
+        // Other live requesters still own this walk. Only the final timeout
+        // saves progress, including when a watchdog interrupts a pending read.
+        timing.fundingSaved = preserveSteps && !job.background && job.nodes.size === 1 && !job.cached ?
+                              this._fundingProofs.save(job, {timedOut: true}) : 0;
         this._releaseValidationSlot(nodeID);
         console.log('[wallet-transaction-consensus-status] validator timeout', slot.transaction_id, 'for', nodeID,
-            JSON.stringify(slot.job.work.snapshot()));
+            JSON.stringify(timing));
         const ws = network.getWebSocketByID(slot.connectionID);
         if (ws?.nodeID === nodeID) {
             peer.transactionValidationResponse({
@@ -890,7 +1018,7 @@ export class WalletTransactionConsensus {
             }
         }
         for (const batch of _.chunk(ids, config.TRANSACTION_INPUT_MAX)) {
-            if (!this._hasLiveRequester(job, Date.now())) {
+            if (!this._canContinueValidation(job)) {
                 return false;
             }
             const current = await wallet.readVerifiedTransactions(batch, job.work.shared.bodies);
@@ -910,7 +1038,7 @@ export class WalletTransactionConsensus {
         // Batch across payments and ancestors. Each original lookup omitted
         // a different spender, so fetch all candidates and exclude it here.
         for (const batch of _.chunk(probes, config.TRANSACTION_INPUT_MAX)) {
-            if (!this._hasLiveRequester(job, Date.now())) {
+            if (!this._canContinueValidation(job)) {
                 return false;
             }
             const current = await this._lookupSpenders(batch.map(probe => probe.input), null);
@@ -943,7 +1071,7 @@ export class WalletTransactionConsensus {
             }
             else {
                 try {
-                    await this._validateTransaction(job.id, job.nodes.values().next().value);
+                    await this._validateTransaction(job.id, job.nodes.values().next().value, {validationJob: job});
                 }
                 catch (err) {
                     error = err?.cause && !(err instanceof Error) ? err : {cause: 'peer_error', transaction_id_fail: job.id};
@@ -955,7 +1083,7 @@ export class WalletTransactionConsensus {
             // Wait for pending reads before comparing. A peer arriving after
             // a further write during this check needs another comparison.
             let unchanged = true;
-            while (job.recheck && unchanged && this._hasLiveRequester(job, Date.now())) {
+            while (job.recheck && unchanged && this._canContinueValidation(job)) {
                 job.recheck = false;
                 job.canShare = this._captureValidationRevisions();
                 job.work.counts.rechecks++;
@@ -972,11 +1100,13 @@ export class WalletTransactionConsensus {
             if (job.evidence?.oldestProof !== undefined && job.policy !== validationPolicy()) {
                 unchanged = false;
             }
-            if (!unchanged && this._hasLiveRequester(job, Date.now())) {
+            if (!unchanged && this._canContinueValidation(job)) {
                 job.recheck = false;
                 job.canShare = null;
                 if (job.cached) {
-                    this._validationResults.delete(job.id);
+                    if (this._validationResults.get(job.id) === job.cached) {
+                        this._validationResults.delete(job.id);
+                    }
                     job.cached = null;
                     job.resultCache = 'invalidated';
                 }
@@ -986,7 +1116,14 @@ export class WalletTransactionConsensus {
                 job.work.funding = undefined;
                 continue;
             }
-            this._finishValidation(job, error);
+            try {
+                this._finishValidation(job, error);
+            }
+            finally {
+                if (job.disputed) {
+                    this._releaseValidationJob(job);
+                }
+            }
             return;
         }
     }
@@ -998,7 +1135,7 @@ export class WalletTransactionConsensus {
             const slot = this._transactionValidationState[nodeID];
             // The final read may have finished between watchdog ticks.
             if (error?.cause === 'consensus_timeout' || now - slot.timestamp >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX) {
-                this._timeoutValidation(nodeID, slot);
+                this._timeoutValidation(nodeID, slot, !recipients.length);
                 continue;
             }
             this._releaseValidationSlot(nodeID);
@@ -1007,31 +1144,13 @@ export class WalletTransactionConsensus {
                 recipients.push(ws);
             }
         }
-        if (!recipients.length) {
+        if (!recipients.length && !job.disputed) {
             return;
         }
         // Ordinary votes are transaction-scoped. Only the acknowledgments and
         // timeouts carry a peer's attempt ID. An abstention needs valid=false.
         const result = {...error, transaction_id: job.id, valid: !error, type: 'validation_response'};
-        if (job.cached) {
-            // Advance only the revision baseline. Keep the original expiry.
-            job.cached.canShare = job.canShare;
-        }
-        else if (!error || provesInvalidSpend(error)) {
-            this._fundingProofs.save(job);
-            this._validationResults.save(job, result);
-        }
-        else if (error.cause === 'transaction_not_found') {
-            // A missing ancestor may arrive before the short retry interval.
-            cache.setCacheItem('validation', job.id, {...result}, 2000, job.canShare);
-            if (config.MODE_NODE_SYNC_FULL) {
-                peer.transactionSyncByWebSocket(error.transaction_id_fail, recipients[0]).catch(() => {});
-                wallet.requestTransactionFromNetwork(error.transaction_id_fail, {priority: 1, dispatch_request: true});
-            }
-        }
-        console.log('[wallet-transaction-consensus-status] validation timing', job.id,
-            JSON.stringify({outcome: error?.cause || 'valid', resultCache: job.resultCache,
-                requesters: job.requesters, restarts: job.restarts, ...job.work.snapshot()}));
+        // Reply before packing a potentially large proof into the cache.
         for (const ws of recipients) {
             try {
                 peer.transactionValidationResponse(result, ws, true);
@@ -1040,6 +1159,26 @@ export class WalletTransactionConsensus {
                 console.log('[wallet-transaction-consensus-oracle] failed to reply to', ws.nodeID, err);
             }
         }
+        let cachedVerdicts = 0;
+        if (job.cached) {
+            // Advance only the revision baseline. Keep the original expiry.
+            job.cached.group.canShare = job.canShare;
+        }
+        else if (!error || provesInvalidSpend(error)) {
+            this._fundingProofs.save(job);
+            cachedVerdicts = this._validationResults.save(job, result) || 0;
+        }
+        else if (recipients.length && error.cause === 'transaction_not_found') {
+            // A missing ancestor may arrive before the short retry interval.
+            cache.setCacheItem('validation', job.id, {...result}, 2000, job.canShare);
+            if (config.MODE_NODE_SYNC_FULL) {
+                peer.transactionSyncByWebSocket(error.transaction_id_fail, recipients[0]).catch(() => {});
+                wallet.requestTransactionFromNetwork(error.transaction_id_fail, {priority: 1, dispatch_request: true});
+            }
+        }
+        console.log('[wallet-transaction-consensus-status] validation timing', job.id,
+            JSON.stringify({outcome: error?.cause || 'valid', resultCache: job.resultCache, cachedVerdicts, background: !!job.background,
+                requesters: job.requesters, restarts: job.restarts, ...job.work.snapshot()}));
     }
 
     _isConsensusPeerAllowed(ws) {
@@ -1056,22 +1195,15 @@ export class WalletTransactionConsensus {
             return previous.retryAt - now;
         }
 
-        // Let subscribed validators announce a vacancy for most of the watch
-        // lifetime. Jitter fallback probes over the last retry interval so
-        // a lost notification can't block progress or wake everyone at once.
-        if (reason === 'capacity' && notice) {
-            const jitter = Math.min(config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME, MAX_VALIDATOR_RETRY_WAIT / 2);
-            const wait = MAX_VALIDATOR_RETRY_WAIT - Math.floor(jitter * Math.random());
-            this._validatorBackoff.set(nodeID, {delay: MAX_VALIDATOR_RETRY_WAIT, reason, notice, retryAt: now + wait});
-            return wait;
+        // A full validator can free a slot at any time. A vacancy notice
+        // can shorten this wait, and repeated capacity declines never extend it.
+        if (reason === 'capacity') {
+            this._validatorBackoff.set(nodeID, {reason, notice, retryAt: now + VALIDATOR_CAPACITY_RETRY_WAIT});
+            return VALIDATOR_CAPACITY_RETRY_WAIT;
         }
         // Equal jitter spreads retries over the upper half of a doubling window.
         // A version mismatch is unlikely to change before the next handshake.
-        let nextDelay = previous ? previous.delay * 2 : config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME;
-        if (reason === 'capacity' && previous?.reason === 'capacity') {
-            nextDelay = Math.max(nextDelay, 3 * config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME,
-                config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
-        }
+        const nextDelay = previous?.delay ? previous.delay * 2 : config.CONSENSUS_VALIDATION_RETRY_WAIT_TIME;
         const delay = Math.min(nextDelay, MAX_VALIDATOR_RETRY_WAIT);
         const versionMismatch = reason === 'missing_version' || reason === 'incompatible_version';
         const wait = versionMismatch ? MAX_VALIDATOR_RETRY_WAIT : Math.ceil(delay * (1 + Math.random()) / 2);
@@ -1128,7 +1260,7 @@ export class WalletTransactionConsensus {
         }
     }
 
-    _selectNodesForConsensusRound(numberOfNodes = config.CONSENSUS_ROUND_NODE_COUNT, excludeNodeSet = new Set(), transaction = null) {
+    _selectNodesForConsensusRound(numberOfNodes = config.CONSENSUS_ROUND_NODE_COUNT, excludeNodeSet = new Set(), transaction = null, poll = null) {
         // escrow transactions are validated only by nodes that know the
         // escrow rules
         const minSupportedNodeVersion = new NodeVersion(1, 22, 1);
@@ -1140,6 +1272,11 @@ export class WalletTransactionConsensus {
             const backoff = this._validatorBackoff?.get(ws.nodeID);
             const offered = this._hasCapacityHint(ws, backoff, now);
             if (!offered && backoff?.retryAt > now) {
+                // Wake the round at the earliest capacity retry instead of
+                // waiting another full poll interval or starting a timer per peer.
+                if (poll && backoff.reason === 'capacity' && !excludeNodeSet.has(ws.nodeID)) {
+                    poll.delay = Math.min(poll.delay, backoff.retryAt - now);
+                }
                 continue;
             }
             const nodeVersion = NodeVersion.fromString(ws.features?.version);
@@ -1367,7 +1504,8 @@ export class WalletTransactionConsensus {
                             }
                         }
                     }
-                    const [selectedWS] = this._selectNodesForConsensusRound(1, this._excludedValidators(consensusData), transaction);
+                    const poll = {delay: VALIDATOR_POLL_INTERVAL};
+                    const [selectedWS] = this._selectNodesForConsensusRound(1, this._excludedValidators(consensusData), transaction, poll);
                     const stats = this._getRoundStats(consensusData);
 
                     if (!selectedWS) {
@@ -1376,7 +1514,7 @@ export class WalletTransactionConsensus {
                         }
                         stats.emptyPeerSelections++;
                         console.log('[wallet-transaction-consensus-validation] no node ready for this consensus round');
-                        return scheduleRequest(VALIDATOR_POLL_INTERVAL);
+                        return scheduleRequest(poll.delay);
                     }
 
                     if (firstPick && !consensusData.deferredForPriority) {
@@ -1506,8 +1644,8 @@ export class WalletTransactionConsensus {
         // A legacy bare vote has no evidence. Trust only decisions collected
         // by this validator, and never let a hit bypass the version gate.
         const id = request.transaction_id;
-        const completed = !this._validationJobs.has(id) && this._validationResults.get(id);
-        if (completed && completed.canShare()) {
+        const completed = this._validationJobs.has(id) ? undefined : this._validationResults.get(id);
+        if (completed && completed.group.canShare()) {
             this._capacityWaiters.delete(ws.nodeID);
             peer.transactionValidationResponse({...request, type: 'validation_start'}, ws);
             peer.transactionValidationResponse(_.cloneDeep(completed.result), ws, true);
@@ -1547,12 +1685,12 @@ export class WalletTransactionConsensus {
             for (const node of job.nodes) {
                 this._timeoutValidation(node, this._transactionValidationState[node]);
             }
-            job = undefined;
+            job = this._validationJobs.get(id);
         }
         // Distinct validations use worker capacity. Bound both the return
         // addresses and the time during which new arrivals can extend a job.
         const limit = config.NODE_CONNECTION_INBOUND_MAX + config.NODE_CONNECTION_OUTBOUND_MAX;
-        const full = job ? now - job.startedAt >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX :
+        const full = job ? !job.disputed && now - job.startedAt >= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX :
                      this._validationJobs.size >= config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX;
         if (!active && (full || Object.keys(this._transactionValidationState).length >= limit)) {
             if (data.notify_available === true && request.request_id && this._watchCapacity(ws, request.request_id)) {
@@ -1565,6 +1703,7 @@ export class WalletTransactionConsensus {
         if (first) {
             job = {
                 id, startedAt: now, nodes: new Set(), requesters: 0, restarts: 0,
+                disputed: !!completed?.group.extended,
                 cached: completed, resultCache: completed ? 'rechecked' : 'miss',
                 work: new ValidationWork(null, {signatureScope: this._validationSignatureScope})
             };
@@ -1581,6 +1720,9 @@ export class WalletTransactionConsensus {
         }
         // A retry replaces the attempt ID, never the deadline or vote.
         this._transactionValidationState[nodeID] = {...request, connectionID, timestamp: active?.timestamp ?? now, job};
+        if (job.disputed) {
+            this._scheduleValidationDeadline(job);
+        }
         peer.transactionValidationResponse({...request, type: 'validation_start'}, ws);
         eventBus.emit('wallet_event_log', {type: 'transaction_validation_start', content: request, from: ws.node});
         if (first) {

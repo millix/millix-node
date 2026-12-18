@@ -363,7 +363,7 @@ test('a decline defers the same validator across payments while another validato
     assert.equal(consensus._selectNodesForConsensusRound(2).length, 2);
 });
 
-test('repeated declines back off with bounded jitter, then a successful admission clears the delay', async t => {
+test('busy and unknown declines back off with bounded jitter, then admission clears the delay', async t => {
     const {consensus, reads, requests, timers} = setupValidators(t, ['limited']);
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
@@ -371,7 +371,7 @@ test('repeated declines back off with bounded jitter, then a successful admissio
     const validation = consensus.doValidateTransaction();
     await select(reads[0], 'payment');
     const round = consensus._consensusRoundState.payment;
-    const reasons = ['busy', 'capacity', undefined, '__proto__', 'busy'];
+    const reasons = ['busy', 'busy', undefined, '__proto__', 'busy'];
     const waits = [7500, 15000, 30000, 45000, 45000];
     for (const [index, reason] of reasons.entries()) {
         requests[index].resolve({type: 'node_not_available', reason});
@@ -390,8 +390,8 @@ test('repeated declines back off with bounded jitter, then a successful admissio
     await flush();
     assert.equal(round.roundStats.accepted, 1);
     assert.deepEqual(round.roundStats.declineReasons,
-        {busy: 2, capacity: 1, missing_version: 0, incompatible_version: 0, unknown: 2});
-    assert.equal(consensus._backOffValidator('limited', 'capacity'), waits[0]);
+        {busy: 3, capacity: 0, missing_version: 0, incompatible_version: 0, unknown: 2});
+    assert.equal(consensus._backOffValidator('limited', 'busy'), waits[0]);
     consensus.clearState();
     await validation;
 });
@@ -442,7 +442,42 @@ test('only a matching vacancy notification can shorten capacity backoff and retr
     await validation;
 });
 
-test('saturated legacy peers are retried less often and remain eligible when alternatives are exhausted', t => {
+for (const subscribed of [true, false]) {
+    test(`a capacity decline ${subscribed ? 'with' : 'without'} a watch retries five seconds after the reply`, async t => {
+        const {consensus, reads, requests, timers} = setupValidators(t, ['full']);
+        let now = Date.now();
+        t.mock.method(Date, 'now', () => now);
+        const validation = consensus.doValidateTransaction();
+        await select(reads[0], 'payment');
+        let timer = 0;
+        const tick = (expected, elapsed = 0) => {
+            const [callback, delay] = timers.mock.calls[timer++].arguments;
+            assert.equal(delay, expected);
+            now += delay - elapsed;
+            callback();
+        };
+        for (let attempt = 0; attempt < 2; attempt++) {
+            now += 250; // Response latency puts the retry between regular polls.
+            const declinedAt = now;
+            requests[attempt].resolve({
+                type: 'node_not_available', reason: 'capacity', notify_available: subscribed, request_id: requests[attempt].requestID
+            });
+            await flush();
+            assert.equal(consensus._validatorBackoff.get('full').retryAt, declinedAt + 5000);
+            tick(1000, 250);
+            tick(4000);
+            assert.equal(requests.length, attempt + 1);
+            tick(250);
+            assert.equal(now - declinedAt, 5000);
+            assert.equal(requests.length, attempt + 2);
+            assert.notEqual(requests[attempt + 1].requestID, requests[attempt].requestID);
+        }
+        consensus.clearState();
+        await validation;
+    });
+}
+
+test('repeated capacity declines keep the five-second wait and prefer untried peers', t => {
     const {consensus, addValidator} = setupValidators(t, ['limited']);
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);
@@ -450,13 +485,16 @@ test('saturated legacy peers are retried less often and remain eligible when alt
     const first = consensus._backOffValidator('limited', 'capacity');
     now += first;
     const second = consensus._backOffValidator('limited', 'capacity');
-    assert.ok(second >= 3 * first && second <= 60000);
+    assert.equal(first, 5000);
+    assert.equal(second, first);
     assert.deepEqual(consensus._selectNodesForConsensusRound(), []);
     now += second;
     addValidator('other');
     assert.equal(consensus._selectNodesForConsensusRound(1)[0].nodeID, 'other');
     assert.equal(consensus._selectNodesForConsensusRound(1, new Set(['other']))[0].nodeID, 'limited');
     assert.equal(consensus._selectNodesForConsensusRound(2).length, 2);
+    // Capacity retries do not increase the delay for a later busy reply.
+    assert.equal(consensus._backOffValidator('limited', 'busy'), 7500);
 });
 
 test('version declines use the longest cooldown and appear in completed round logs', async t => {

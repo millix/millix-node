@@ -531,22 +531,23 @@ test('an immediate vacancy waits for the retry floor and cannot wake a replaceme
     assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
 });
 
-test('an unused hint expires and leaves the original bounded fallback for lost notifications', t => {
+test('unused or lost vacancy notices leave a five-second capacity retry', t => {
     const {consensus, ws, other, watch, wake, advance} = requester(t);
     const wait = watch();
-    assert.ok(wait >= 50000 && wait <= 60000);
+    assert.equal(wait, 5000);
     advance(1000);
     wake();
     assert.deepEqual(consensus._selectNodesForConsensusRound(1), [ws]);
     advance(4000);
     wake();
-    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
-    advance(wait - 5000);
-    assert.deepEqual(consensus._selectNodesForConsensusRound(1), [ws]);
-    const next = watch();
-    advance(next - 1);
-    assert.deepEqual(consensus._selectNodesForConsensusRound(1), []);
-    advance(1);
+    // At five seconds the offer has expired. The peer is again selectable
+    // as a fallback, behind a peer that has not declined.
     network._nodeRegistry.other = [other];
+    assert.deepEqual(consensus._selectNodesForConsensusRound(2), [other, ws]);
+    const next = watch();
+    assert.equal(next, 5000);
+    advance(next - 1);
+    assert.deepEqual(consensus._selectNodesForConsensusRound(2), [other]);
+    advance(1);
     assert.deepEqual(consensus._selectNodesForConsensusRound(2), [other, ws]);
 });
