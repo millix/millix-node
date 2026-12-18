@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import ValidationResultCache, {validationPolicy} from '../core/wallet/validation-result-cache';
+import FundingProofCache from '../core/wallet/funding-proof-cache';
 import database from '../database/database';
 
 function job(id, payload = '') {
@@ -47,4 +48,43 @@ test('the result and evidence are detached and a rule change invalidates both', 
     addresses.supportedVersionSet.delete('v1');
     assert.equal(cache.get('payment'), undefined);
     assert.equal(cache.bytes, 0);
+});
+
+test('funding steps have independent bounded storage and cannot be mutated by a consumer', () => {
+    const cache = new FundingProofCache();
+    const save = (id, payload) => {
+        const validation = job(id, payload);
+        validation.evidence.steps = new Set([id]);
+        cache.save(validation);
+    };
+    const policy = validationPolicy();
+    const large = 'a'.repeat(5 * 1024 * 1024);
+    save('first', large);
+    save('next', large);
+    save('oversize', large + large);
+    assert.equal(cache.entries.size, 1);
+    assert.equal(cache.bytes, cache.get('next', policy).snapshot.length);
+    save('small', 'original');
+    cache.restore(cache.get('small', policy)).transaction.payload = 'changed';
+    assert.equal(cache.restore(cache.get('small', policy)).transaction.payload, 'original');
+    assert.equal(cache.get('small', 'changed policy'), undefined);
+    cache.delete('next');
+    assert.equal(cache.bytes, 0);
+});
+
+test('proxy, incomplete, untrusted or time-dependent evidence cannot create a funding proof', () => {
+    const cache = new FundingProofCache();
+    for (const change of [
+        validation => validation.evidence.usedProxy = true,
+        validation => validation.evidence.missing.add('missing'),
+        validation => validation.evidence.unavailable = true,
+        validation => validation.work.uncacheable = true,
+        validation => validation.evidence.transactions.get('candidate').stored = {transaction_signature_list: [{signer_data: null}]}
+    ]) {
+        const validation = job('candidate');
+        validation.evidence.steps = new Set(['candidate']);
+        change(validation);
+        cache.save(validation);
+        assert.equal(cache.entries.size, 0);
+    }
 });

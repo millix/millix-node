@@ -907,3 +907,169 @@ for (const spendsWinner of [true, false]) {
         }
     });
 }
+
+for (const parentFirst of [true, false]) {
+    test(`a sibling disproves the stable ancestor of a cached ${parentFirst ? 'first' : 'last'} input`, {timeout: 30000}, async t => {
+        const {main, funding, input, refresh, payment, request} = await setupTracked(t);
+        const overspend = await refresh([input(funding)], 1);
+        const winner = await refresh([input(funding)]);
+        await main.setTransactionAsStable(overspend.transaction_id);
+        await main.setOutputAsStable(overspend.transaction_id);
+        const parent = await payment(overspend);
+        const inputs = [input(parent), input(winner)];
+        const child = await refresh(parentFirst ? inputs : inputs.reverse());
+        const log = t.mock.method(console, 'log', () => {});
+
+        // The parent alone can stop at the stable ancestor. Checking the
+        // winner forces that same ancestor to prove the amount it spent.
+        assert.ok((await request(parent)).valid);
+        const reply = await request(child);
+        assert.equal(reply.valid, false);
+        assert.equal(reply.cause, 'transaction_invalid_amount');
+        assert.equal(reply.transaction_id_fail, overspend.transaction_id);
+        if (parentFirst) {
+            assert.ok(validationTimings(log).at(-1).fundingHits > 0);
+        }
+    });
+}
+
+test('a new earlier spend defeats a previously empty probe deep in a cached funding chain', {timeout: 30000}, async t => {
+    const {funding, input, refresh, payment, request, markInvalid} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    assert.ok((await request(parent)).valid);
+
+    const earlier = await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+    await markInvalid(earlier);
+    const checks = t.mock.method(signature, 'verify');
+    const reply = await request(child);
+    assert.equal(reply.valid, false);
+    assert.equal(reply.cause, 'transaction_double_spend');
+    assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
+    assert.equal(reply.transaction_input_double_spend.output_transaction_id, funding.transaction_id);
+    assert.ok(checks.mock.calls.some(call => call.arguments[1] === earlier.transaction_signature_list[0].signature));
+});
+
+test('a child above a cached parent still counts the entire funding depth', {timeout: 30000}, async t => {
+    const {payment, request} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    const limit = config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX;
+    t.after(() => config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = limit);
+    config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = 2;
+
+    // At depth two the parent reaches stable funding. The child reaches
+    // the still-unstable ancestor and cannot go another step.
+    assert.ok((await request(parent)).valid);
+    const reply = await request(child);
+    assert.equal(reply.valid, false);
+    assert.equal(reply.cause, 'transaction_validation_max_depth');
+    assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
+});
+
+test('distinct children reuse funding without rereading it and retain the original proof expiry', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request, update} = await setupTracked(t);
+    const first = await refresh([input(funding), input(funding, 1)]);
+    const second = await payment(first);
+    const third = await payment(second);
+    const fourth = await payment(third);
+    const log = t.mock.method(console, 'log', () => {});
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    assert.ok((await request(first)).valid);
+    time += 45000;
+    const verify = t.mock.method(consensus, '_verifyTransactionPayload');
+    assert.ok((await request(second)).valid);
+    const quiet = validationTimings(log).at(-1);
+    assert.equal(quiet.resultCache, 'miss');
+    assert.equal(quiet.fundingHits, 2);
+    assert.equal(quiet.fundingRechecks, 0);
+    assert.equal(quiet.reads, 1);
+    assert.equal(quiet.lookups, 1);
+    assert.equal(verify.mock.callCount(), 1);
+
+    await update('UPDATE transaction_output SET spent_date = 100 WHERE transaction_id = ?', fourth.transaction_id);
+    time += 44999;
+    const batch = t.mock.method(wallet, 'readVerifiedTransactions');
+    assert.ok((await request(third)).valid);
+    const compared = validationTimings(log).at(-1);
+    assert.equal(compared.fundingRechecks, 3);
+    assert.equal(compared.fundingInvalidations, 0);
+    assert.equal(compared.fundingHits, 3);
+    assert.equal(batch.mock.callCount(), 1);
+    assert.equal(verify.mock.callCount(), 2);
+
+    time++;
+    // The full decision depends on all three steps. Only two of their
+    // independent payloads were originally verified 90 seconds ago.
+    assert.equal(consensus._validationResults.get(third.transaction_id), undefined);
+    assert.ok((await request(fourth)).valid);
+    const expired = validationTimings(log).at(-1);
+    assert.equal(expired.fundingHits, 2);
+    assert.equal(expired.reads, 3);
+});
+
+test('only the changed funding step needs fresh verification when two branches merge', {timeout: 30000}, async t => {
+    const {consensus, funding, input, payment, refresh, request, update} = await setupTracked(t);
+    const left = await payment();
+    const right = await refresh([input(funding, 1)]);
+    const first = await payment(left);
+    const second = await payment(right);
+    const child = await refresh([input(first), input(second)]);
+    assert.ok((await request(first)).valid);
+    assert.ok((await request(second)).valid);
+
+    await update('UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?', left.transaction_id);
+    const verify = t.mock.method(consensus, '_verifyTransactionPayload');
+    const log = t.mock.method(console, 'log', () => {});
+    assert.ok((await request(child)).valid);
+    const stats = validationTimings(log).at(-1);
+    assert.equal(stats.fundingRechecks, 5);
+    assert.equal(stats.fundingInvalidations, 1);
+    assert.equal(stats.fundingHits, 4);
+    assert.deepEqual(verify.mock.calls.map(call => call.arguments[0].transaction_id), [child.transaction_id, left.transaction_id]);
+
+    // Explicit recovery invalidates only the dependent full votes. The
+    // other signed steps are still useful, even above the changed link.
+    consensus.invalidateValidationResult(right.transaction_id);
+    assert.equal(consensus._validationResults.get(second.transaction_id), undefined);
+    assert.equal(consensus._validationResults.get(child.transaction_id), undefined);
+    assert.ok(consensus._validationResults.get(first.transaction_id));
+    assert.ok((await request(child)).valid);
+    assert.equal(validationTimings(log).at(-1).fundingHits, 3);
+});
+
+test('a cached chain replays its deep probes into the child decision', {timeout: 30000}, async t => {
+    const {funding, input, refresh, payment, request} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    const log = t.mock.method(console, 'log', () => {});
+    assert.ok((await request(parent)).valid);
+    assert.ok((await request(child)).valid);
+    assert.equal(validationTimings(log).at(-1).fundingHits, 3);
+    await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+    const loss = await request(child);
+    assert.equal(loss.cause, 'transaction_double_spend');
+    assert.equal(loss.transaction_id_fail, ancestor.transaction_id);
+    assert.equal(validationTimings(log).at(-1).resultCache, 'invalidated');
+});
+
+test('a write during a funding comparison cannot promote stale records', {timeout: 30000}, async t => {
+    const {funding, input, refresh, payment, request, update} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    await request(parent);
+    await update('UPDATE transaction_output SET spent_date = 100 WHERE transaction_id = ?', child.transaction_id);
+    const {snapshot, release} = holdRead(t, wallet, 'readVerifiedTransactions');
+    const pending = request(child);
+    await snapshot;
+    await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+    release();
+    const reply = await pending;
+    assert.equal(reply.cause, 'transaction_double_spend');
+    assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
+});

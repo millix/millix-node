@@ -5,7 +5,7 @@ import ntp from '../ntp';
 import database from '../../database/database';
 import walletUtils from './wallet-utils';
 
-const LIFETIME_MS = 90000;
+export const LIFETIME_MS = 90000;
 const MAX_RESULTS = 256;
 const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
@@ -37,6 +37,11 @@ export function sameValidationRecord(before, after) {
            disputed(before) === disputed(after) && _.isEqual(before.transaction, after.transaction);
 }
 
+export function cacheableEvidence({id, evidence, work, policy, canShare}) {
+    return evidence?.transactions.has(id) && !evidence.usedProxy && !evidence.missing.size &&
+           !evidence.unavailable && !work.uncacheable && canShare && policy === validationPolicy();
+}
+
 // Detach from the live walk. Keep no database rows, speculative reads,
 // requester details or verification state. Decode only after a possible write.
 function snapshot({transactions, probes}) {
@@ -61,6 +66,14 @@ export default class ValidationResultCache {
         }
     }
 
+    invalidate(id) {
+        for (const [key, entry] of this.entries) {
+            if (entry.dependencies.has(id)) {
+                this.delete(key);
+            }
+        }
+    }
+
     get(id) {
         const entry = this.entries.get(id);
         if (!entry) {
@@ -75,9 +88,8 @@ export default class ValidationResultCache {
     }
 
     save(job, result) {
-        const {id, evidence, work, policy, canShare} = job;
-        if (!evidence?.transactions.has(id) || evidence.usedProxy || evidence.missing.size ||
-            evidence.unavailable || work.uncacheable || !canShare || policy !== validationPolicy()) {
+        const {id, evidence, policy, canShare} = job;
+        if (!cacheableEvidence(job)) {
             return;
         }
         let data;
@@ -96,7 +108,8 @@ export default class ValidationResultCache {
         }
         this.bytes += data.length;
         this.entries.set(id, {
-            created: Date.now(), verifiedAt: ntp.now().getTime(), policy, canShare,
+            created: evidence.oldestProof ?? Date.now(), verifiedAt: ntp.now().getTime(), policy, canShare,
+            dependencies: new Set(evidence.transactions.keys()),
             result: _.cloneDeep(result), snapshot: data
         });
     }

@@ -159,14 +159,18 @@ Each validator keeps completed, conclusive decisions in memory for up to 90 seco
 
 When a peer joins or repeats a request after a possible write, the validator compares the records used by the group in batches before replying. This includes the payment, its funding history, any competitors and their funding, missing records, and the set of spenders for each exact output checked. Unrelated writes and unused prefetched records leave the result intact. A quiet database lets the validator skip the comparison. This optimization assumes writes go through the node's database pools. Direct edits from external tools can go undetected.
 
-Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts evidence comparisons and `recheckMs` measures their total time. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered.
+Different payments can share verified steps of a funding chain. Each validator keeps up to 8,192 steps and 8 MiB of serialized funding data for up to 90 seconds, separate from the completed decisions. A step covers one verified payload and, when its inputs were fully checked and uncontested, the absence of other spenders of those outputs. The validator still checks each payment's input amounts, ownership, depth and conflicts. A previously stable ancestor may need further checks if another branch reveals a conflict.
+
+After a possible write, the validator compares cached steps in batches. A changed record or a new competing spender invalidates the affected step. Other steps remain reusable, including those on either side of the change. Every new decision includes the funding records and spend checks it relied on and expires by the oldest reused step's deadline.
+
+Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts whole-payment comparisons. `fundingRechecks` counts individual funding steps compared after possible writes, `fundingInvalidations` counts mismatches removed during those comparisons, and `fundingHits` counts reused funding records. `recheckMs` includes both types of comparisons. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered.
 
 | `resultCache` | Work performed |
 | --- | --- |
 | `hit` | Replied immediately without a slot, database reads or signature checks. |
 | `rechecked` | Confirmed the evidence in batches and reused the completed decision. |
 | `invalidated` | Could not confirm a cached decision and ran validation again. |
-| `miss` | Started a fresh validation with no usable cached decision. |
+| `miss` | Started a fresh validation for the requested ID. Individual funding steps can still be reused. |
 
 When a busy validator announces a vacancy, `capacityHintRequests` counts requests sent using that notice and `capacityHintAccepted` counts how many the validator admitted. These counters appear in the round logs when used. Only a validation response can contribute a vote.
 
@@ -182,7 +186,7 @@ In `validation timing`, `pairedFundingReads` counts funding reads that check sha
 
 `signatures` counts signature checks performed for the group. `signatureMs` is part of `payloadMs`. `sharedSignatures` counts successful checks the validator reused for the same signing digest, public key and signature. Each validator can reuse up to 4,096 checks for 90 seconds from verification, including checks on common ancestors of different payments. Resetting consensus clears this history.
 
-For first requests, compare `validation timing` lines with `resultCache` set to `miss`, `sharedReads` and `sharedSignatures` both zero and similar `signatures`, `inputs` and `maxDepth`. The `verifier` field identifies the backend. On Node.js 18 or newer, installing optional dependencies lets the validator use `secp256k1-verify/native` when a matching binary is available. The builds include that binary in `build/`. If it cannot load at startup, verification uses the existing `secp256k1` package. Signing always uses the existing package.
+For cold requests, compare `validation timing` lines with `resultCache` set to `miss`, zero `fundingHits`, `fundingRechecks`, `sharedReads` and `sharedSignatures`, and similar `signatures`, `inputs` and `maxDepth`. The `verifier` field identifies the backend. On Node.js 18 or newer, installing optional dependencies lets the validator use `secp256k1-verify/native` when a matching binary is available. The builds include that binary in `build/`. If it cannot load at startup, verification uses the existing `secp256k1` package. Signing always uses the existing package.
 
 On SQLite, a batch of funding transactions or competing spenders takes one query per shard when the worker can read the address table. `readBatches` counts groups of IDs requested by the validator. It can take multiple queries to find those IDs across shards.
 
