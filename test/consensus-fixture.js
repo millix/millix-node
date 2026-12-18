@@ -103,6 +103,39 @@ export async function setupTracked(t, options) {
     return {...fixture, update: (sql, id) => promisify(pool.run).call(pool, sql, [id])};
 }
 
+// A failed spend with two children. For a double spend, an earlier winner
+// also spends the second output of the stable funding transaction.
+export async function failedFundingChildren(t, cause) {
+    const fixture = await setupTracked(t);
+    const {funding, input, store, payment, refresh} = fixture;
+    const source = input(funding);
+    const winner = cause === 'transaction_double_spend' && await refresh([source, input(funding, 1)]);
+    const amount = (source.amount - config.TRANSACTION_FEE_PROXY) / 2;
+    const failed = await store([source], [amount, amount + (winner ? 0 : 1)]);
+    const first = await payment(failed);
+    const second = await refresh([input(failed, 1)]);
+    return {...fixture, failed, winner, first, second};
+}
+
+// Keep the ledger, but replace the validator and its in-memory caches. Writes
+// in the callback happen while the proof database is completely closed.
+export async function useDiskProofs(t, validator) {
+    const folder = await mkdtemp(path.join(os.tmpdir(), 'millix-proofs-'));
+    t.after(async () => {
+        await validator.stop();
+        await rm(folder, {recursive: true, force: true});
+    });
+    await validator._openValidationProofStore(folder);
+    return async whileStopped => {
+        await validator.stop();
+        await whileStopped?.();
+        validator = new WalletTransactionConsensus();
+        validator.clearState();
+        await validator._openValidationProofStore(folder);
+        return validator;
+    };
+}
+
 export function validationTimings(log) {
     return log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'))
         .map(call => JSON.parse(call.arguments[2]));

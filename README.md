@@ -179,6 +179,16 @@ After a restart or memory eviction, a disk match occupies a normal validation sl
 
 Run `node --require ./test/setup.js --test --test-force-exit benchmark/consensus-rejections.js` to compare cold, disk and memory validation of the same 81-level rejected funding chain on SQLite.
 
+#### Finalized consensus rejections
+
+When the node's own round finalizes a double spend, or an invalid payment after every round voted invalid, it keeps any local proof it already has of that rejection. Recording the verdict changes only the payment's own stability and dispute flags, and those flags cannot change its own decision. The node rebases that one record, but only if its normalized body is unchanged and the ledger now carries the verdict just written. Decisions that depend on the payment, such as its children, are still invalidated. A proof from the payment's own walk keeps the ancestor verdicts proven with it.
+
+The rebased proof stays in memory and cannot be shared until a comparison of every other record and spender set matches. That comparison happens on the next direct request or on a child's funding check. Only then does the proof reach the disk. The original reason, failing transaction, contested output and dependencies are kept. A new spend of a contested output, a change to the winning spend or its funding, or a damaged record leads to fresh validation, as for any cached decision.
+
+Votes carry no evidence. If the node has no local proof, it starts no walk at finalization, so no validation slot is used. The next independent walk establishes the evidence once, and later requests reuse it while it matches.
+
+The node remembers up to 4,096 of its own finalized rejections, and its proofs on disk record them. A proof counts as consensus-confirmed only while the stored payment still carries the verdict that the round wrote. A manual invalidation through the API forgets the decision. A flag written outside the round, or a payment later reset to pending, cannot confirm it. Such payments are always verified independently. Under memory pressure, confirmed proofs are evicted after ordinary and other disputed decisions. Each finalization logs `finalized rejection` with the outcome and `evidence` set to `rebased`, `discarded` or `none`.
+
 #### Reuse during validation
 
 Different payments can also share individual verified steps of a funding chain. Each validator keeps up to 8,192 steps and 8 MiB of serialized funding data for up to 90 seconds, separate from the completed decisions. A step covers one verified payload and, when its inputs were fully checked and uncontested, the absence of other spenders of those outputs. A previously stable ancestor may need further checks if another branch reveals a conflict.
@@ -189,7 +199,7 @@ If the last requester times out before a dispute is detected, the validator rele
 
 In `validator timeout` and `validation timing`, `background: true` indicates that a disputed walk continued after a requester timed out or the last requester disconnected. The completion log reports how many verdicts the walk saved in `cachedVerdicts`, including the requested payment.
 
-Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts whole-payment comparisons. `fundingRechecks` counts funding records compared after possible writes, `fundingInvalidations` counts individual steps removed during those comparisons, and `fundingHits` counts reused records, including records covered by a complete proof. `fundingShortcuts` counts branches skipped using a positive verdict. `negativeFundingShortcuts` counts branches skipped using a proven rejection. Both counters include attempts later retried. `recheckMs` includes both types of comparisons. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered.
+Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts whole-payment comparisons. `fundingRechecks` counts funding records compared after possible writes, `fundingInvalidations` counts individual steps removed during those comparisons, and `fundingHits` counts reused records, including records covered by a complete proof. `fundingShortcuts` counts branches skipped using a positive verdict. `negativeFundingShortcuts` counts branches skipped using a proven rejection. Both counters include attempts later retried. `recheckMs` includes both types of comparisons. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered. `consensus: true` appears when the rejection sent is confirmed by a decision from the node's own consensus round.
 
 `diskProofReads` counts attempted proof loads, `diskProofHits` counts confirmed disk proofs used directly or for funding, and `diskProofInvalidations` counts stale proofs discarded during validation. `diskProofMs` measures time spent loading and authenticating the proof. Ledger comparisons contribute to `recheckMs`.
 

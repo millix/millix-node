@@ -21,7 +21,8 @@ import ValidationWork from './validation-work';
 import FundingProofCache from './funding-proof-cache';
 import ValidationProofStore from './validation-proof-store';
 import ValidationResultCache, {
-    addFundingSources, diskCandidate, provesInvalidSpend, sameValidationRecord, stableFunding, validationPolicy
+    addFundingSources, diskCandidate, provesInvalidSpend, rebasedRejection, recordsDecision, sameValidationRecord,
+    stableFunding, validationPolicy
 } from './validation-result-cache';
 import backlogMetrics from '../backlog-metrics';
 import {countBacklog} from '../../database/repositories/eligible-backlog';
@@ -36,6 +37,7 @@ const PRIORITY_VOTE_GAP = 2;
 const ROUND_PROGRESS_INTERVAL = 30 * 1000;
 const BACKLOG_INTERVAL = 60 * 1000;
 const BACKLOG_TASK = 'wallet_transaction_consensus_backlog';
+const MAX_CONSENSUS_REJECTIONS = 4096;
 
 function outputKey(input) {
     return input.output_transaction_id + ':' + input.output_position;
@@ -89,6 +91,9 @@ export class WalletTransactionConsensus {
              }*/
         };
         this._transactionValidationRejected         = new Set();
+        // Rejections this node finalized in its own rounds. Each marks the
+        // local proof of that verdict but never substitutes for one.
+        this._consensusRejections                   = new Map();
         this._validationSignatureScope              = {};
         this._validationReservations                = new Set();
         this._walletBacklogCheck                    = null;
@@ -411,7 +416,7 @@ export class WalletTransactionConsensus {
             this._discardValidationResult(id, entry, work);
             return false;
         }
-        group.canShare = context.evidence.startRevision;
+        this._validationResults.verified(group, context.evidence.startRevision, this._proofStore);
         return true;
     }
 
@@ -1234,6 +1239,13 @@ export class WalletTransactionConsensus {
         catch {
             // A previous runtime may have used an incompatible encoding.
         }
+        // The outcome of our own round outlives its evidence. A fresh walk
+        // after a mismatch can still confirm it against the stored flags.
+        for (const [key, decision] of proof?.group.consensus || []) {
+            if (!this._consensusRejections.has(key)) {
+                this._rememberConsensusRejection(key, decision);
+            }
+        }
         if (proof && !proof.clockMatches()) {
             job.skipDiskProofs = true;
             return;
@@ -1469,11 +1481,12 @@ export class WalletTransactionConsensus {
         let cachedVerdicts = 0;
         if (job.cached) {
             // Advance only the revision baseline. Keep the original expiry.
-            job.cached.group.canShare = job.canShare;
+            this._validationResults.verified(job.cached.group, job.canShare, this._proofStore);
         }
         else if (!error || provesInvalidSpend(error)) {
             this._fundingProofs.save(job);
-            cachedVerdicts = this._validationResults.save(job, result, this._proofStore) || 0;
+            cachedVerdicts = this._validationResults.save(job, result, this._proofStore,
+                (key, pair) => this._consensusConfirmation(key, pair)) || 0;
         }
         else if (recipients.length && error.cause === 'transaction_not_found') {
             // A missing ancestor may arrive before the short retry interval.
@@ -1483,9 +1496,10 @@ export class WalletTransactionConsensus {
                 wallet.requestTransactionFromNetwork(error.transaction_id_fail, {priority: 1, dispatch_request: true});
             }
         }
+        const consensus = provesInvalidSpend(error) && !!this._validationResults.get(job.id)?.group.consensus?.has(job.id);
         console.log('[wallet-transaction-consensus-status] validation timing', job.id,
-            JSON.stringify({outcome: error?.cause || 'valid', resultCache: job.resultCache, cachedVerdicts, background: !!job.background,
-                requesters: job.requesters, restarts: job.restarts, ...job.work.snapshot()}));
+            JSON.stringify({outcome: error?.cause || 'valid', resultCache: job.resultCache, ...(consensus && {consensus}),
+                cachedVerdicts, background: !!job.background, requesters: job.requesters, restarts: job.restarts, ...job.work.snapshot()}));
     }
 
     _isConsensusPeerAllowed(ws) {
@@ -1755,6 +1769,7 @@ export class WalletTransactionConsensus {
                 if (isCurrentRound() && error.cause === 'transaction_invalid') {
                     // This is a protocol failure of the original wire object.
                     // A failed read or hash check never reaches this branch.
+                    this._consensusRejections?.delete(transactionID);
                     this.invalidateValidationResult(transactionID);
                     await this._persistInvalidation(transactionID);
                     wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
@@ -1958,6 +1973,7 @@ export class WalletTransactionConsensus {
             peer.transactionValidationResponse(_.cloneDeep(completed.result), ws, true);
             console.log('[wallet-transaction-consensus-status] validation timing', id,
                 JSON.stringify({outcome: completed.result.cause || 'valid', resultCache: 'hit',
+                    ...(completed.group.consensus?.has(id) && {consensus: true}),
                     requesters: 1, restarts: 0, ...new ValidationWork().snapshot()}));
             return;
         }
@@ -2069,11 +2085,60 @@ export class WalletTransactionConsensus {
         }
     }
 
-    _recordConsensusDecision(transactionID, consensusData) {
+    // Everything that depends on this payment loses its proof here. For a
+    // final rejection, first detach our own local proof of that rejection:
+    // the write that records the verdict changes only the payment's flags.
+    _recordConsensusDecision(transactionID, consensusData, rejected = false) {
+        const captured = rejected ? this._validationResults.capture(transactionID) : undefined;
+        this._consensusRejections.delete(transactionID);
         this.invalidateValidationResult(transactionID);
         consensusData.active = false;
         // Every verdict demonstrates network progress, including a rejected payment.
         this._lastTransactionValidatedTimestamp = Date.now();
+        return captured;
+    }
+
+    _rememberConsensusRejection(transactionID, decision) {
+        this._consensusRejections.delete(transactionID);
+        this._consensusRejections.set(transactionID, decision);
+        if (this._consensusRejections.size > MAX_CONSENSUS_REJECTIONS) {
+            this._consensusRejections.delete(this._consensusRejections.keys().next().value);
+        }
+    }
+
+    // Our decision that the stored payment still reflects. A manual
+    // invalidation forgets it, and a reset payment no longer carries it.
+    _consensusConfirmation(transactionID, pair) {
+        const decision = this._consensusRejections.get(transactionID);
+        return decision && recordsDecision(pair?.stored, decision) ? decision : undefined;
+    }
+
+    // Called once the verdict is committed and the cleanup has finished. Our
+    // local proof only needs its own record rebased. The next consumer still
+    // compares every other record and spender set before using it. Without
+    // a local proof, the next independent walk establishes one.
+    async _confirmConsensusRejection(transactionID, outcome, captured) {
+        const decision = {...outcome, decided_at: Date.now()};
+        this._rememberConsensusRejection(transactionID, decision);
+        let entry;
+        if (captured) {
+            try {
+                const policy = validationPolicy();
+                const after = (await wallet.readVerifiedTransactions([transactionID])).get(transactionID);
+                const candidate = captured.policy === policy && policy === validationPolicy() &&
+                                  this._consensusRejections.get(transactionID) === decision &&
+                                  recordsDecision(after?.stored, decision) &&
+                                  rebasedRejection(transactionID, captured, after, decision);
+                entry = candidate && this._validationResults.reinstate(transactionID, candidate, policy);
+            }
+            catch (error) {
+                console.error('[wallet-transaction-consensus-status] could not keep the local proof of', transactionID, error);
+            }
+        }
+        console.log('[wallet-transaction-consensus-status] finalized rejection', transactionID, JSON.stringify({
+            ...decision, evidence: entry ? 'rebased' : captured ? 'discarded' : 'none', verdicts: entry?.group.ids.size || 0
+        }));
+        return entry;
     }
 
     processTransactionValidationResponse(data, ws) {
@@ -2252,11 +2317,11 @@ export class WalletTransactionConsensus {
                 consensusData.consensus_round_double_spend_count++;
                 console.log('[wallet-transaction-consensus-status] increase number of double spend rounds to', consensusData.consensus_round_double_spend_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_double_spend_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
-                    this._recordConsensusDecision(transactionID, consensusData);
+                    const captured = this._recordConsensusDecision(transactionID, consensusData, true);
                     // The round itself excludes this ID until the writes finish.
                     // Remove the temporary retry time set when selection began.
                     this.removeFromRetryTransactions(transactionID);
-                    return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs)
+                    return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs, captured)
                                .finally(() => {
                                    if (this._consensusRoundState[transactionID] === consensusData) {
                                        consensusData.resolve?.();
@@ -2284,19 +2349,23 @@ export class WalletTransactionConsensus {
                 consensusData.consensus_round_invalid_count++;
                 console.log('[wallet-transaction-consensus-status] increase number of invalid rounds to', consensusData.consensus_round_invalid_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_invalid_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
-                    this._recordConsensusDecision(transactionID, consensusData);
-                    console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not invalid tx) during consensus round number', consensusData.consensus_round_count);
                     // invalidated below only when every round was invalid; a payment the peers split on is asked again
+                    const final = consensusData.consensus_round_double_spend_count === 0 && consensusData.consensus_round_validation_count === 0;
+                    const captured = this._recordConsensusDecision(transactionID, consensusData, final);
+                    console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not invalid tx) during consensus round number', consensusData.consensus_round_count);
                     this._setAside(transactionID, 5 * 60 * 1000);
-                    if (consensusData.consensus_round_double_spend_count === 0
-                        && consensusData.consensus_round_validation_count === 0) { // only invalidate the transaction if all rounds are invalid
+                    if (final) {
+                        let persisted = false;
                         return this._persistInvalidation(transactionID).then(async () => {
+                            persisted = true;
                             const payment = transaction || (await this._loadVerifiedTransaction(transactionID, false)).transaction;
                             await this.resetInputsSpentByTransaction(payment);
                             await this.resetValidTransactionSpendingFromInvalidTransaction(payment);
                             wallet._checkIfWalletUpdate(new Set(payment.transaction_output_list.map(output => output.address_key_identifier)));
                             wallet.notifyTransactionChanged([payment], 'transaction_validation:invalid');
                         }).catch(error => console.error('[wallet-transaction-consensus-status] failed to finalize invalid transaction', transactionID, error))
+                          // A failed cleanup cannot undo the committed verdict.
+                          .then(() => persisted && this._confirmConsensusRejection(transactionID, {outcome: 'invalid'}, captured))
                           .finally(() => consensusData.resolve?.());
                     }
 
@@ -2418,7 +2487,7 @@ export class WalletTransactionConsensus {
         }
     }
 
-    async _finalizeDoubleSpend(transactionID, transaction, reportedInputs) {
+    async _finalizeDoubleSpend(transactionID, transaction, reportedInputs, captured) {
         const round = this._consensusRoundState[transactionID];
         let shards;
         try {
@@ -2457,14 +2526,26 @@ export class WalletTransactionConsensus {
         catch (error) {
             console.error('[wallet-transaction-consensus-status] double-spend cleanup failed after persistence', transactionID, error);
         }
+        if (this._consensusRoundState[transactionID] === round) {
+            const input = this._reportedDoubleSpendInput(transaction, reportedInputs);
+            await this._confirmConsensusRejection(transactionID, {
+                outcome: 'double_spend',
+                ...(input && {transaction_input_double_spend: _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id'])})
+            }, captured);
+        }
     }
 
-    async _persistDoubleSpend(transactionID, transaction, reportedInputs) {
+    // The contested output, when the votes name exactly one signed input.
+    _reportedDoubleSpendInput(transaction, reportedInputs) {
         const matchingInputs = transaction.transaction_input_list.filter(input => reportedInputs.some(reportedInput =>
             reportedInput.output_transaction_id === input.output_transaction_id &&
             reportedInput.output_shard_id === input.output_shard_id &&
             reportedInput.output_position === input.output_position));
-        const doubleSpendInput = matchingInputs.length === 1 ? matchingInputs[0] : undefined;
+        return matchingInputs.length === 1 ? matchingInputs[0] : undefined;
+    }
+
+    async _persistDoubleSpend(transactionID, transaction, reportedInputs) {
+        const doubleSpendInput = this._reportedDoubleSpendInput(transaction, reportedInputs);
 
         // Report failures explicitly because applyShards discards rejected callbacks.
         const writes = await database.applyShards(async shardID => {
@@ -2613,6 +2694,9 @@ export class WalletTransactionConsensus {
 
     async _invalidateLoadedTransaction(transaction) {
         const transactionID = transaction.transaction_id;
+        // A manual flag is not a consensus outcome. Peers asking about this
+        // payment, or any child, get an independently verified answer.
+        this._consensusRejections?.delete(transactionID);
         this.invalidateValidationResult(transactionID);
         if (this._consensusRoundState) {
             const consensusData = this._consensusRoundState[transactionID];

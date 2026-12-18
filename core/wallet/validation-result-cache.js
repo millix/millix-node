@@ -49,6 +49,26 @@ export function stableFunding({stored, stable}) {
     return !!(stable || (stored?.is_stable === 1 && stored.transaction_output_list.every(output => output.is_stable === 1)));
 }
 
+// A rejection this node finalized in its own consensus round. It marks a
+// proof but never replaces one: the votes carry no evidence.
+export function consensusDecision(decision) {
+    if (!decision || typeof decision !== 'object' || Object.getPrototypeOf(decision) !== Object.prototype) {
+        return false;
+    }
+    const {outcome, decided_at: decidedAt, transaction_input_double_spend: input, ...rest} = decision;
+    return !Object.keys(rest).length && ['invalid', 'double_spend'].includes(outcome) && Number.isSafeInteger(decidedAt) &&
+           (input === undefined || (outcome === 'double_spend' && typeof input?.output_transaction_id === 'string' &&
+                                    Number.isInteger(input.output_position) && Object.keys(input).length <= 3 &&
+                                    (input.output_shard_id == null || typeof input.output_shard_id === 'string')));
+}
+
+// The stored payment still carries the verdict this node wrote. A manual
+// invalidation, a reset or an unrelated status cannot confirm the decision.
+export function recordsDecision(stored, {outcome}) {
+    return stableFunding({stored}) && stored.transaction_output_list.length > 0 &&
+           (outcome === 'invalid' ? stored.status === 3 : stored.transaction_output_list.every(output => output.is_double_spend === 1));
+}
+
 function disputed(pair) {
     return pair.disputed ?? !!walletUtils.hasDisputedTransactionStatus(pair.stored);
 }
@@ -67,6 +87,24 @@ function fundingSources(transactions) {
         }
     }
     return sources;
+}
+
+// Combine the signed input indexes of linked snapshots. Any part without
+// an index leaves the whole decision unusable as a funding shortcut.
+function mergeSources(parts) {
+    const merged = new Map();
+    for (const {sources} of parts) {
+        if (!sources) {
+            return;
+        }
+        for (const [id, position] of sources) {
+            merged.set(id, !merged.has(id) || merged.get(id) === position ? position : null);
+        }
+        if (merged.size > MAX_VERDICTS) {
+            return;
+        }
+    }
+    return merged;
 }
 
 export function addFundingSources(sources, transaction) {
@@ -139,6 +177,49 @@ function rejection(result) {
     return result?.valid === false && provesInvalidSpend(result) && result.message !== 'transaction_date_invalid';
 }
 
+// Apart from two local flags, a digest covers only the normalized record.
+function sameBody(before, transaction) {
+    if (!before.digest) {
+        return _.isEqual(before.transaction, transaction);
+    }
+    return [false, true].some(stable => [false, true].some(disputed =>
+        before.digest.equals(recordDigest({transaction, stable, disputed}))));
+}
+
+// Our own finalized verdict changes only the payment's local flags. Those
+// cannot affect the decision: a direct request never takes a stability
+// shortcut at the root, and no ancestor verdict depends on a descendant.
+// Every other record and spender set keeps its original expectation.
+export function rebasedRejection(id, captured, after, decision) {
+    const before = captured.evidence.transactions.get(id);
+    if (!before || !after?.transaction || after.unreliable) {
+        return;
+    }
+    const record = describeRecord(after);
+    if (!record.disputed || !sameBody(before, record.transaction)) {
+        return;
+    }
+    const transactions = new Map(captured.evidence.transactions);
+    transactions.set(id, {digest: recordDigest(record)});
+    const evidence = {transactions, probes: captured.evidence.probes, missing: new Set()};
+    let snapshot;
+    try {
+        snapshot = compactSnapshot(evidence, describeRecord);
+    }
+    catch {
+        return;
+    }
+    if (snapshot.length > MAX_EVIDENCE_BYTES) {
+        return;
+    }
+    // Earlier marks remain valid only for the verdicts that move with it.
+    const consensus = new Map([...captured.consensus || []].filter(([key]) => captured.results.has(key)));
+    consensus.set(id, decision);
+    const {maxDepth, expandedDepth, results} = captured;
+    const group = {extended: true, snapshot, bytes: snapshot.length, maxDepth, expandedDepth, funding: new Set(), consensus, unverified: true};
+    return {group, evidence: {...evidence, sources: captured.sources}, results};
+}
+
 // Only the detached, independent verdicts are eligible. A disputed walk can
 // prove a rival invalid even when the requested payment itself was valid.
 function persist(store, group, results) {
@@ -162,24 +243,31 @@ function persist(store, group, results) {
             snapshots.push(compactSnapshot(decode(part), describeRecord));
         }
     }
-    const metadata = serialize({policy: diskPolicy(), created, verifiedAt, maxDepth, expandedDepth, failures});
+    const consensus = new Map([...group.consensus || []].filter(([key]) => failures.has(key)));
+    const metadata = serialize({
+        policy: diskPolicy(), created, verifiedAt, maxDepth, expandedDepth, failures, ...(consensus.size && {consensus})
+    });
     store.save({ids: [...failures.keys()], dependencies: [...dependencies], metadata, snapshots});
 }
 
 // Only called with authenticated bytes from this node's proof store. The
 // index is a lookup hint. Every restored alias must be in the signed group.
 export function diskCandidate(id, {key: diskKey, ids, metadata, snapshots}) {
-    const {policy, created, verifiedAt, maxDepth, expandedDepth, failures} = deserialize(metadata);
+    const {policy, created, verifiedAt, maxDepth, expandedDepth, failures, consensus = new Map()} = deserialize(metadata);
     const bytes = snapshots.reduce((sum, chunk) => sum + chunk.length, 0);
     if (policy !== diskPolicy() || !Number.isSafeInteger(created) || !Number.isSafeInteger(verifiedAt) ||
         !Number.isInteger(maxDepth) || !Number.isInteger(expandedDepth) || expandedDepth < 0 ||
         expandedDepth > maxDepth || maxDepth > config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX ||
         !(failures instanceof Map) || failures.size > MAX_VERDICTS || !ids.includes(id) ||
+        !(consensus instanceof Map) || [...consensus].some(([key, decision]) => !failures.has(key) || !consensusDecision(decision)) ||
         !snapshots.length || bytes > MAX_EVIDENCE_BYTES) {
         return;
     }
     const [snapshot, ...linkedSnapshots] = snapshots;
-    const group = {diskKey, extended: true, snapshot, linkedSnapshots, bytes, maxDepth, expandedDepth, funding: new Set()};
+    const group = {
+        diskKey, extended: true, snapshot, linkedSnapshots, bytes, maxDepth, expandedDepth, funding: new Set(),
+        consensus: new Map([...consensus].filter(([key]) => ids.includes(key)))
+    };
     const evidence = decode(group);
     const results = new Map();
     for (const key of ids) {
@@ -232,9 +320,10 @@ export default class ValidationResultCache {
 
     _evict() {
         // A steady stream of ordinary payments can fill the cache in
-        // seconds. Prefer to keep expensive proofs while they are useful.
+        // seconds. Prefer to keep expensive proofs while they are useful,
+        // and finalized consensus rejections longest of all.
         const now = Date.now();
-        let ordinary;
+        let ordinary, unconfirmed;
         for (const group of this.groups) {
             if (now < group.created || now - group.created >= group.lifetime) {
                 this._deleteGroup(group);
@@ -243,8 +332,11 @@ export default class ValidationResultCache {
             if (!ordinary && !group.extended) {
                 ordinary = group;
             }
+            if (!unconfirmed && !group.consensus?.size) {
+                unconfirmed = group;
+            }
         }
-        this._deleteGroup(ordinary || this.groups.values().next().value);
+        this._deleteGroup(ordinary || unconfirmed || this.groups.values().next().value);
     }
 
     invalidate(id) {
@@ -292,7 +384,17 @@ export default class ValidationResultCache {
 
     // Promotion is only allowed after every record and spender set matched
     // during one quiet ledger interval. Never overwrite newer live decisions.
-    promote(id, {group, evidence, results}, policy, canShare) {
+    promote(id, candidate, policy, canShare) {
+        return this._adopt(id, candidate, policy, canShare);
+    }
+
+    // A rebased decision has only its own record checked. It can never be
+    // shared as is: every consumer must compare the rest of the evidence.
+    reinstate(id, candidate, policy) {
+        return this._adopt(id, candidate, policy, () => false);
+    }
+
+    _adopt(id, {group, evidence, results}, policy, canShare) {
         for (const key of results.keys()) {
             if (this.get(key, true)) {
                 results.delete(key);
@@ -300,6 +402,11 @@ export default class ValidationResultCache {
         }
         if (!results.has(id)) {
             return;
+        }
+        for (const key of group.consensus?.keys() || []) {
+            if (!results.has(key)) {
+                group.consensus.delete(key);
+            }
         }
         this._makeRoom(group.bytes, results.size);
         Object.assign(group, {
@@ -311,7 +418,64 @@ export default class ValidationResultCache {
         return this.entries.get(id);
     }
 
-    save(job, result, store) {
+    // Detach a rejection before our own finalized verdict invalidates it.
+    // Ancestor verdicts move with it only from the payment's own walk. In
+    // a larger group the root, and possibly other verdicts, depend on it,
+    // so prefer the payment's own decision with its narrower evidence.
+    capture(id) {
+        const own = this.entries.get(id);
+        const entry = own && this.current(own.group) ? own : this.get(id);
+        if (!entry || !rejection(entry.result)) {
+            return;
+        }
+        const {group} = entry;
+        let evidence;
+        try {
+            evidence = this.comparison(this.restore(entry));
+        }
+        catch {
+            return;
+        }
+        const results = new Map();
+        for (const key of group.root === id ? group.ids : [id]) {
+            const found = (key === group.root ? this.entries : this.ancestors).get(key);
+            if (found?.group === group) {
+                results.set(key, _.cloneDeep(found.result));
+            }
+        }
+        const {policy, maxDepth, expandedDepth, consensus} = group;
+        return {evidence, results, policy, maxDepth, expandedDepth, consensus, sources: mergeSources([group, ...group.funding])};
+    }
+
+    // Record a successful comparison. A reinstated decision reaches the
+    // disk only after every referenced record and spender set matched.
+    verified(group, canShare, store) {
+        group.canShare = canShare;
+        if (!group.unverified) {
+            return;
+        }
+        group.unverified = false;
+        if (!store || !ntp.initialized || !this.groups.has(group)) {
+            return;
+        }
+        const results = new Map();
+        for (const key of group.ids) {
+            const found = (key === group.root ? this.entries : this.ancestors).get(key);
+            if (found?.group === group) {
+                results.set(key, found.result);
+            }
+        }
+        try {
+            persist(store, group, results);
+        }
+        catch {
+            // A failed encoding must leave the in-memory decision usable.
+        }
+    }
+
+    // confirmed(id, pair) names a finalized consensus decision that the
+    // stored payment still reflects. Only a proven rejection can carry it.
+    save(job, result, store, confirmed) {
         const {id, evidence, policy, canShare} = job;
         if (!cacheableEvidence(job)) {
             return;
@@ -366,12 +530,19 @@ export default class ValidationResultCache {
             }
             lifetime = Math.min(lifetime, proof.created + proof.lifetime - created);
         }
+        let consensus;
+        for (const [key, value] of results) {
+            const decision = rejection(value) && confirmed?.(key, evidence.transactions.get(key));
+            if (decision) {
+                (consensus ??= new Map()).set(key, decision);
+            }
+        }
         const group = {
             root: id, ids: new Set(results.keys()), dependencies: new Set(evidence.transactions.keys()),
             created, lifetime, funding, sources: fundingSources(evidence.transactions),
             maxDepth: evidence.maxDepth, expandedDepth: evidence.expandedDepth,
             records: evidence.transactions.size + (evidence.skippedRecords || 0),
-            verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data, bytes: data.length
+            verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data, bytes: data.length, consensus
         };
         this._insert(group, results);
         if (extended && store && ntp.initialized) {

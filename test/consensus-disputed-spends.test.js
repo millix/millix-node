@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import secp256k1 from 'secp256k1';
 import {isMysql} from './database';
-import {setup, setupTracked, validationTimings} from './consensus-fixture';
+import {failedFundingChildren, setup, setupTracked, useDiskProofs, validationTimings} from './consensus-fixture';
 import {openLedger} from './transaction-ledger';
 import {buildTransaction, escrowInput, newKey, walletAddress} from './helper';
 import cache from '../core/cache';
@@ -1604,18 +1604,6 @@ test('an expired or explicitly invalidated parent cannot supply a pending shortc
     assert.equal(timing.restarts, 1);
 });
 
-async function failedFundingChildren(t, cause) {
-    const fixture = await setupTracked(t);
-    const {funding, input, store, payment, refresh} = fixture;
-    const source = input(funding);
-    const winner = cause === 'transaction_double_spend' && await refresh([source, input(funding, 1)]);
-    const amount = (source.amount - config.TRANSACTION_FEE_PROXY) / 2;
-    const failed = await store([source], [amount, amount + (winner ? 0 : 1)]);
-    const first = await payment(failed);
-    const second = await refresh([input(failed, 1)]);
-    return {...fixture, failed, winner, first, second};
-}
-
 for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) {
     test(`two children reuse one ${cause} proof without renewing it`, {timeout: 30000}, async t => {
         const {consensus, funding, failed, first, second, request} = await failedFundingChildren(t, cause);
@@ -1790,25 +1778,6 @@ test('a change to the winning spend reopens every linked negative decision', {ti
     assert.ok((await request(parent)).valid);
     assert.ok((await request(loser)).valid);
 });
-
-// Keep the ledger, but replace the validator and its in-memory caches. Writes
-// in the callback happen while the proof database is completely closed.
-async function useDiskProofs(t, validator) {
-    const folder = await mkdtemp(path.join(os.tmpdir(), 'millix-proofs-'));
-    t.after(async () => {
-        await validator.stop();
-        await rm(folder, {recursive: true, force: true});
-    });
-    await validator._openValidationProofStore(folder);
-    return async whileStopped => {
-        await validator.stop();
-        await whileStopped?.();
-        validator = new WalletTransactionConsensus();
-        validator.clearState();
-        await validator._openValidationProofStore(folder);
-        return validator;
-    };
-}
 
 for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) {
     test(`disk proof for ${cause} preserves the failed ancestor across an unrelated write and restart`, {timeout: 30000}, async t => {

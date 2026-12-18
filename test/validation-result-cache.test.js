@@ -1,6 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import ValidationResultCache, {diskCandidate, sameValidationRecord, validationPolicy} from '../core/wallet/validation-result-cache';
+import {deserialize, serialize} from 'v8';
+import ValidationResultCache, {
+    consensusDecision, diskCandidate, rebasedRejection, recordsDecision, sameValidationRecord, validationPolicy
+} from '../core/wallet/validation-result-cache';
 import FundingProofCache from '../core/wallet/funding-proof-cache';
 import database from '../database/database';
 
@@ -215,4 +218,102 @@ test('evicting a shared snapshot retires every dependent decision without retain
     cache.save(job('other', 'y'.repeat(5 * 1024 * 1024)), {valid: true});
     assert.deepEqual([...cache.entries.keys()], ['other']);
     assert.equal(cache.bytes, cache.get('other').snapshot.length);
+});
+
+// A rejected payment proven together with one rejected and one valid ancestor.
+function rejectedWalk(id = 'payment') {
+    const walk = job(id, 'signed');
+    walk.evidence.transactions.get(id).stable = false;
+    Object.assign(walk.evidence, {
+        disputed: true, maxDepth: 2, expandedDepth: 1,
+        verdicts: new Map([['parent', {cause: 'transaction_invalid_amount', transaction_id_fail: 'parent'}], ['grandparent', null]])
+    });
+    for (const ancestor of ['parent', 'grandparent', 'winner']) {
+        walk.evidence.transactions.set(ancestor, {transaction: {transaction_id: ancestor}, stable: false, disputed: ancestor === 'winner'});
+    }
+    return walk;
+}
+
+test('a finalized verdict rebases only the decided payment\'s flags and stays unshared until verified', () => {
+    const cache = new ValidationResultCache();
+    const loss = {valid: false, cause: 'transaction_invalid_amount', transaction_id_fail: 'parent', transaction_id: 'payment', type: 'validation_response'};
+    cache.save(rejectedWalk(), loss);
+    // A later child walk also proved the payment, as one of its ancestors.
+    const child = job('child');
+    Object.assign(child.evidence, {disputed: true, maxDepth: 3, expandedDepth: 2, verdicts: new Map([['payment', loss]])});
+    child.evidence.transactions.set('payment', {transaction: {transaction_id: 'payment', payload: 'signed'}, stable: false});
+    cache.save(child, {...loss, transaction_id: 'child'});
+    assert.equal(cache.get('payment').group.root, 'child');
+    assert.deepEqual([...cache.capture('parent').results.keys()], ['parent'], 'the root depends on its ancestor');
+    const captured = cache.capture('payment');
+    assert.deepEqual([...captured.results.keys()], ['payment', 'parent', 'grandparent']);
+    const decision = {outcome: 'invalid', decided_at: Date.now()};
+    const after = {transaction: {transaction_id: 'payment', payload: 'signed'}, stable: true, disputed: true};
+    assert.equal(!rebasedRejection('payment', captured, {...after, disputed: false}, decision), true);
+    assert.equal(!rebasedRejection('payment', captured, {...after, transaction: {transaction_id: 'payment', payload: 'other'}}, decision), true);
+    assert.equal(!rebasedRejection('payment', captured, {...after, unreliable: true}, decision), true);
+
+    const candidate = rebasedRejection('payment', captured, after, decision);
+    cache.invalidate('payment');
+    assert.equal(cache.get('parent'), undefined);
+    const entry = cache.reinstate('payment', candidate, validationPolicy());
+    assert.equal(entry.group.canShare(), false);
+    assert.deepEqual(entry.result, loss);
+    assert.equal(cache.get('parent').group, entry.group);
+    const evidence = cache.restore(entry);
+    assert.ok(sameValidationRecord(evidence.transactions.get('payment'), after));
+    assert.equal(sameValidationRecord(evidence.transactions.get('payment'), {...after, stable: false, disputed: false}), false);
+    assert.ok(sameValidationRecord(evidence.transactions.get('winner'), {transaction: {transaction_id: 'winner'}, stable: false, disputed: true}));
+    assert.deepEqual([...entry.group.consensus], [['payment', decision]]);
+
+    const rows = [];
+    const store = {save: row => rows.push(row)};
+    cache.verified(entry.group, () => true, store);
+    cache.verified(entry.group, () => true, store);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].ids, ['payment', 'parent']);
+    assert.deepEqual([...diskCandidate('parent', {...rows[0], key: 1}).group.consensus], [['payment', decision]]);
+    // A newer proof took over the payment's alias. Its mark stays with it.
+    assert.deepEqual([...diskCandidate('parent', {...rows[0], key: 1, ids: ['parent']}).group.consensus], []);
+});
+
+test('only a well-formed decision for a stored verdict can mark a proof on disk', () => {
+    const cache = new ValidationResultCache();
+    const decision = {outcome: 'double_spend', decided_at: 1, transaction_input_double_spend: {output_transaction_id: 'source', output_position: 0, output_shard_id: 'shard'}};
+    const marks = [];
+    let row;
+    cache.save(rejectedWalk(), {valid: false, cause: 'transaction_double_spend', transaction_id_fail: 'payment', transaction_id: 'payment', type: 'validation_response'},
+        {save: data => row = data},
+        (id, pair) => (marks.push([id, !!pair]), id === 'grandparent' || decision));
+    assert.deepEqual(marks, [['payment', true], ['parent', true]], 'a valid ancestor is never marked');
+    const metadata = deserialize(row.metadata);
+    assert.deepEqual([...metadata.consensus.keys()], ['payment', 'parent']);
+    for (const consensus of [
+        new Map([['payment', {...decision, outcome: 'valid'}]]), new Map([['payment', {...decision, extra: true}]]),
+        new Map([['payment', {outcome: 'invalid', decided_at: 1, transaction_input_double_spend: decision.transaction_input_double_spend}]]),
+        new Map([['winner', decision]]), {payment: decision}
+    ]) {
+        assert.equal(diskCandidate('payment', {...row, key: 1, metadata: serialize({...metadata, consensus})}), undefined);
+    }
+    assert.ok(consensusDecision({outcome: 'invalid', decided_at: 1}));
+    const stored = (status, flag) => ({status, is_stable: 1, transaction_output_list: [{is_stable: 1, is_double_spend: flag}]});
+    assert.ok(recordsDecision(stored(3, 0), {outcome: 'invalid'}));
+    assert.ok(recordsDecision(stored(1, 1), decision));
+    assert.equal(recordsDecision(stored(3, 0), decision), false, 'a manual invalidation replaces a double-spend verdict');
+    assert.equal(recordsDecision({...stored(3, 0), is_stable: 0}, {outcome: 'invalid'}), false);
+    assert.equal(recordsDecision(null, {outcome: 'invalid'}), false);
+});
+
+test('under pressure the cache evicts unconfirmed disputes before a finalized consensus rejection', () => {
+    const cache = new ValidationResultCache();
+    const reject = (id, confirmed) => cache.save({...job(id), evidence: {...job(id).evidence, disputed: true}},
+        {valid: false, cause: 'transaction_invalid', transaction_id_fail: id}, undefined,
+        confirmed ? () => ({outcome: 'invalid', decided_at: 1}) : undefined);
+    reject('decided', true);
+    for (let i = 0; i < 256; i++) {
+        reject(String(i), false);
+    }
+    assert.ok(cache.get('decided'));
+    assert.equal(cache.get('0'), undefined);
+    assert.ok(cache.get('1'));
 });

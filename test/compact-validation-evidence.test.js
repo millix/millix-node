@@ -89,3 +89,18 @@ test('a large decision fits the eight MiB budget even with 30,000 additional riv
     assert.deepEqual(restored.probes[29999], probes[29999]);
     assert.deepEqual(restored.probes.at(-1), {...probes.at(-1), spenders: []});
 });
+
+test('a restored digest can be packed again without the record and keeps its exact bytes', () => {
+    const transactions = new Map(['payment', 'source'].map(id => [id, {transaction_id: id}]));
+    const probes = [{transactionID: 'payment', input: {output_transaction_id: 'source', output_position: 0}, spenders: []}];
+    const snapshot = compactSnapshot({transactions, probes}, describe);
+    const restored = restoreCompact(snapshot);
+    const rebased = new Map(restored.transactions);
+    rebased.set('payment', {digest: recordDigest({...describe({transaction_id: 'payment'}), disputed: true})});
+    const packed = restoreCompact(compactSnapshot({transactions: rebased, probes: restored.probes}, () => assert.fail('described a digest')));
+    assert.deepEqual(packed.transactions, rebased);
+    assert.deepEqual(packed.probes, restored.probes);
+    for (const digest of [Buffer.alloc(31), 'digest']) {
+        assert.throws(() => compactSnapshot({transactions: new Map([['payment', {digest}]]), probes: []}, describe), TypeError);
+    }
+});

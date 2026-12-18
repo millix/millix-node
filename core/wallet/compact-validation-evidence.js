@@ -53,11 +53,17 @@ export function compactSnapshot({transactions, probes, missing, unavailable, use
 
     // The first IDs are the demanded records in digest order. Additional
     // references from probes share the same dictionary without adding reads.
+    // A record restored from an earlier snapshot keeps its original digest.
     const digests = Buffer.alloc(transactions.size * DIGEST_BYTES);
     for (const [id, pair] of transactions) {
-        const record = describeRecord(pair);
-        requireEvidence(record.transaction.transaction_id === id);
-        recordDigest(record).copy(digests, index(id) * DIGEST_BYTES);
+        let digest = pair.digest;
+        if (!digest) {
+            const record = describeRecord(pair);
+            requireEvidence(record.transaction.transaction_id === id);
+            digest = recordDigest(record);
+        }
+        requireEvidence(Buffer.isBuffer(digest) && digest.length === DIGEST_BYTES);
+        digest.copy(digests, index(id) * DIGEST_BYTES);
     }
 
     // Each probe uses four words followed by its rival IDs. Positions are
