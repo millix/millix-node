@@ -19,7 +19,7 @@ export default class ValidationWork {
             reads: 0, sharedReads: 0, readBatches: 0, prefetchedAncestors: 0, pairedFundingReads: 0, reusedProofs: 0,
             lookups: 0, pairedLookups: 0, combinedFundingLookups: 0, inputs: 0, contestedInputs: 0,
             signatures: 0, sharedSignatures: 0, maxDepth: 0, rechecks: 0,
-            fundingHits: 0, fundingRechecks: 0, fundingInvalidations: 0
+            fundingHits: 0, fundingRechecks: 0, fundingInvalidations: 0, fundingShortcuts: 0, negativeFundingShortcuts: 0
         };
         this.signatureMs = 0;
     }

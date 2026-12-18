@@ -88,7 +88,7 @@ async function setup(t) {
         sockets.set(nodeID, ws);
         validator.processTransactionValidationRequest({transaction_id: transaction.transaction_id}, ws);
     });
-    return {main, funding, input, refresh, payment, markInvalid, request, consensus, update};
+    return {main, funding, input, store, refresh, payment, markInvalid, request, consensus, update};
 }
 
 // The in-memory SQLite fixture has no write revisions. Use the node's pool
@@ -1518,4 +1518,371 @@ test('reset cancels a detached disputed walk without publishing a result or rele
     next.release();
     assert.equal((await replacement).cause, 'transaction_double_spend');
     assert.equal(consensus._validationJobs.size, 0);
+});
+
+for (const scenario of ['on a quiet ledger', 'after an unrelated write', 'after storing a new child']) {
+    test(`a verified parent stops recursion into its funding history ${scenario}`, {timeout: 30000}, async t => {
+        const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+        const ancestor = await payment();
+        const parent = await payment(ancestor);
+        const existingChild = scenario === 'after storing a new child' ? null : await payment(parent);
+        assert.ok((await request(parent)).valid);
+        if (scenario === 'after an unrelated write') {
+            // The common source changes its bookkeeping for the other output.
+            await refresh([input(funding, 1)]);
+        }
+
+        const child = existingChild ?? await payment(parent);
+        const spend = t.mock.method(consensus, '_validateSpend');
+        assert.ok((await request(child)).valid);
+        const visited = spend.mock.calls.map(call => call.arguments[0]);
+        assert.equal(visited[0], child.transaction_id);
+        assert.ok(!visited.includes(ancestor.transaction_id));
+        assert.ok(!visited.includes(funding.transaction_id));
+    });
+}
+
+test('a disputed input at a cached funding boundary forces a fresh walk', {timeout: 30000}, async t => {
+    const {consensus, funding, payment, request, update} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    assert.ok((await request(parent)).valid);
+    const child = await payment(parent);
+
+    // The existing signature is intact. The stable source must now prove
+    // its own input, which lies outside the fixture's recorded history.
+    await update('UPDATE transaction_input SET is_double_spend = 1 WHERE transaction_id = ?', funding.transaction_id);
+    const spend = t.mock.method(consensus, '_validateSpend');
+    const reply = await request(child);
+    assert.equal(reply.cause, 'peer_error');
+    assert.equal(reply.transaction_id_fail, funding.transaction_input_list[0].output_transaction_id);
+    assert.ok(spend.mock.calls.some(call => call.arguments[0] === funding.transaction_id));
+});
+
+test('a child that stopped at a verified parent preserves the full depth for its own child', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const ancestor = await refresh([input(funding), input(funding, 1)]);
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    const grandchild = await payment(child);
+    const limit = config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX;
+    t.after(() => config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = limit);
+    config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = 3;
+
+    assert.ok((await request(parent)).valid);
+    const spend = t.mock.method(consensus, '_validateSpend');
+    assert.ok((await request(child)).valid);
+    assert.ok(!spend.mock.calls.some(call => call.arguments[0] === ancestor.transaction_id));
+    const reply = await request(grandchild);
+    assert.equal(reply.cause, 'transaction_validation_max_depth');
+    assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
+});
+
+test('a later sibling exposes a stable overspend behind a funding shortcut', {timeout: 30000}, async t => {
+    const {overspend, winner, payment, input, refresh, request} = await stableOverspendWithWinner(t);
+    const parent = await payment(overspend);
+    // Hide the rival one level below the sibling so the first branch can
+    // take its shortcut before the shared input comes into view.
+    const sibling = await payment(winner);
+    const child = await refresh([input(parent), input(sibling)]);
+    assert.ok((await request(parent)).valid);
+
+    const log = t.mock.method(console, 'log', () => {});
+    const reply = await request(child);
+    assert.equal(reply.cause, 'transaction_invalid_amount');
+    assert.equal(reply.transaction_id_fail, overspend.transaction_id);
+    const [timing] = validationTimings(log);
+    assert.equal(timing.fundingShortcuts, 1);
+    assert.equal(timing.restarts, 1);
+});
+
+test('a late peer rechecks a funding shortcut after a deeper competing spend arrives', {timeout: 30000}, async t => {
+    const {consensus, payment, request, funding, input, refresh} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const child = await payment(parent);
+    assert.ok((await request(parent)).valid);
+
+    const log = t.mock.method(console, 'log', () => {});
+    const {snapshot, release} = holdRead(t, consensus, '_validateTransaction');
+    const first = request(child, 'first');
+    await snapshot;
+    await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+    const second = request(child, 'second');
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assert.deepEqual(a, b);
+    assert.equal(a.cause, 'transaction_double_spend');
+    assert.equal(a.transaction_id_fail, ancestor.transaction_id);
+    const [timing] = validationTimings(log);
+    assert.equal(timing.requesters, 2);
+    assert.equal(timing.fundingShortcuts, 1);
+    assert.equal(timing.restarts, 1);
+});
+
+test('a winning disputed parent funds a child only while its rival remains verifiable', {timeout: 30000}, async t => {
+    const {payment, request, update} = await setupTracked(t);
+    const winner = await payment();
+    const rival = await payment();
+    const child = await payment(winner);
+    assert.ok((await request(winner)).valid);
+    const log = t.mock.method(console, 'log', () => {});
+    assert.ok((await request(child)).valid);
+    assert.equal(validationTimings(log)[0].fundingShortcuts, 1);
+
+    await update("UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?", rival.transaction_id);
+    const reply = await request(child);
+    await wallet._transactionIntegrityRecoveries.get(rival.transaction_id);
+    assert.equal(reply.cause, 'peer_error');
+    assert.equal(reply.transaction_id_fail, rival.transaction_id);
+    assert.equal(validationTimings(log).at(-1).fundingShortcuts, 0);
+});
+
+test('a write after a funding shortcut reopens the skipped branch without a late peer', {timeout: 30000}, async t => {
+    const {consensus, main, funding, input, refresh, payment, request} = await setupTracked(t);
+    const ancestor = await payment();
+    const parent = await payment(ancestor);
+    const right = await refresh([input(funding, 1)]);
+    const sibling = await payment(right);
+    await main.setTransactionAsStable(sibling.transaction_id);
+    await main.setOutputAsStable(sibling.transaction_id);
+    const child = await refresh([input(parent), input(sibling)]);
+    assert.ok((await request(parent)).valid);
+
+    let inserted = false;
+    const validate = consensus._validateSpend.bind(consensus);
+    t.mock.method(consensus, '_validateSpend', async (id, context, ...args) => {
+        if (!inserted && id === sibling.transaction_id && context.work.counts.fundingShortcuts === 1) {
+            await refresh([input(funding)], 0, ancestor.transaction_date - 1);
+            inserted = true;
+        }
+        return validate(id, context, ...args);
+    });
+    const reply = await request(child);
+    assert.ok(inserted);
+    assert.equal(reply.cause, 'transaction_double_spend');
+    assert.equal(reply.transaction_id_fail, ancestor.transaction_id);
+});
+
+test('a different payment can stop at an independently proven shared ancestor', {timeout: 30000}, async t => {
+    const {consensus, funding, input, store, refresh, payment, request} = await setupTracked(t);
+    const source = await refresh([input(funding), input(funding, 1)]);
+    const shared = await store([input(source)], [3000, 3000]);
+    const one = await payment(shared);
+    const two = await refresh([input(shared, 1)]);
+    assert.ok((await request(one)).valid);
+    assert.equal(consensus._validationResults.get(shared.transaction_id), undefined);
+
+    const visit = t.mock.method(consensus, '_validateSpend');
+    const log = t.mock.method(console, 'log', () => {});
+    assert.ok((await request(two)).valid);
+    assert.equal(validationTimings(log)[0].fundingShortcuts, 1);
+    assert.deepEqual(visit.mock.calls.map(call => call.arguments[0]), [two.transaction_id, shared.transaction_id]);
+    consensus.invalidateValidationResult(source.transaction_id);
+    assert.equal(consensus._validationResults.get(two.transaction_id), undefined);
+    assert.equal(consensus._validationResults.get(one.transaction_id), undefined);
+});
+
+test('an expired or explicitly invalidated parent cannot supply a pending shortcut', {timeout: 30000}, async t => {
+    const {consensus, payment, request} = await setupTracked(t);
+    const parent = await payment();
+    const child = await payment(parent);
+    assert.ok((await request(parent)).valid);
+    const log = t.mock.method(console, 'log', () => {});
+    const {snapshot, release} = holdRead(t, consensus, '_validateTransaction');
+    const pending = request(child);
+    await snapshot;
+    consensus.invalidateValidationResult(parent.transaction_id);
+    release();
+    assert.ok((await pending).valid);
+    const [timing] = validationTimings(log);
+    assert.equal(timing.fundingShortcuts, 1);
+    assert.equal(timing.restarts, 1);
+});
+
+async function failedFundingChildren(t, cause) {
+    const fixture = await setupTracked(t);
+    const {funding, input, store, payment, refresh} = fixture;
+    const source = input(funding);
+    const winner = cause === 'transaction_double_spend' && await refresh([source, input(funding, 1)]);
+    const amount = (source.amount - config.TRANSACTION_FEE_PROXY) / 2;
+    const failed = await store([source], [amount, amount + (winner ? 0 : 1)]);
+    const first = await payment(failed);
+    const second = await refresh([input(failed, 1)]);
+    return {...fixture, failed, winner, first, second};
+}
+
+for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) {
+    test(`two children reuse one ${cause} proof without renewing it`, {timeout: 30000}, async t => {
+        const {consensus, funding, failed, first, second, request} = await failedFundingChildren(t, cause);
+        const start = Date.now();
+        let time = start;
+        t.mock.method(Date, 'now', () => time);
+        const log = t.mock.method(console, 'log', () => {});
+        const expand = t.mock.method(consensus, '_validateSpendInputs');
+        const expansions = () => expand.mock.calls.filter(call => call.arguments[0].transaction.transaction_id === failed.transaction_id).length;
+        const loss = await request(first);
+        assert.equal(loss.valid, false);
+        assert.equal(loss.cause, cause);
+        assert.equal(loss.transaction_id_fail, failed.transaction_id);
+        assert.deepEqual(loss.transaction_input_double_spend, cause === 'transaction_double_spend' ? {
+            output_transaction_id: funding.transaction_id, output_position: 0, output_shard_id: funding.shard_id
+        } : undefined);
+        const original = consensus._validationResults.get(failed.transaction_id);
+        assert.equal(original.group.created, start);
+
+        time += 3600000;
+        assert.deepEqual(await request(second), {...loss, transaction_id: second.transaction_id});
+        assert.equal(validationTimings(log).at(-1).negativeFundingShortcuts, 1);
+        assert.equal(consensus._validationResults.get(failed.transaction_id), original);
+        assert.equal(original.group.created, start);
+        time = start + 2 * 3600000 - 1;
+        assert.deepEqual(await request(failed), {...loss, transaction_id: failed.transaction_id});
+        assert.equal(expansions(), 1);
+        time++;
+        assert.equal(consensus._validationResults.get(failed.transaction_id), undefined);
+        assert.equal(consensus._validationResults.get(second.transaction_id), undefined);
+        assert.equal((await request(failed)).cause, cause);
+        assert.equal(expansions(), 2);
+    });
+}
+
+test('an unrelated spend preserves a cached negative funding proof', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, failed, first, second, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const loss = await request(first);
+    assert.equal(loss.cause, 'transaction_invalid_amount');
+    const original = consensus._validationResults.get(failed.transaction_id);
+    await refresh([input(funding, 1)]);
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(second), {...loss, transaction_id: second.transaction_id});
+    assert.equal(validationTimings(log)[0].negativeFundingShortcuts, 1);
+    assert.equal(consensus._validationResults.get(failed.transaction_id), original);
+});
+
+for (const during of [false, true]) {
+    test(`a rival loses its other input ${during ? 'during a negative funding shortcut without a late peer' : 'before a second child requests validation'}`, {timeout: 30000}, async t => {
+        const {consensus, funding, input, refresh, winner, failed, first, second, request} = await failedFundingChildren(t, 'transaction_double_spend');
+        assert.equal((await request(first)).cause, 'transaction_double_spend');
+        const log = t.mock.method(console, 'log', () => {});
+        const gate = during && holdRead(t, consensus, '_validateTransaction');
+        const pending = during && request(second);
+        if (during) {
+            await gate.snapshot;
+        }
+        // The earlier winner needs both outputs. Losing the second frees
+        // the first for the previously rejected parent and both children.
+        await refresh([input(funding, 1)], 0, winner.transaction_date - 1);
+        if (during) {
+            gate.release();
+        }
+        assert.ok((await (pending || request(second))).valid);
+        const [timing] = validationTimings(log);
+        assert.equal(timing.negativeFundingShortcuts, during ? 1 : 0);
+        assert.equal(timing.restarts, during ? 1 : 0);
+        assert.ok((await request(failed)).valid);
+        assert.ok((await request(first)).valid);
+    });
+}
+
+test('a proven invalid input address preserves the original message across descendants', {timeout: 30000}, async t => {
+    const {consensus, funding, input, store, payment, request} = await setupTracked(t);
+    const wrong = {...input(funding), address_key_identifier: walletAddress(newKey()).address_key_identifier};
+    const failed = await store([wrong], [wrong.amount - config.TRANSACTION_FEE_PROXY]);
+    const parent = await payment(failed);
+    const target = await payment(parent);
+    const loss = await request(failed);
+    assert.equal(loss.cause, 'transaction_invalid');
+    assert.equal(loss.message, 'invalid input address');
+    const original = consensus._validationResults.get(failed.transaction_id);
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(target), {...loss, transaction_id: target.transaction_id});
+    assert.equal(validationTimings(log)[0].negativeFundingShortcuts, 1);
+    assert.deepEqual(await request(parent), {...loss, transaction_id: parent.transaction_id});
+    consensus.invalidateValidationResult(target.transaction_id);
+    assert.equal(consensus._validationResults.get(failed.transaction_id), original);
+    assert.deepEqual(await request(failed), loss);
+});
+
+test('a stored invalid flag still requires a proven rejection and a current snapshot', {timeout: 30000}, async t => {
+    const {consensus, first, second, failed, request, markInvalid} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    await markInvalid(failed);
+    const log = t.mock.method(console, 'log', () => {});
+    const loss = await request(first);
+    assert.equal(loss.cause, 'transaction_invalid_amount');
+    assert.deepEqual(await request(second), {...loss, transaction_id: second.transaction_id});
+    assert.deepEqual(validationTimings(log).map(row => row.negativeFundingShortcuts), [0, 1]);
+    consensus.invalidateValidationResult(failed.transaction_id);
+    assert.equal(consensus._validationResults.get(second.transaction_id), undefined);
+    assert.deepEqual(await request(second), {...loss, transaction_id: second.transaction_id});
+    assert.equal(validationTimings(log).at(-1).negativeFundingShortcuts, 0);
+});
+
+test('a cached rejection cannot skip a funding depth limit', {timeout: 30000}, async t => {
+    const {failed, first, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const limit = config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX;
+    config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = 1;
+    t.after(() => config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX = limit);
+    assert.equal((await request(failed)).cause, 'transaction_invalid_amount');
+    const log = t.mock.method(console, 'log', () => {});
+    const reply = await request(first);
+    assert.equal(reply.cause, 'transaction_validation_max_depth');
+    assert.equal(reply.transaction_id_fail, failed.transaction_id);
+    assert.equal(validationTimings(log)[0].negativeFundingShortcuts, 0);
+});
+
+test('a rejected proof comparison retains its slot when the peer times out', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, failed, first, second, request} = await failedFundingChildren(t, 'transaction_invalid_amount');
+    const loss = await request(first);
+    await refresh([input(funding, 1)]);
+    const jobs = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    const gate = holdRead(t, consensus, '_checkFundingResult');
+    const pending = request(second);
+    await gate.snapshot;
+    consensus._transactionValidationState.peer.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await pending).cause, 'consensus_timeout');
+    assert.ok(consensus._validationJobs.has(second.transaction_id));
+    gate.release();
+    await jobs.mock.calls[0].result;
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.deepEqual(await request(second), {...loss, transaction_id: second.transaction_id});
+    assert.equal(jobs.mock.callCount(), 1);
+    assert.equal(consensus._validationResults.get(failed.transaction_id).result.cause, 'transaction_invalid_amount');
+});
+
+test('a proven payload rejection stops a new child without rechecking the invalid signer', {timeout: 30000}, async t => {
+    const {consensus, funding, input, store, payment, request} = await setupTracked(t);
+    const wrongOwner = {...input(funding), ...walletAddress(newKey())};
+    const failed = await store([wrongOwner], [wrongOwner.amount - config.TRANSACTION_FEE_PROXY]);
+    const child = await payment(failed);
+    const loss = await request(failed);
+    assert.equal(loss.cause, 'transaction_invalid');
+    assert.equal(loss.message, 'transaction_object_invalid');
+    const verify = t.mock.method(consensus, '_verifyTransactionPayload');
+    const log = t.mock.method(console, 'log', () => {});
+    assert.deepEqual(await request(child), {...loss, transaction_id: child.transaction_id});
+    assert.equal(validationTimings(log)[0].negativeFundingShortcuts, 1);
+    assert.deepEqual(verify.mock.calls.map(call => call.arguments[0].transaction_id), [child.transaction_id]);
+});
+
+test('a change to the winning spend reopens every linked negative decision', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
+    const winner = await refresh([input(funding), input(funding, 1)]);
+    const loser = await payment();
+    const parent = await payment(loser);
+    const child = await payment(parent);
+    const loss = await request(loser);
+    assert.equal(loss.cause, 'transaction_double_spend');
+    const original = consensus._validationResults.get(loser.transaction_id);
+    const log = t.mock.method(console, 'log', () => {});
+    for (const transaction of [parent, child]) {
+        assert.deepEqual(await request(transaction), {...loss, transaction_id: transaction.transaction_id});
+        assert.equal(validationTimings(log).at(-1).negativeFundingShortcuts, 1);
+    }
+    assert.equal(consensus._validationResults.get(loser.transaction_id), original);
+    await refresh([input(funding, 1)], 0, winner.transaction_date - 1);
+    assert.ok((await request(child)).valid);
+    assert.equal(validationTimings(log).at(-1).resultCache, 'invalidated');
+    assert.ok((await request(parent)).valid);
+    assert.ok((await request(loser)).valid);
 });

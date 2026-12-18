@@ -143,3 +143,42 @@ test('superseding an ancestor verdict preserves separate snapshots and their acc
     assert.equal(cache.entries.size, 0);
     assert.equal(cache.bytes, 0);
 });
+
+test('linked proofs share the byte budget, carry deep probes and expire with the earliest decision', t => {
+    const cache = new ValidationResultCache();
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    const parent = job('parent', 'large'.repeat(10000));
+    parent.evidence.probes.push({transactionID: 'parent', input: {output_transaction_id: 'source', output_position: 0}});
+    cache.save(parent, {valid: true});
+    const bytes = cache.bytes;
+    time += 80000;
+    const child = job('child');
+    child.evidence.disputed = true;
+    child.evidence.funding = new Set([cache.get('parent').group]);
+    cache.save(child, {valid: true});
+    const entry = cache.get('child');
+    assert.equal(cache.bytes, bytes + entry.snapshot.length);
+    assert.ok(entry.snapshot.length < bytes);
+    const comparison = cache.comparison(cache.restore(entry));
+    assert.deepEqual([...comparison.transactions.keys()], ['child', 'parent']);
+    assert.deepEqual(comparison.probes, parent.evidence.probes);
+    time += 10000;
+    assert.equal(cache.get('child'), undefined);
+    assert.equal(cache.get('parent'), undefined);
+    assert.equal(cache.bytes, 0);
+});
+
+test('evicting a shared snapshot retires every dependent decision without retaining the evicted bytes', () => {
+    const cache = new ValidationResultCache();
+    cache.save(job('base', 'x'.repeat(5 * 1024 * 1024)), {valid: true});
+    const child = job('child');
+    child.evidence.funding = new Set([cache.get('base').group]);
+    cache.save(child, {valid: true});
+    const grandchild = job('grandchild');
+    grandchild.evidence.funding = new Set([cache.get('child').group, ...child.evidence.funding]);
+    cache.save(grandchild, {valid: true});
+    cache.save(job('other', 'y'.repeat(5 * 1024 * 1024)), {valid: true});
+    assert.deepEqual([...cache.entries.keys()], ['other']);
+    assert.equal(cache.bytes, cache.get('other').snapshot.length);
+});

@@ -40,6 +40,33 @@ function describeRecord(pair) {
     return {transaction: pair.transaction, stable: stableFunding(pair), disputed: disputed(pair)};
 }
 
+// Include signed inputs even at stable leaves, where the walk didn't need
+// a database probe. A competing branch can force those leaves to expand.
+function fundingSources(transactions) {
+    const sources = new Map();
+    for (const {transaction} of transactions.values()) {
+        for (const input of transaction.transaction_input_list || []) {
+            const id = input.output_transaction_id;
+            // Track one position per source. For a multi-output spend,
+            // conservatively treat any other use of this source as overlap.
+            if (!sources.has(id)) {
+                sources.set(id, input.output_position);
+            }
+            else if (sources.get(id) !== input.output_position) {
+                sources.set(id, null);
+            }
+            if (sources.size > MAX_VERDICTS) {
+                return;
+            }
+        }
+    }
+    return sources;
+}
+
+function decode(group) {
+    return group.extended ? restoreCompact(group.snapshot) : deserialize(group.snapshot);
+}
+
 // Ignore local bookkeeping such as spent_date. Only the signed body and
 // the flags that determine whether we need proof can affect the walk.
 export function sameValidationRecord(before, after) {
@@ -86,6 +113,13 @@ export default class ValidationResultCache {
                     this.ancestors.delete(key);
                 }
             }
+            // Each child holds the complete set of referenced snapshots.
+            // Removing a proof must release its bytes and all dependent votes.
+            for (const other of this.groups) {
+                if (other.funding.has(group)) {
+                    this._deleteGroup(other);
+                }
+            }
         }
     }
 
@@ -114,16 +148,21 @@ export default class ValidationResultCache {
         }
     }
 
-    get(id) {
+    current(group, policy = validationPolicy()) {
+        const age = Date.now() - group.created;
+        return this.groups.has(group) && age >= 0 && age < group.lifetime &&
+               ntp.now().getTime() >= group.verifiedAt && group.policy === policy;
+    }
+
+    get(id, forFunding = false) {
         const entry = this.ancestors.get(id) || this.entries.get(id);
-        if (!entry) {
+        if (!entry || (entry.fundingOnly && !forFunding)) {
             return;
         }
         const {group} = entry;
-        const age = Date.now() - group.created;
-        if (age < 0 || age >= group.lifetime || ntp.now().getTime() < group.verifiedAt || group.policy !== validationPolicy()) {
+        if (!this.current(group)) {
             this._deleteGroup(group);
-            return this.get(id);
+            return this.get(id, forFunding);
         }
         return entry;
     }
@@ -134,6 +173,7 @@ export default class ValidationResultCache {
             return;
         }
         const extended = !!evidence.disputed || result.valid === false;
+        const funding = new Set(evidence.funding);
         let data;
         try {
             data = extended ? compactSnapshot(evidence, describeRecord) : snapshot(evidence);
@@ -144,12 +184,16 @@ export default class ValidationResultCache {
         if (data.length > MAX_EVIDENCE_BYTES) {
             return;
         }
-        // Direct requests for independently proven ancestors share one
-        // snapshot, expiry and revision. Never duplicate a whole subchain.
+        // Independently proven ancestors share one snapshot and expiry.
+        // Ordinary proofs are indexed for funding use only. Preserve
+        // narrower direct decisions and existing disputed verdicts.
         const results = new Map([[id, _.cloneDeep(result)]]);
-        if (extended && evidence.verdicts) {
+        if (evidence.verdicts) {
             for (const [ancestor, failure] of evidence.verdicts) {
                 if (ancestor === id || !evidence.transactions.has(ancestor)) {
+                    continue;
+                }
+                if (!extended && (failure || this.entries.has(ancestor) || this.ancestors.has(ancestor))) {
                     continue;
                 }
                 results.set(ancestor, {
@@ -171,22 +215,57 @@ export default class ValidationResultCache {
                this.bytes + data.length > MAX_EVIDENCE_BYTES) {
             this._evict();
         }
+        // Link immutable snapshots instead of copying a potentially large
+        // funding chain into every child. Never extend the inherited expiry.
+        const created = extended ? Date.now() : evidence.oldestProof ?? Date.now();
+        let lifetime = extended ? DISPUTE_LIFETIME_MS : LIFETIME_MS;
+        for (const proof of funding) {
+            if (!this.current(proof, policy)) {
+                return;
+            }
+            lifetime = Math.min(lifetime, proof.created + proof.lifetime - created);
+        }
         this.bytes += data.length;
         const group = {
             root: id, ids: new Set(results.keys()), dependencies: new Set(evidence.transactions.keys()),
-            created: extended ? Date.now() : evidence.oldestProof ?? Date.now(),
-            lifetime: extended ? DISPUTE_LIFETIME_MS : LIFETIME_MS,
+            created, lifetime, funding, sources: fundingSources(evidence.transactions),
+            maxDepth: evidence.maxDepth, expandedDepth: evidence.expandedDepth,
+            records: evidence.transactions.size + (evidence.skippedRecords || 0),
             verifiedAt: ntp.now().getTime(), policy, canShare, extended, snapshot: data
         };
         this.groups.add(group);
         for (const [key, reply] of results) {
             const index = key === id ? this.entries : this.ancestors;
-            index.set(key, {group, result: reply, snapshot: data});
+            index.set(key, {group, result: reply, snapshot: data, fundingOnly: key !== id && !extended});
         }
         return results.size;
     }
 
     restore(entry) {
-        return entry.group.extended ? restoreCompact(entry.snapshot) : deserialize(entry.snapshot);
+        const evidence = decode(entry.group);
+        evidence.funding = entry.group.funding;
+        return evidence;
+    }
+
+    // Expand shared evidence only for a comparison after a write. The
+    // freshly checked boundary record already belongs to the child.
+    comparison(evidence) {
+        if (!evidence.funding?.size) {
+            return evidence;
+        }
+        const transactions = new Map(evidence.transactions);
+        const probes = evidence.probes.slice();
+        for (const group of evidence.funding) {
+            const proof = decode(group);
+            for (const [id, record] of proof.transactions) {
+                if (!transactions.has(id)) {
+                    transactions.set(id, record);
+                }
+            }
+            for (const probe of proof.probes) {
+                probes.push(probe);
+            }
+        }
+        return {...evidence, transactions, probes};
     }
 }
