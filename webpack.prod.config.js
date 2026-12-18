@@ -1,6 +1,18 @@
 const path       = require('path');
 const webpack    = require('webpack');
 const CopyPlugin = require('copy-webpack-plugin');
+const {createRequire} = require('module');
+
+// Resolve the same platform-specific addon as the source installation.
+// Keep it separate from SQLite and other packages using node-gyp-build.
+let verificationAddon;
+try {
+    const manifest = require.resolve('secp256k1-verify/package.json');
+    verificationAddon = createRequire(manifest)('node-gyp-build').path(path.dirname(manifest));
+}
+catch {
+    // The verifier is optional in both builds.
+}
 
 // the version that is built: 'sqlite', the normal version (npm run dist, in
 // ./dist), or 'mysql', the enterprise version (npm run dist:enterprise, in
@@ -23,6 +35,7 @@ module.exports = {
     watch  : false,
     resolve: {
         alias: {
+            ...(verificationAddon ? {'secp256k1-verify/bindings$': path.join(__dirname, 'core/crypto/validation-bindings.cjs')} : {}),
             [path.join(__dirname, 'node_modules/sqlite3/lib/sqlite3-binding.js')]: path.join(__dirname, 'database/sqlite3/sqlite3-binding.js')
         }
     },
@@ -62,6 +75,7 @@ module.exports = {
         new webpack.DefinePlugin({__MILLIX_DATABASE_ENGINE__: JSON.stringify(databaseEngine)}),
         new CopyPlugin({
             patterns: [
+                ...(verificationAddon ? [{from: verificationAddon, to: 'build/validation-secp256k1.node'}] : []),
                 {
                     from: 'node_modules/sqlite3/build/**/node_sqlite3.node',
                     to  : 'build/node_sqlite3.node'

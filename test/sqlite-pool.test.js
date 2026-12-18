@@ -28,6 +28,35 @@ async function openPool(t, size) {
 const rows = 'SELECT value FROM entries ORDER BY rowid';
 const insert = value => ({sql: 'INSERT INTO entries VALUES (?)', parameters: [value]});
 
+test('SQLite invalidates the revision for queued writes, failures and attachment barriers', async t => {
+    const {pool, all, allBackground, get, exec} = await openPool(t, 1);
+    const initial = pool.writeRevision;
+    assert.ok(initial != null);
+    const read = all(rows);
+    assert.equal(pool.writeRevision, initial);
+    await Promise.all([read, allBackground(rows), get('WITH x AS (SELECT 1) SELECT * FROM x')]);
+    assert.equal(pool.writeRevision, initial);
+
+    const busy = all(rows);
+    const write = pool.runTransaction([insert(1)]);
+    const next = get('INSERT INTO entries VALUES (2) RETURNING value');
+    assert.equal(pool.writeRevision, null);
+    await busy;
+    await write;
+    assert.equal(pool.writeRevision, null);
+    assert.deepEqual(await next, {value: 2});
+    const written = pool.writeRevision;
+    assert.ok(written != null && written !== initial);
+
+    await assert.rejects(pool.runTransaction([insert(2)]), /UNIQUE/);
+    const failed = pool.writeRevision;
+    assert.ok(failed != null && failed !== written);
+    const attach = exec("ATTACH DATABASE ':memory:' AS shard_zero");
+    assert.equal(pool.writeRevision, null);
+    await attach;
+    assert.ok(pool.writeRevision != null && pool.writeRevision !== failed);
+});
+
 test('a worker rolls back all statements if a required ledger update was skipped', async t => {
     const {pool, all} = await openPool(t, 3);
     await assert.rejects(pool.runTransaction([

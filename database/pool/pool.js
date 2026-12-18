@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import {performance} from 'perf_hooks';
 import {describeOperation} from './sqlite-operation';
+import WriteRevision from '../write-revision';
 
 const WRITE_WAIT_WARN_MS = 250;
 const SLOW_OPERATION_MS = 1000;
@@ -34,6 +35,11 @@ export class Pool {
         this.lastQueueLog   = -Infinity;
         this.lastSlowLog    = {writer: -Infinity, reader: -Infinity};
         this.jobNumber      = 0;
+        this._writes        = new WriteRevision();
+    }
+
+    get writeRevision() {
+        return this._writes.current;
     }
 
     initialize() {
@@ -138,10 +144,11 @@ export class Pool {
     }
 
     _addJob(type, data) {
-        return new Promise((resolve, reject) => {
+        const read = isRead(type, data.sql);
+        const enqueue = () => new Promise((resolve, reject) => {
             const job = {
                 resolve, reject, message: {type, data}, id: ++this.jobNumber,
-                read: isRead(type, data.sql), queuedAt: performance.now()
+                read, queuedAt: performance.now()
             };
             if (job.read) {
                 job.background = data.background;
@@ -159,6 +166,7 @@ export class Pool {
             }
             this.drainQueue();
         });
+        return read ? enqueue() : this._writes.track(enqueue);
     }
 
     drainQueue() {

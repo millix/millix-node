@@ -32,7 +32,7 @@ class Cache {
         }
     }
 
-    setCacheItem(store, key, value, cacheTime = 30000) {
+    setCacheItem(store, key, value, cacheTime = 30000, isCurrent) {
         if (!this.cache[store]) {
             this.cache[store] = {};
         }
@@ -41,6 +41,9 @@ class Cache {
             value,
             purge_time: Date.now() + cacheTime
         };
+        if (isCurrent) {
+            this.cache[store][key].isCurrent = isCurrent;
+        }
     }
 
     getCachedIfPresent(store, key, getter, cacheTime = 30000, onUpdate = null) {
@@ -57,8 +60,14 @@ class Cache {
     }
 
     getCacheItem(store, key) {
-        if (this.cache[store] && this.cache[store][key]) {
-            return this.cache[store][key].value;
+        const entry = this.cache[store]?.[key];
+        if (entry) {
+            // Guarded entries can expire before the next periodic purge.
+            if (entry.isCurrent && (Date.now() >= entry.purge_time || !entry.isCurrent())) {
+                this.removeCacheItem(store, key);
+                return null;
+            }
+            return entry.value;
         }
         return null;
     }

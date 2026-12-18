@@ -1,12 +1,20 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp, rm} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {promisify} from 'node:util';
+import secp256k1 from 'secp256k1';
+import {isMysql} from './database';
+import {Pool} from '../database/pool/pool';
 import {openLedger} from './transaction-ledger';
 import {buildTransaction, escrowInput, newKey, now, VERSION, walletAddress} from './helper';
 import cache from '../core/cache';
 import config from '../core/config/config';
 import console from '../core/console';
+import ntp from '../core/ntp';
 import objectHash from '../core/crypto/object-hash';
-import signature from '../core/crypto/signature';
+import signature, {validationVerifier} from '../core/crypto/signature';
 import ValidationWork from '../core/wallet/validation-work';
 import wallet from '../core/wallet/wallet';
 import walletUtils from '../core/wallet/wallet-utils';
@@ -75,35 +83,100 @@ async function setup(t) {
             socket.resolve(message);
         }
     });
-    const request = (transaction, nodeID = 'peer', validator = consensus) => new Promise(resolve => {
-        const ws = {nodeID, connectionID: nodeID, features: {version: config.NODE_MILLIX_VERSION}, resolve};
+    const request = (transaction, nodeID = 'peer', validator = consensus, version = config.NODE_MILLIX_VERSION) => new Promise(resolve => {
+        const ws = {nodeID, connectionID: nodeID, features: {version}, resolve};
         sockets.set(nodeID, ws);
         validator.processTransactionValidationRequest({transaction_id: transaction.transaction_id}, ws);
     });
     return {main, funding, input, refresh, payment, markInvalid, request, consensus, update};
 }
 
-test('only concurrent requests on one validator share reads and signature checks', {timeout: 30000}, async t => {
-    const {main, funding, input, refresh, request} = await setup(t);
+// The in-memory SQLite fixture has no write revisions. Use the node's pool
+// and worker boundary for the tests that require a known quiet interval.
+async function setupTracked(t) {
+    const fixture = await setup(t);
+    if (isMysql) {
+        return fixture;
+    }
+    const {main} = fixture;
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'millix-validation-'));
+    const pool = new Pool(dir, 'root.sqlite', null, 2);
+    t.after(async () => {
+        await promisify(pool.close).call(pool);
+        await rm(dir, {recursive: true, force: true});
+    });
+    await promisify(main.database.run).call(main.database, 'VACUUM INTO ?', [path.join(dir, 'root.sqlite')]);
+    pool.shardID = main.database.shardID;
+    await pool.initialize();
+    main.database = main.addressRepository.database = pool;
+    return {...fixture, update: (sql, id) => promisify(pool.run).call(pool, sql, [id])};
+}
+
+function validationTimings(log) {
+    return log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'))
+        .map(call => JSON.parse(call.arguments[2]));
+}
+
+test('a cold request verifies every signer, deduplicating only identical address checks inside each transaction', async t => {
+    const {funding, input, refresh, request} = await setup(t);
+    const target = await refresh([input(funding), input(funding, 1)]);
+    const addresses = t.mock.method(walletUtils, 'isValidAddress');
+    const keys = t.mock.method(signature, 'publicKeyVerify');
+    const checks = t.mock.method(signature, 'verify');
+    const log = t.mock.method(console, 'log', () => {});
+    assert.equal((await request(target)).valid, true);
+    const timing = JSON.parse(log.mock.calls.find(call => call.arguments[0].endsWith('] validation timing')).arguments[2]);
+    assert.equal(timing.verifier, validationVerifier);
+    assert.equal(timing.sharedSignatures, 0);
+    assert.equal(timing.sharedReads, 0);
+    assert.equal(timing.signatures, 2);
+    assert.equal(addresses.mock.callCount(), 2);
+    assert.deepEqual(keys.mock.calls.map(call => call.arguments[1]), [true, true]);
+    assert.deepEqual(checks.mock.calls.map(call => call.arguments[1]), [target, funding].map(tx => tx.transaction_signature_list[0].signature));
+});
+
+test('the validation verifier agrees with the existing verifier on compact signatures and signer keys', () => {
+    const {private_key: key} = newKey();
+    const digest = objectHash.getHashBuffer({payment: 42});
+    const signed = signature.sign(digest, key, 'buffer');
+    const different = objectHash.getHashBuffer({payment: 43});
+    const wrongKey = secp256k1.publicKeyCreate(newKey().private_key);
+    for (const compressed of [true, false]) {
+        const pub = secp256k1.publicKeyCreate(key, compressed);
+        for (const forValidation of [false, true]) {
+            assert.equal(signature.publicKeyVerify(pub, forValidation), true);
+            assert.equal(signature.publicKeyVerify(Buffer.alloc(pub.length), forValidation), false);
+            assert.equal(signature.verifyBuffer(digest, signed, pub, forValidation), true);
+            assert.equal(signature.verifyBuffer(different, signed, pub, forValidation), false);
+            assert.equal(signature.verifyBuffer(digest, signed, wrongKey, forValidation), false);
+            assert.equal(signature.verifyBuffer(digest, Buffer.alloc(64), pub, forValidation), false);
+            assert.equal(signature.verifyBuffer(digest, signed.subarray(1), pub, forValidation), false);
+        }
+    }
+});
+
+test('one validator shares a live walk and reuses the result until reset', {timeout: 30000}, async t => {
+    const {main, funding, input, refresh, request, consensus} = await setup(t);
     const target = await refresh([input(funding), input(funding, 1)]);
     const other = new WalletTransactionConsensus();
     other.clearState();
+    const walks = t.mock.method(consensus, '_validateTransaction');
     const read = t.mock.method(wallet, 'readVerifiedTransaction');
     const verify = t.mock.method(signature, 'verify');
     const lookup = t.mock.method(main, 'listCompetingTransactionInputs');
     const log = t.mock.method(console, 'log', () => {});
     const replies = await Promise.all([request(target, 'a'), request(target, 'b'), request(target, 'c', other)]);
     assert.ok(replies.every(reply => reply.valid));
+    assert.equal(walks.mock.callCount(), 1);
     const reads = () => read.mock.calls.filter(call => call.arguments[0] === target.transaction_id).length;
     const checks = () => verify.mock.calls.filter(call => call.arguments[1] === target.transaction_signature_list[0].signature).length;
     assert.equal(reads(), 2);
     assert.equal(checks(), 2);
-    assert.equal(lookup.mock.callCount(), 3);
+    assert.equal(lookup.mock.callCount(), 2);
     assert.ok(lookup.mock.calls.every(call => call.arguments[1].length === 2));
-    const timings = log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'))
-        .map(call => JSON.parse(call.arguments[2]));
-    assert.equal(timings.length, 3);
-    assert.ok(timings.some(m => m.sharedReads >= 1 && m.sharedSignatures >= 1));
+    const timings = validationTimings(log);
+    assert.deepEqual(timings.map(m => m.requesters).sort(), [1, 2]);
+    assert.ok(timings.every(m => m.restarts === 0));
     assert.ok(timings.every(m => m.inputs === 2 && m.maxDepth === 1 && m.lookups === 1 && m.outcome === 'valid'));
     for (const timing of timings) {
         for (const key of ['elapsedMs', 'readMs', 'lookupMs', 'payloadMs', 'signatureMs']) {
@@ -112,14 +185,22 @@ test('only concurrent requests on one validator share reads and signature checks
     }
 
     assert.equal((await request(target, 'later')).valid, true);
-    assert.equal(reads(), 3);
+    assert.equal(reads(), 2);
+    assert.equal(checks(), 2);
+    assert.equal(walks.mock.callCount(), 1);
+    assert.equal(lookup.mock.callCount(), isMysql ? 2 : 3);
+    assert.equal(validationTimings(log).at(-1).resultCache, isMysql ? 'hit' : 'rechecked');
+
+    consensus.clearState();
+    assert.equal((await request(target, 'after-reset')).valid, true);
+    assert.equal(walks.mock.callCount(), 2);
     assert.equal(checks(), 3);
-    assert.equal(lookup.mock.callCount(), 4);
 });
 
 test('only successful checks of the identical message, key and signature can be reused', () => {
-    const first = new ValidationWork();
-    const next = new ValidationWork(first.shared);
+    const signatureScope = {};
+    const first = new ValidationWork(null, {signatureScope});
+    const next = new ValidationWork(null, {signatureScope});
     const owner = newKey();
     const other = newKey();
     const message = {amount: 10};
@@ -136,34 +217,392 @@ test('only successful checks of the identical message, key and signature can be 
     assert.equal(next.counts.sharedSignatures, 1);
 });
 
-test('a concurrent request sees a newly arrived earlier signed spend even when locally invalid', {timeout: 30000}, async t => {
-    const {main, funding, input, refresh, payment, markInvalid, request} = await setup(t);
+test('signature hits never extend the verification window or allow unbounded growth', t => {
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    const verify = t.mock.method(signature, 'verify', () => true);
+    const work = new ValidationWork();
+    const check = i => walletUtils.verify('key', 'signature', {i}, work);
+    assert.ok(check(0));
+    time += 89000;
+    assert.ok(check(0));
+    assert.equal(verify.mock.callCount(), 1);
+    time += 1000;
+    assert.ok(check(0));
+    assert.equal(verify.mock.callCount(), 2);
+    for (let i = 1; i <= 4096; i++) {
+        check(i);
+    }
+    assert.ok(check(1));
+    assert.equal(verify.mock.callCount(), 4098);
+    assert.ok(check(0));
+    assert.equal(verify.mock.callCount(), 4099);
+});
+
+test('all signers verify the same digest, and a bad second signature still fails', async t => {
+    await openLedger(t);
+    const signerList = [newKey(), newKey()];
+    const transaction = buildTransaction({
+        signerList,
+        inputList: signerList.map((owner, i) => escrowInput(walletAddress(owner), 5000, undefined, i)),
+        outputList: [{...walletAddress(signerList[0]), amount: 9000}]
+    });
+    const hash = t.mock.method(objectHash, 'getHashBuffer');
+    const verify = t.mock.method(signature, 'verify');
+    const work = new ValidationWork();
+    assert.equal(walletUtils.isValidTransactionObject(transaction, work), true);
+    assert.equal(hash.mock.callCount(), 1);
+    assert.equal(verify.mock.callCount(), 2);
+    transaction.transaction_signature_list[1].signature = transaction.transaction_signature_list[0].signature;
+    assert.equal(walletUtils.isValidTransactionObject(transaction, work), false);
+    assert.equal(verify.mock.callCount(), 3);
+    assert.equal(verify.mock.calls.at(-1).result, false);
+});
+
+test('a quiet validator can answer a repeat at capacity after checking the peer version', {timeout: 30000}, async t => {
+    const {payment, request, consensus, main} = await setupTracked(t);
     const target = await payment();
-    const lookup = main.listCompetingTransactionInputs.bind(main);
+    const log = t.mock.method(console, 'log', () => {});
+    const read = t.mock.method(wallet, 'readVerifiedTransaction');
+    const batch = t.mock.method(wallet, 'readVerifiedTransactions');
+    const lookup = t.mock.method(main, 'listCompetingTransactionInputs');
+    const valid = await request(target);
+    assert.equal(valid.valid, true);
+    const reads = () => [read, batch, lookup].map(method => method.mock.callCount());
+    const cold = reads();
+
+    let release;
+    const gate = new Promise(resolve => release = resolve);
+    const walks = t.mock.method(consensus, '_validateTransaction', () => gate);
+    const busy = Array.from({length: config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX}, (_, i) =>
+        request({transaction_id: 'busy-' + i}, 'busy-' + i));
+    try {
+        assert.equal((await request({transaction_id: 'other'})).reason, 'capacity');
+        assert.equal((await request(target, 'legacy', consensus, '1.22.0')).reason, 'incompatible_version');
+        assert.deepEqual(await request(target, 'later'), valid);
+        assert.equal(walks.mock.callCount(), busy.length);
+        assert.deepEqual(reads(), cold);
+        assert.deepEqual(validationTimings(log).map(stats => stats.resultCache), ['miss', 'hit']);
+    }
+    finally {
+        release();
+        await Promise.all(busy);
+    }
+});
+
+test('a clock correction invalidates an accepted payment and future-date rejection is never cached', async t => {
+    const {payment, request, consensus} = await setupTracked(t);
+    const target = await payment();
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    let time = target.transaction_date * 1000;
+    t.mock.method(ntp, 'now', () => new Date(time));
+    assert.ok((await request(target)).valid);
+    time -= config.TRANSACTION_CLOCK_SKEW_TOLERANCE * 1000;
+    assert.equal((await request(target)).message, 'transaction_date_invalid');
+    assert.equal(consensus._validationResults.get(target.transaction_id), undefined);
+    time++;
+    assert.ok((await request(target)).valid);
+    assert.equal(walks.mock.callCount(), 3);
+});
+
+test('a short missing-payment response expires on access or as soon as the payment arrives', async t => {
+    const {main, payment, request, consensus} = await setupTracked(t);
+    const insert = t.mock.method(main, 'addTransactionFromObject');
+    insert.mock.mockImplementationOnce(async () => {});
+    const target = await payment();
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    assert.equal((await request(target)).cause, 'transaction_not_found');
+    time += 1999;
+    assert.equal((await request(target)).cause, 'transaction_not_found');
+    assert.equal(walks.mock.callCount(), 1);
+    time++;
+    assert.equal((await request(target)).cause, 'transaction_not_found');
+    assert.equal(walks.mock.callCount(), 2);
+    await main.addTransactionFromObject(...insert.mock.calls[0].arguments);
+    assert.ok((await request(target)).valid);
+    assert.equal(walks.mock.callCount(), 3);
+});
+
+test('a proxy or explicit invalidation prevents a completed vote from being replayed', async t => {
+    const {payment, request, consensus} = await setupTracked(t);
+    const target = await payment();
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    assert.ok((await request(target)).valid);
+    consensus.invalidateValidationResult(target.transaction_id);
+    assert.ok((await request(target)).valid);
+    consensus.addTransactionToCache(target);
+    assert.ok((await request(target)).valid);
+    assert.equal(consensus._validationResults.get(target.transaction_id), undefined);
+    assert.equal(walks.mock.callCount(), 3);
+});
+
+test('a write between the first lookup and completion cannot stamp stale evidence as current', async t => {
+    const {main, payment, request, funding, input, refresh} = await setupTracked(t);
+    const target = await payment();
+    const {snapshot, release} = holdRead(t, main, 'listCompetingTransactionInputs');
+    const first = request(target);
+    await snapshot;
+    await refresh([input(funding)], 0, target.transaction_date - 1);
+    release();
+    assert.ok((await first).valid);
+    assert.equal((await request(target)).cause, 'transaction_double_spend');
+});
+
+test('a burst of repeats shares one cached comparison and rechecks the winning spender', async t => {
+    const {payment, request, funding, input, refresh, consensus, update} = await setupTracked(t);
+    const winner = await refresh([input(funding)]);
+    const target = await payment();
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const checks = t.mock.method(consensus, '_validationEvidenceMatches');
+    assert.equal((await request(target)).cause, 'transaction_double_spend');
+    await update('DELETE FROM transaction_input WHERE transaction_id = ?', winner.transaction_id);
+    const {snapshot, release} = holdRead(t, wallet, 'readVerifiedTransactions');
+    const second = request(target, 'second');
+    await snapshot;
+    const third = request(target, 'third');
+    release();
+    assert.ok((await Promise.all([second, third])).every(reply => reply.valid));
+    assert.equal(checks.mock.callCount(), 1);
+    assert.equal(walks.mock.callCount(), 2);
+});
+
+test('a cached result survives an unrelated write but a damaged funding signature invalidates it', {timeout: 30000}, async t => {
+    const {payment, request, consensus, refresh, funding, input, update} = await setupTracked(t);
+    const target = await payment();
+    const unrelated = await refresh([input(funding, 1)]);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const compare = t.mock.method(consensus, '_validationEvidenceMatches');
+    const log = t.mock.method(console, 'log', () => {});
+    const damage = id => update("UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?", id);
+    assert.equal((await request(target)).valid, true);
+    await damage(unrelated.transaction_id);
+    assert.equal((await request(target)).valid, true);
+    assert.equal((await request(target)).valid, true);
+    assert.equal(walks.mock.callCount(), 1);
+    assert.equal(compare.mock.callCount(), 1);
+
+    await damage(funding.transaction_id);
+    const result = await request(target);
+    assert.equal(result.cause, 'peer_error');
+    assert.equal(result.transaction_id_fail, funding.transaction_id);
+    await wallet._transactionIntegrityRecoveries.get(funding.transaction_id);
+    assert.equal(walks.mock.callCount(), 2);
+    assert.deepEqual(validationTimings(log).map(stats => stats.resultCache), ['miss', 'rechecked', 'hit', 'invalidated']);
+});
+
+test('a result belongs to one validator and neither rechecks nor hits extend its 90-second lifetime', {timeout: 30000}, async t => {
+    const {payment, request, consensus, update} = await setupTracked(t);
+    const target = await payment();
+    const other = new WalletTransactionConsensus();
+    other.clearState();
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const log = t.mock.method(console, 'log', () => {});
+    let time = Date.now();
+    t.mock.method(Date, 'now', () => time);
+    assert.equal((await request(target)).valid, true);
+    assert.equal((await request(target, 'other', other)).valid, true);
+    time += 45000;
+    await update('UPDATE transaction_output SET is_spent = 1 WHERE transaction_id = ?', target.transaction_id);
+    assert.equal((await request(target)).valid, true);
+    time += 44999;
+    assert.equal((await request(target)).valid, true);
+    assert.equal(walks.mock.callCount(), 1);
+    time++;
+    assert.equal((await request(target)).valid, true);
+    assert.equal(walks.mock.callCount(), 2);
+    assert.deepEqual(validationTimings(log).map(stats => stats.resultCache), ['miss', 'miss', 'rechecked', 'hit', 'miss']);
+});
+
+test('a later request reuses signatures but sees a newly arrived earlier spender', {timeout: 30000}, async t => {
+    const {funding, input, refresh, payment, markInvalid, request} = await setupTracked(t);
+    const target = await payment();
+    const log = t.mock.method(console, 'log', () => {});
+    assert.equal((await request(target)).valid, true);
+    const earlier = await refresh([input(funding)], 0, target.transaction_date - 1);
+    await markInvalid(earlier);
+    const verify = t.mock.method(signature, 'verify');
+    const loss = await request(target);
+    assert.equal(loss.cause, 'transaction_double_spend');
+    assert.equal(loss.transaction_input_double_spend.output_transaction_id, funding.transaction_id);
+    assert.deepEqual(await request(target, 'later'), loss);
+    assert.deepEqual(verify.mock.calls.map(call => call.arguments[1]), [earlier.transaction_signature_list[0].signature]);
+    assert.deepEqual(validationTimings(log).map(stats => stats.resultCache), ['miss', 'invalidated', 'hit']);
+});
+
+test('a late peer shares a pending read across unrelated writes but rechecks a changed payment', {timeout: 30000}, async t => {
+    const {payment, request, consensus, refresh, funding, input, update} = await setupTracked(t);
+    const target = await payment();
+    const id = target.transaction_id;
+    const unrelated = await refresh([input(funding, 1)]);
+
+    const load = consensus._loadVerifiedTransaction.bind(consensus);
+    const reads = t.mock.method(consensus, '_loadVerifiedTransaction');
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const matches = t.mock.method(consensus, '_validationEvidenceMatches');
+    for (const changedID of [null, unrelated.transaction_id, id]) {
+        consensus.clearState();
+        const change = changedID === id;
+        walks.mock.resetCalls();
+        matches.mock.resetCalls();
+        let captured, release;
+        const snapshot = new Promise(resolve => captured = resolve);
+        const gate = new Promise(resolve => release = resolve);
+        reads.mock.mockImplementationOnce(async (...args) => {
+            const pair = await load(...args);
+            captured();
+            await gate;
+            return pair;
+        });
+        const first = request(target, 'first');
+        await snapshot;
+        if (changedID) {
+            await update("UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?", changedID);
+        }
+        const second = request(target, 'second');
+        release();
+        const [a, b] = await Promise.all([first, second]);
+        assert.deepEqual(a, b);
+        assert.equal(a.valid, !change);
+        assert.equal(matches.mock.callCount(), changedID ? 1 : 0);
+        assert.equal(walks.mock.callCount(), change ? 2 : 1);
+        if (change) {
+            assert.equal(a.cause, 'peer_error');
+            assert.equal(a.transaction_id_fail, id);
+            await wallet._transactionIntegrityRecoveries.get(id);
+        }
+    }
+});
+
+// Suspend a read after its snapshot is taken but before the validator gets it.
+function holdRead(t, object, method) {
+    const read = object[method].bind(object);
     let captured, release;
     const snapshot = new Promise(resolve => captured = resolve);
     const gate = new Promise(resolve => release = resolve);
-    t.mock.method(main, 'listCompetingTransactionInputs').mock.mockImplementationOnce(async (...args) => {
-        const rows = await lookup(...args);
-        captured();
-        await gate;
-        return rows;
+    t.mock.method(object, method).mock.mockImplementationOnce(async (...args) => {
+        try {
+            return await read(...args);
+        }
+        finally {
+            captured();
+            await gate;
+        }
     });
+    t.after(release);
+    return {snapshot, release};
+}
+
+test('a spend of a sibling output leaves a shared funding chain intact', {timeout: 30000}, async t => {
+    const {main, payment, request, consensus, refresh, funding, input} = await setup(t);
+    const parent = await payment();
+    const target = await payment(parent);
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const checks = t.mock.method(consensus, '_verifyTransactionPayload');
+    const log = t.mock.method(console, 'log', () => {});
+    const lookup = holdRead(t, main, 'listCompetingTransactionInputs');
+    const first = request(target, 'first');
+    await lookup.snapshot;
+    await refresh([input(funding, 1)], 0, parent.transaction_date - 1);
+    const others = [request(target, 'second'), request(target, 'third')];
+    lookup.release();
+    assert.ok((await Promise.all([first, ...others])).every(reply => reply.valid));
+    assert.equal(walks.mock.callCount(), 1);
+    assert.equal(checks.mock.callCount(), 3);
+    const stats = JSON.parse(log.mock.calls.find(call => call.arguments[0].endsWith('] validation timing')).arguments[2]);
+    assert.equal(stats.requesters, 3);
+    assert.equal(stats.restarts, 0);
+    assert.equal(stats.rechecks, 1);
+    assert.ok(stats.recheckMs >= 0);
+    const probes = main.listCompetingTransactionInputs.mock.calls.filter(call => call.arguments[0] === null);
+    assert.equal(probes.length, 1);
+    assert.deepEqual(probes[0].arguments[1].map(output => output.output_transaction_id), [parent.transaction_id, funding.transaction_id]);
+});
+
+test('a join after another write during the comparison covers the new evidence before replying', {timeout: 30000}, async t => {
+    const {main, payment, request, consensus, refresh, funding, input, update} = await setup(t);
+    const target = await payment();
+    const lookup = holdRead(t, main, 'listCompetingTransactionInputs');
+    const compare = holdRead(t, wallet, 'readVerifiedTransactions');
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const matches = t.mock.method(consensus, '_validationEvidenceMatches');
+    const first = request(target, 'first');
+    await lookup.snapshot;
+    await refresh([input(funding, 1)]);
+    const second = request(target, 'second');
+    lookup.release();
+    await compare.snapshot;
+    await update('UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = ?', funding.transaction_id);
+    const third = request(target, 'third');
+    compare.release();
+    const replies = await Promise.all([first, second, third]);
+    assert.ok(replies.every(reply => reply.cause === 'peer_error' && reply.transaction_id_fail === funding.transaction_input_list[0].output_transaction_id));
+    assert.equal(matches.mock.callCount(), 2);
+    assert.equal(walks.mock.callCount(), 2);
+});
+
+test('a late peer discovers a previously missing transaction before a miss can be cached', {timeout: 30000}, async t => {
+    const {main, payment, request, consensus} = await setup(t);
+    // Generate the signed payment and defer its insertion until the miss.
+    const insert = t.mock.method(main, 'addTransactionFromObject');
+    insert.mock.mockImplementationOnce(async () => {});
+    const target = await payment();
+    const {snapshot, release} = holdRead(t, consensus, '_loadVerifiedTransaction');
+    const first = request(target, 'first');
+    await snapshot;
+    await main.addTransactionFromObject(...insert.mock.calls[0].arguments);
+    const second = request(target, 'second');
+    release();
+    const replies = await Promise.all([first, second]);
+    assert.ok(replies.every(reply => reply.valid));
+    assert.equal(cache.getCacheItem('validation', target.transaction_id), null);
+    assert.equal(wallet.requestTransactionFromNetwork.mock.callCount(), 0);
+});
+
+test('a failed spend comparison cannot confirm a stale valid vote', {timeout: 30000}, async t => {
+    const {main, payment, request, consensus, funding, input, refresh} = await setup(t);
+    const target = await payment();
+    const {snapshot, release} = holdRead(t, main, 'listCompetingTransactionInputs');
+    const walks = t.mock.method(consensus, '_validateTransaction');
+    const first = request(target, 'first');
+    await snapshot;
+    await refresh([input(funding)], 0, target.transaction_date - 1);
+    main.listCompetingTransactionInputs.mock.mockImplementationOnce(async () => {
+        throw new Error('spend index unavailable');
+    });
+    const second = request(target, 'second');
+    release();
+    const replies = await Promise.all([first, second]);
+    assert.ok(replies.every(reply => reply.cause === 'transaction_double_spend'));
+    assert.equal(walks.mock.callCount(), 2);
+});
+
+test('all waiting peers see a newly arrived earlier signed spend even when locally invalid', {timeout: 30000}, async t => {
+    const {main, funding, input, refresh, payment, markInvalid, request} = await setup(t);
+    const target = await payment();
+    const {snapshot, release} = holdRead(t, main, 'listCompetingTransactionInputs');
     const first = request(target, 'first');
     await snapshot;
     const earlier = await refresh([input(funding)], 0, target.transaction_date - 1);
     await markInvalid(earlier);
     const check = t.mock.method(signature, 'verify');
     const log = t.mock.method(console, 'log', () => {});
-    const next = await request(target, 'next');
+    const second = request(target, 'next');
+    const third = request(target, 'third');
     release();
-    await first;
+    const [original, next, last] = await Promise.all([first, second, third]);
+    assert.deepEqual(original, next);
+    assert.deepEqual(last, next);
     assert.equal(next.cause, 'transaction_double_spend');
     assert.equal(next.transaction_input_double_spend.output_transaction_id, funding.transaction_id);
     assert.ok(check.mock.calls.some(call => call.arguments[1] === earlier.transaction_signature_list[0].signature));
     const summary = log.mock.calls.find(call => call.arguments[0].endsWith('] validation timing') &&
         JSON.parse(call.arguments[2]).outcome === 'transaction_double_spend');
     const stats = JSON.parse(summary.arguments[2]);
+    assert.equal(stats.requesters, 3);
+    assert.equal(stats.rechecks, 1);
+    assert.equal(stats.restarts, 1);
     assert.equal(stats.contestedInputs, 1);
     assert.equal(stats.competitors, 1);
     assert.ok(stats.sharedReads >= 2);
@@ -178,23 +617,17 @@ for (const [field, sql] of [
     test(`a late joiner rechecks a changed funding ${field} before using a shared body`, {timeout: 30000}, async t => {
         const {main, funding, payment, request, update} = await setup(t);
         const target = await payment();
-        const lookup = main.listCompetingTransactionInputs.bind(main);
-        let captured, release;
-        const snapshot = new Promise(resolve => captured = resolve);
-        const gate = new Promise(resolve => release = resolve);
-        t.mock.method(main, 'listCompetingTransactionInputs').mock.mockImplementationOnce(async (...args) => {
-            const rows = await lookup(...args);
-            captured();
-            await gate;
-            return rows;
-        });
+        const {snapshot, release} = holdRead(t, main, 'listCompetingTransactionInputs');
         const first = request(target, 'first');
         await snapshot;
         try {
             // The flag requires proof of a missing ancestor. A same-size
             // mutation instead invalidates the stored funding copy itself.
             await update(sql, funding.transaction_id);
-            const next = await request(target, 'next');
+            const second = request(target, 'next');
+            release();
+            const [original, next] = await Promise.all([first, second]);
+            assert.deepEqual(original, next);
             assert.equal(next.cause, 'peer_error');
             assert.equal(next.transaction_id_fail, field === 'output flag' ?
                 funding.transaction_input_list[0].output_transaction_id : funding.transaction_id);
@@ -230,7 +663,7 @@ test('funding transactions and competing spenders load in separate batches and s
     }
 });
 
-test('losing contenders prove a common invalid funding chain only once per request', {timeout: 30000}, async t => {
+test('losing contenders prove a common invalid funding chain once across repeat requests', {timeout: 30000}, async t => {
     const {main, funding, input, refresh, payment, request} = await setup(t);
     const bad = await refresh([input(funding, 1)], 1);
     const branch = await refresh([input(bad)]);
@@ -239,34 +672,33 @@ test('losing contenders prove a common invalid funding chain only once per reque
     const target = await payment();
     const lookup = t.mock.method(main, 'listCompetingTransactionInputs');
     const log = t.mock.method(console, 'log', () => {});
-    for (let attempt = 1; attempt <= 2; attempt++) {
-        assert.equal((await request(target)).valid, true);
-        for (const ancestor of [branch, bad]) {
-            assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === ancestor.transaction_id).length, attempt);
-        }
+    assert.equal((await request(target)).valid, true);
+    assert.equal((await request(target)).valid, true);
+    for (const ancestor of [branch, bad]) {
+        assert.equal(lookup.mock.calls.filter(call => call.arguments[0] === ancestor.transaction_id).length, 1);
     }
-    const timings = log.mock.calls.filter(call => call.arguments[0].endsWith('] validation timing'));
-    assert.equal(timings.length, 2);
-    for (const timing of timings) {
-        const stats = JSON.parse(timing.arguments[2]);
-        assert.equal(stats.reusedProofs, 1);
-        assert.equal(stats.readBatches, 1);
-    }
+    const [first, later] = validationTimings(log);
+    assert.equal(first.reusedProofs, 1);
+    assert.equal(first.readBatches, 1);
+    assert.equal(later.resultCache, isMysql ? 'hit' : 'rechecked');
 });
 
 test('a watchdog timeout during a shared read leaves the other peer free to finish', {timeout: 30000}, async t => {
     const {payment, request, consensus} = await setup(t);
     const target = await payment();
     const load = consensus._loadVerifiedTransaction.bind(consensus);
-    let release;
+    let release, entered;
+    const reading = new Promise(resolve => entered = resolve);
     const gate = new Promise(resolve => release = resolve);
     const log = t.mock.method(console, 'log', () => {});
     t.mock.method(consensus, '_loadVerifiedTransaction').mock.mockImplementationOnce(async id => {
+        entered();
         await gate;
         return load(id);
     });
     const first = request(target, 'a');
     const second = request(target, 'b');
+    await reading;
     consensus._transactionValidationState.a.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
     await consensus.doConsensusTransactionValidationWatchDog();
     assert.equal((await first).cause, 'consensus_timeout');

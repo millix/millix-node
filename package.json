@@ -66,5 +66,8 @@
     "winston": "3.7.2",
     "ws": "^6.2.1",
     "yargs": "^13.2.2"
+  },
+  "optionalDependencies": {
+    "secp256k1-verify": "npm:secp256k1@5.0.2"
   }
 }

@@ -1516,8 +1516,13 @@ export default class Transaction {
         });
     }
 
+    _validationAddressTable() {
+        return this.addressRepository.database === this.database ? 'address_attribute' :
+               this.database.shardZero && `${this.database.shardZero}.address_attribute`;
+    }
+
     _validationColumns() {
-        return {transaction: '*', input: '*', output: '*'};
+        return {transaction: '*', input: '*', output: '*', batchQuery: validationQuery.sqliteBatches.get(this._validationAddressTable())};
     }
 
     _singleValidationQuery(addressTable, prefetch) {
@@ -1545,8 +1550,7 @@ export default class Transaction {
         if (typeof transactionID !== 'string') {
             throw new Error('Invalid validation transaction ID');
         }
-        const addressTable = this.addressRepository.database === this.database ? 'address_attribute' :
-                             this.database.shardZero && `${this.database.shardZero}.address_attribute`;
+        const addressTable = this._validationAddressTable();
         const keyType = addressTable && this.normalizationRepository.get('key_public');
         const prefetch = keyType && options.funding;
         if (options.requireRootMiss && (!prefetch || addressTable !== 'shard_zero.address_attribute')) {
@@ -1675,17 +1679,26 @@ export default class Transaction {
     }
 
     // Load the same stored evidence as getTransactionObject(id, {readOnly: true}).
-    // One query per relation avoids a cartesian product of inputs, outputs and
-    // signatures. A query failure rejects the batch. A damaged row affects only
-    // its own ID, so another shard can still provide that transaction.
+    // SQLite can project every sibling in one statement when the address table
+    // is visible. Other connections use one query per relation. A query failure
+    // rejects the batch, while a damaged row affects only its own ID.
     async getTransactionObjectsForValidation(transactionIDs) {
         const result = new Map();
-        const columns = this._validationColumns();
         for (const batch of _.chunk([...new Set(transactionIDs)], config.TRANSACTION_INPUT_MAX)) {
             if (batch.some(id => typeof id !== 'string')) {
                 throw new Error('Invalid validation transaction ID');
             }
-            const headers = await this._allRows(`SELECT ${columns.transaction} FROM \`transaction\` WHERE transaction_id IN (${marks(batch)})`, batch);
+            const columns = this._validationColumns();
+            const keyType = columns.batchQuery && this.normalizationRepository.get('key_public');
+            // SQLite permits binary values in text columns but cannot
+            // aggregate them into JSON. Isolate that damage via the ordinary
+            // relation reads. Other query failures must still propagate.
+            const projected = keyType && await this._allRows(columns.batchQuery, [keyType, JSON.stringify(batch)]).catch(error => {
+                if (!error?.message?.includes('JSON cannot hold BLOB values')) {
+                    throw error;
+                }
+            });
+            const headers = projected || await this._allRows(`SELECT ${columns.transaction} FROM \`transaction\` WHERE transaction_id IN (${marks(batch)})`, batch);
             const found = new Map(headers.map(row => [row.transaction_id, row]));
             const ids = batch.filter(id => found.has(id));
             if (ids.length !== headers.length) {
@@ -1697,6 +1710,15 @@ export default class Transaction {
                 }
             }
             if (!found.size) {
+                continue;
+            }
+            if (projected) {
+                // A malformed attribute, like a missing child, yields null.
+                const options = {readOnly: true, onMalformedTransaction: () => {}};
+                for (const [id, row] of found) {
+                    const stored = await this._unpackValidationObject(row, keyType, options);
+                    result.set(id, stored ? {stored} : {error: 'damaged'});
+                }
                 continue;
             }
             const attributed = [];

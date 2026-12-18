@@ -6,6 +6,7 @@
 // that throws, naming the statement, so the tests show what is left to write.
 import fs from 'fs';
 import mysql from 'mysql2/promise';
+import WriteRevision from '../write-revision';
 
 /**
  * how to reach the server: config.DATABASE_CONNECTION of the mysql engine
@@ -121,6 +122,11 @@ export class Pool {
             waitForConnections: true
         });
         this.session        = new Session(this.pool, databaseName);
+        this._writes        = new WriteRevision();
+    }
+
+    get writeRevision() {
+        return this._writes.current;
     }
 
     /**
@@ -128,21 +134,26 @@ export class Pool {
      * affectedRows, insertId)
      */
     query(sql, params = []) {
-        return this.session.query(sql, params);
+        return /^\s*SELECT\b/i.test(sql) ? this.session.query(sql, params) :
+               this._writes.track(() => this.session.query(sql, params));
     }
 
     /**
      * runs CALL procedure(args...); resolves its result sets
      */
     call(procedure, args = []) {
-        return this.session.call(procedure, args);
+        return this._writes.track(() => this.session.call(procedure, args));
     }
 
     /**
      * runs fn(session) on one connection between START TRANSACTION and
      * COMMIT; ROLLBACK when fn fails, and the failure is passed on
      */
-    async transaction(fn) {
+    transaction(fn) {
+        return this._writes.track(() => this._transaction(fn));
+    }
+
+    async _transaction(fn) {
         const connection = await this.pool.getConnection();
         try {
             await connection.query('START TRANSACTION');
@@ -163,7 +174,7 @@ export class Pool {
     }
 
     close(callback) {
-        const done = this.pool.end();
+        const done = this._writes.track(() => this.pool.end());
         return callback ? done.then(() => callback(), callback) : done;
     }
 

@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {promisify} from 'node:util';
 import config from '../core/config/config';
 import genesis from '../core/genesis/genesis-config';
 import wallet from '../core/wallet/wallet';
@@ -45,9 +46,19 @@ test('one validation batch reads all evidence including flagged signers and loca
     const query = t.mock.method(main.database, isMysql ? 'query' : 'all');
     const result = await main.getTransactionObjectsForValidation([...ids, 'missing', ids[0]]);
     assert.equal(result.size, 3);
-    assert.equal(query.mock.callCount(), 7); // header, inputs, outputs, signatures, keys, attributes, parents
-    assert.ok(query.mock.calls.every(call => /^SELECT .* IN \(/.test(call.arguments[0])));
-    assert.equal(query.mock.calls[0].arguments[1].length, 4);
+    const [sql, params] = query.mock.calls[0].arguments;
+    if (isMysql) {
+        assert.equal(query.mock.callCount(), 7); // header, inputs, outputs, signatures, keys, attributes, parents
+        assert.ok(query.mock.calls.every(call => /^SELECT .* IN \(/.test(call.arguments[0])));
+        assert.equal(params.length, 4);
+    }
+    else {
+        assert.equal(query.mock.callCount(), 1);
+        assert.deepEqual(JSON.parse(params[1]), [...ids, 'missing']);
+        const plan = await main._allRows('EXPLAIN QUERY PLAN ' + sql, params);
+        assert.equal(plan.filter(row => row.detail.startsWith('SEARCH ')).length, 7);
+        assert.ok(!plan.some(row => /^SCAN (?!JSON_EACH )/i.test(row.detail)));
+    }
     for (const [index, id] of ids.entries()) {
         const {stored} = result.get(id);
         assert.deepEqual(stored, expected[index]);
@@ -82,6 +93,16 @@ test('a missing or malformed part affects only its own transaction and never sch
     assert.equal(recovery.mock.callCount(), 0);
 });
 
+test('a binary attribute cannot hide an intact sibling from SQLite validation', {skip: isMysql}, async t => {
+    const {main, store, update} = await setup(t);
+    const damaged = await store();
+    const valid = await store();
+    await update("UPDATE transaction_output_attribute SET value = X'00' WHERE transaction_id = ?", damaged.transaction_id);
+    const rows = await main.getTransactionObjectsForValidation([damaged.transaction_id, valid.transaction_id]);
+    assert.deepEqual(rows.get(damaged.transaction_id), {error: 'damaged'});
+    assert.deepEqual(walletUtils.normalizeStoredTransaction(main, rows.get(valid.transaction_id).stored, valid.transaction_id), valid);
+});
+
 test('a shard uses current main database address attributes, including disabled public keys', {timeout: 30000}, async t => {
     const {main, openShard, store, owner, update} = await setup(t);
     const {transaction_id: id} = await store();
@@ -95,6 +116,32 @@ test('a shard uses current main database address attributes, including disabled 
     assert.equal(await key(), owner.public_key);
     await update('UPDATE address_attribute SET status = 3 WHERE address_base = ?', owner.address_base);
     assert.equal(await key(), null);
+    const error = new Error('address query unavailable');
+    t.mock.method(main.addressRepository, 'listAddressAttribute', async () => { throw error; });
+    await assert.rejects(key(), error);
+});
+
+test('an attached SQLite shard resolves current legacy signer keys in the batch query', {skip: isMysql}, async t => {
+    const {main, openShard, store, owner, update} = await setup(t);
+    const ids = [(await store()).transaction_id, (await store()).transaction_id];
+    const shard = await openShard('other');
+    for (const id of ids) {
+        await update('UPDATE transaction_signature SET signer_data = NULL WHERE transaction_id = ?', id);
+        await shard.addTransactionFromShardObject(await main.getTransactionObject(id, {readOnly: true}), true);
+        t.after(() => shard.clearTransactionObjectCache(id));
+    }
+    const run = promisify(shard.database.run).bind(shard.database);
+    await run("ATTACH DATABASE ':memory:' AS shard_zero");
+    await run('CREATE TABLE shard_zero.address_attribute AS SELECT ? AS address_base, ? AS address_attribute_type_id, ? AS value, 1 AS status',
+        [owner.address_base, main.normalizationRepository.get('key_public'), owner.public_key]);
+    shard.database.shardZero = 'shard_zero';
+    const query = t.mock.method(shard.database, 'all');
+    const keys = async () => [...(await shard.getTransactionObjectsForValidation(ids)).values()].map(
+        ({stored}) => stored.transaction_signature_list[0].address_attribute.key_public);
+    assert.deepEqual(await keys(), [owner.public_key, owner.public_key]);
+    await run('UPDATE shard_zero.address_attribute SET status = 3');
+    assert.deepEqual(await keys(), [null, null]);
+    assert.equal(query.mock.callCount(), 2);
 });
 
 test('a batch resolves each hash independently, falling back only for damaged or missing IDs', {timeout: 30000}, async t => {
@@ -144,10 +191,10 @@ test('validation reads deduplicate and bound parameters and propagate query fail
     const results = await main.getTransactionObjectsForValidation([...ids, ...ids, id]);
     assert.equal(results.size, 1);
     const headers = query.mock.calls.filter(call => call.arguments[0].includes('FROM `transaction`'));
-    assert.deepEqual(headers.map(call => call.arguments[1]), [ids, [id]]);
+    assert.deepEqual(headers.map(call => isMysql ? call.arguments[1] : JSON.parse(call.arguments[1][1])), [ids, [id]]);
     query.mock.mockImplementationOnce(async () => [{transaction_id: 'wrong'}]);
     await assert.rejects(main.getTransactionObjectsForValidation([id]), /Unrequested/);
-    const error = new Error('address query unavailable');
-    t.mock.method(main.addressRepository, 'listAddressAttribute', async () => { throw error; });
+    const error = new Error('query unavailable');
+    query.mock.mockImplementationOnce(async () => { throw error; });
     await assert.rejects(main.getTransactionObjectsForValidation([id]), error);
 });

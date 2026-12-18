@@ -48,7 +48,7 @@ const fundingPath = id => `IN (
     SELECT id FROM funding
 )`;
 
-function singleValidationQuery(header, aggregate, addressTable, prefetch, withSpends = false) {
+function validationProjection(header, aggregate, addressTable, withSpends) {
     const key = addressTable ? `, 'key_public', (SELECT a.\`value\` FROM ${addressTable} a
                  WHERE a.address_base = transaction_signature.address_base AND a.address_attribute_type_id = ? AND a.status <> 3)` : '';
     // Probe the exact signed output being checked now, never any speculative
@@ -68,7 +68,11 @@ function singleValidationQuery(header, aggregate, addressTable, prefetch, withSp
          FROM transaction_parent WHERE transaction_id_child = t.transaction_id) AS transaction_parent_list,
         (SELECT ${aggregate}(JSON_ARRAY(${parts[5][1]}))
          FROM transaction_output_attribute WHERE transaction_id = t.transaction_id) AS attributes${spends}
-        FROM \`transaction\` t WHERE t.transaction_id ${prefetch ? fundingPath(withSpends ? '?2' : '?') : '= ?'}`;
+        FROM \`transaction\` t WHERE t.transaction_id`;
+}
+
+function singleValidationQuery(header, aggregate, addressTable, prefetch, withSpends = false) {
+    return `${validationProjection(header, aggregate, addressTable, withSpends)} ${prefetch ? fundingPath(withSpends ? '?2' : '?') : '= ?'}`;
 }
 
 // SQLite only. ?2 is the requested ID, after the public key type. The
@@ -80,9 +84,16 @@ const rootGuard = ' AND NOT EXISTS (SELECT 1 FROM shard_zero.`transaction` WHERE
 const sqliteQueries = new Map([null, 'address_attribute', 'shard_zero.address_attribute'].map(address => [
     address, [false, true].map(prefetch => singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', address, prefetch))
 ]));
+// One worker job per bounded set of siblings. Only the ID list is scanned.
+const sqliteBatches = new Map(['address_attribute', 'shard_zero.address_attribute'].map(address => [
+    address, `${validationProjection('t.*', 'JSON_GROUP_ARRAY', address)} IN (SELECT value FROM JSON_EACH(?))`
+]));
 const attachedFunding = sqliteQueries.get('shard_zero.address_attribute')[1] + rootGuard;
 const attachedFundingWithSpends = singleValidationQuery('t.*', 'JSON_GROUP_ARRAY', 'shard_zero.address_attribute', true, true) + rootGuard;
 const sqliteProbes = [...sqliteQueries].flatMap(([address, queries]) => queries.map(sql => [sql, address ? 2 : 1]));
+for (const sql of sqliteBatches.values()) {
+    sqliteProbes.push([sql, 2]);
+}
 sqliteProbes.push([attachedFunding, 2], [attachedFundingWithSpends, 4]);
 
-module.exports = {parts, fields, singleValidationQuery, sqliteQueries, sqliteProbes, attachedFunding, attachedFundingWithSpends};
+module.exports = {parts, fields, singleValidationQuery, sqliteQueries, sqliteBatches, sqliteProbes, attachedFunding, attachedFundingWithSpends};

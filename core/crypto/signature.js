@@ -2,6 +2,17 @@ import ecdsa from 'secp256k1';
 import base58 from 'bs58';
 import objectHash from './object-hash';
 
+// Choose once at startup. Only the public verification operations use the
+// optional addon. A failed check must never trigger a second verifier.
+let nativeVerifier;
+try {
+    nativeVerifier = require('secp256k1-verify/bindings');
+}
+catch {
+    // The existing library also works on hosts without a matching addon.
+}
+export const validationVerifier = nativeVerifier ? 'secp256k1-verify/native' : 'secp256k1';
+
 
 export function signWithPrivateKeyObject(messageBuffer, exPrivKey) {
     const privateKey    = exPrivKey.privateKey;
@@ -21,8 +32,15 @@ export function sign(hash, privKey, format) {
 }
 
 
-export function verifyBuffer(hash, signature, publicKey) {
+export function publicKeyVerify(publicKey, forValidation = false) {
+    return (forValidation && nativeVerifier ? nativeVerifier : ecdsa).publicKeyVerify(publicKey);
+}
+
+export function verifyBuffer(hash, signature, publicKey, forValidation = false) {
     try {
+        if (forValidation && nativeVerifier) {
+            return nativeVerifier.ecdsaVerify(signature, hash, publicKey);
+        }
         return ecdsa.verify(hash, signature, publicKey);
     }
     catch (e) {
@@ -31,13 +49,14 @@ export function verifyBuffer(hash, signature, publicKey) {
     }
 }
 
-export function verify(hash, b58Signature, b58PublicKey) {
-    return verifyBuffer(hash, base58.decode(b58Signature), base58.decode(b58PublicKey));
+export function verify(hash, b58Signature, b58PublicKey, forValidation = false) {
+    return verifyBuffer(hash, base58.decode(b58Signature), base58.decode(b58PublicKey), forValidation);
 }
 
 export default {
     sign,
     signWithPrivateKeyObject,
+    publicKeyVerify,
     verify,
     verifyBuffer
 };

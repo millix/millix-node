@@ -5,7 +5,6 @@ import {performance} from 'perf_hooks';
 import config from '../config/config';
 import fs from 'fs';
 import base58 from 'bs58';
-import secp256k1 from 'secp256k1';
 import {ASN1HEX, KEYUTIL, KJUR, X509} from 'jsrsasign';
 import async from 'async';
 import _ from 'lodash';
@@ -20,8 +19,10 @@ import ntp from '../ntp';
 import escrow from './escrow';
 
 const MAX_BASE58_PUBLIC_KEY_LENGTH = 89; // A secp256k1 public key is at most 65 bytes.
-// Only this module can record a successful check. The key is owned by a
-// validator's overlapping requests and is discarded when they finish.
+// Only this module can record a successful check. Each validator gets a
+// fresh scope on reset. Never retain a transaction, status or spend verdict.
+const MAX_VERIFIED_SIGNATURES = 4096;
+const VERIFIED_SIGNATURE_TTL_MS = 90 * 1000;
 const verifiedSignatures = new WeakMap();
 export const UNBOUND_SIGNER_STATUS = 3;
 
@@ -613,30 +614,40 @@ class WalletUtils {
     }
 
     verify(publicKey, sign, message, work) {
-        const hash = objectHash.getHashBuffer(message);
+        return this._verifySignatureHash(publicKey, sign, objectHash.getHashBuffer(message), work);
+    }
+
+    _verifySignatureHash(publicKey, sign, hash, work) {
         if (!work) {
             return signature.verify(hash, sign, publicKey);
         }
 
         // Never infer signature validity from a transaction ID or a stored status.
         // Reuse only the exact cryptographic inputs checked by this validator.
-        let checks = verifiedSignatures.get(work.shared);
+        let checks = verifiedSignatures.get(work.signatureScope);
         if (!checks) {
-            checks = new Set();
-            verifiedSignatures.set(work.shared, checks);
+            checks = new Map();
+            verifiedSignatures.set(work.signatureScope, checks);
         }
         const key = JSON.stringify([hash.toString('hex'), publicKey, sign]);
-        if (checks.has(key)) {
+        const now = Date.now();
+        if (checks.get(key) > now) {
             work.counts.sharedSignatures++;
             return true;
         }
         work.counts.signatures++;
         const start = performance.now();
         try {
-            if (!signature.verify(hash, sign, publicKey)) {
+            if (!signature.verify(hash, sign, publicKey, true)) {
                 return false;
             }
-            checks.add(key);
+            // Expiry is fixed at verification time. Refreshing an expired
+            // entry places it at the back of the FIFO eviction order.
+            checks.delete(key);
+            if (checks.size >= MAX_VERIFIED_SIGNATURES) {
+                checks.delete(checks.keys().next().value);
+            }
+            checks.set(key, now + VERIFIED_SIGNATURE_TTL_MS);
             return true;
         }
         finally {
@@ -662,22 +673,22 @@ class WalletUtils {
         });
     }
 
-    isValidAddressPublicKey(addressBase, publicKey) {
+    isValidAddressPublicKey(addressBase, publicKey, forValidation = false) {
         if (typeof addressBase !== 'string' || typeof publicKey !== 'string' || publicKey.length > MAX_BASE58_PUBLIC_KEY_LENGTH) {
             return false;
         }
 
         try {
             const decodedKey = base58.decode(publicKey);
-            return secp256k1.publicKeyVerify(decodedKey) && this.getAddressFromPublicKey(decodedKey) === addressBase;
+            return signature.publicKeyVerify(decodedKey, forValidation) && this.getAddressFromPublicKey(decodedKey) === addressBase;
         }
         catch (e) {
             return false;
         }
     }
 
-    isValidTransactionSignerKey(signer) {
-        return this.isValidAddressPublicKey(signer?.address_base, signer?.address_attribute?.key_public);
+    isValidTransactionSignerKey(signer, forValidation = false) {
+        return this.isValidAddressPublicKey(signer?.address_base, signer?.address_attribute?.key_public, forValidation);
     }
 
     hasUnboundTransactionSigner(transaction) {
@@ -713,14 +724,25 @@ class WalletUtils {
 
         const addressRepository = database.getRepository('address');
         this._sortTransactionLists(transaction);
-        //verify addresses
+        // An address can be both the base and key identifier on many rows.
+        // Only its checksum is reusable, and only inside this transaction.
+        const addresses = new Set();
+        const validAddress = address => {
+            if (!addresses.has(address)) {
+                if (!this.isValidAddress(address)) {
+                    return false;
+                }
+                addresses.add(address);
+            }
+            return true;
+        };
         if (transaction.transaction_id !== genesisConfig.genesis_transaction) {
             const outputUsedInTransaction = new Set();
             for (let i = 0; i < transaction.transaction_input_list.length; i++) {
                 const input    = transaction.transaction_input_list[i];
                 const outputID = input.output_transaction_id + ':' + input.output_position;
-                if (!this.isValidAddress(input.address_base)
-                    || !this.isValidAddress(input.address_key_identifier)
+                if (!validAddress(input.address_base)
+                    || !validAddress(input.address_key_identifier)
                     || !addressRepository.supportedVersionSet.has(input.address_version)
                     || outputUsedInTransaction.has(outputID)
                     || transactionDate < input.output_transaction_date
@@ -737,8 +759,8 @@ class WalletUtils {
 
         for (let i = 0; i < transaction.transaction_output_list.length; i++) {
             const output = transaction.transaction_output_list[i];
-            if (!this.isValidAddress(output.address_base)
-                || !this.isValidAddress(output.address_key_identifier)
+            if (!validAddress(output.address_base)
+                || !validAddress(output.address_key_identifier)
                 || !addressRepository.supportedVersionSet.has(output.address_version)) {
                 return false;
             }
@@ -756,7 +778,7 @@ class WalletUtils {
 
         const signerAddressSet = new Set();
         for (const addressSignature of transaction.transaction_signature_list) {
-            if (typeof addressSignature?.signature !== 'string' || !this.isValidTransactionSignerKey(addressSignature)) {
+            if (typeof addressSignature?.signature !== 'string' || !this.isValidTransactionSignerKey(addressSignature, !!work)) {
                 return false;
             }
             signerAddressSet.add(addressSignature.address_base);
@@ -786,15 +808,16 @@ class WalletUtils {
         }
 
         const signingTransaction = this._getTransactionSigningObject(transaction);
-        for (const addressSignature of transaction.transaction_signature_list) {
-            try {
-                if (!this.verify(addressSignature.address_attribute.key_public, addressSignature.signature, signingTransaction, work)) {
+        try {
+            const hash = objectHash.getHashBuffer(signingTransaction);
+            for (const addressSignature of transaction.transaction_signature_list) {
+                if (!this._verifySignatureHash(addressSignature.address_attribute.key_public, addressSignature.signature, hash, work)) {
                     return false;
                 }
             }
-            catch (e) {
-                return false;
-            }
+        }
+        catch (e) {
+            return false;
         }
 
         // spending an escrow output must follow the escrow rules

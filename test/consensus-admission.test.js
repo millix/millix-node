@@ -4,6 +4,7 @@ import cache from '../core/cache';
 import config from '../core/config/config';
 import console from '../core/console';
 import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
+import wallet from '../core/wallet/wallet';
 import escrow from '../core/wallet/escrow';
 import network from '../net/network';
 import peer from '../net/peer';
@@ -22,6 +23,25 @@ function setup(version) {
     return {consensus, messages, ws};
 }
 
+// Keep the real wire messages and hold each independent validation open.
+function validator(t) {
+    const {consensus, ws} = setup(config.NODE_MILLIX_VERSION);
+    const sockets = new Map();
+    const jobs = [];
+    t.mock.method(network, 'getWebSocketByID', id => sockets.get(id));
+    t.mock.method(consensus, '_validateTransaction', () => new Promise((resolve, reject) => jobs.push({resolve, reject})));
+    const connect = nodeID => {
+        const messages = [];
+        const socket = {...ws, nodeID, connectionID: 'connection-' + nodeID, send: payload => messages.push(JSON.parse(payload))};
+        sockets.set(socket.connectionID, socket);
+        const start = request_id => consensus.processTransactionValidationRequest({transaction_id: 'joined', request_id}, socket);
+        const results = () => messages.filter(m => m.type === 'transaction_validation_response').map(m => m.content);
+        return {socket, start, messages, results};
+    };
+    t.after(() => consensus.clearState());
+    return {consensus, sockets, jobs, connect};
+}
+
 for (const [version, reason] of [
     [undefined, 'missing_version'],
     ['broken', 'incompatible_version'],
@@ -31,9 +51,14 @@ for (const [version, reason] of [
     test(`validator logs and returns ${reason} for requester version ${version}`, t => {
         const {consensus, messages, ws} = setup(version);
         if (reason === 'capacity') {
+            t.mock.method(consensus, '_validateTransaction', () => new Promise(() => {}));
             for (let i = 0; i < config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX; i++) {
-                consensus._transactionValidationState['busy-' + i] = {transaction_id: 'pending-' + i};
+                consensus.processTransactionValidationRequest({transaction_id: 'pending-' + i}, {
+                    ...ws, nodeID: 'busy-' + i, connectionID: 'busy-' + i
+                });
             }
+            messages.length = 0;
+            t.after(() => consensus.clearState());
         }
         const log = t.mock.method(console, 'log', () => {});
         consensus.processTransactionValidationRequest({transaction_id: 'payment'}, ws);
@@ -51,7 +76,7 @@ for (const [version, reason] of [
 
 test('a busy requester keeps its active validation slot and can still get a cached miss', t => {
     const {consensus, messages, ws} = setup('1.22.1');
-    const validate = t.mock.method(consensus, '_validateTransactionInConsensusRound', () => {});
+    const validate = t.mock.method(consensus, '_validateTransaction', () => new Promise(() => {}));
     consensus.processTransactionValidationRequest({transaction_id: 'first'}, ws);
     const slot = consensus._transactionValidationState[ws.nodeID];
     assert.equal(slot.transaction_id, 'first');
@@ -69,6 +94,164 @@ test('a busy requester keeps its active validation slot and can still get a cach
     assert.equal(miss.request_id, undefined);
     assert.equal(validate.mock.callCount(), 1);
     assert.equal(consensus._transactionValidationState[ws.nodeID], slot);
+});
+
+test('joined peers time out independently and a retry replaces only its own attempt ID', async t => {
+    const {consensus, jobs, connect} = validator(t);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = connect('first');
+    const retry = connect('retry');
+    const remaining = connect('remaining');
+    first.start('one');
+    retry.start('two');
+    now += 1000;
+    retry.start('new');
+    remaining.start('three');
+    assert.equal(jobs.length, 1);
+    for (const [client, attempts] of [[first, ['one']], [retry, ['two', 'new']], [remaining, ['three']]]) {
+        assert.deepEqual(client.messages, attempts.map(request_id => ({
+            type: 'transaction_validation_response:joined',
+            content: {transaction_id: 'joined', type: 'validation_start', request_id}
+        })));
+    }
+
+    // The retry receives its own acknowledgment without buying extra time.
+    now += config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.deepEqual(remaining.results(), []);
+    jobs[0].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    for (const [client, request_id] of [[first, 'one'], [retry, 'new']]) {
+        assert.deepEqual(client.results(), [{
+            transaction_id: 'joined', type: 'validation_response', valid: false, cause: 'consensus_timeout', request_id
+        }]);
+    }
+    assert.deepEqual(remaining.results(), [{transaction_id: 'joined', type: 'validation_response', valid: true}]);
+    assert.deepEqual(consensus._transactionValidationState, {});
+});
+
+for (const [error, expected = error] of [
+    [new Error('read failed'), {cause: 'peer_error', transaction_id_fail: 'joined'}],
+    [{cause: 'transaction_double_spend', transaction_input_double_spend: {output_transaction_id: 'funding', output_position: 1}}]
+]) {
+    test('joined peers receive a single untagged ' + expected.cause + ' result each', async t => {
+        const {consensus, jobs, connect} = validator(t);
+        const clients = [connect('first'), connect('second')];
+        clients.forEach((client, i) => client.start('attempt-' + i));
+        assert.equal(jobs.length, 1);
+        const result = {...expected, transaction_id: 'joined', type: 'validation_response', valid: false};
+        jobs[0].reject(error);
+        await new Promise(resolve => setImmediate(resolve));
+        for (const client of clients) {
+            assert.deepEqual(client.results(), [result]);
+        }
+        assert.equal(cache.getCacheItem('validation', 'joined'), null);
+        assert.deepEqual(consensus._transactionValidationState, {});
+    });
+}
+
+test('a late final response times out only the expired requester before the watchdog runs', async t => {
+    const {jobs, connect} = validator(t);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = connect('first');
+    const later = connect('later');
+    first.start('early');
+    now += 1000;
+    later.start('late');
+    now += config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1000;
+    jobs[0].reject({cause: 'transaction_invalid'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(first.results(), [{
+        transaction_id: 'joined', type: 'validation_response', valid: false, cause: 'consensus_timeout', request_id: 'early'
+    }]);
+    assert.deepEqual(later.results(), [{
+        transaction_id: 'joined', type: 'validation_response', valid: false, cause: 'transaction_invalid'
+    }]);
+});
+
+test('a shared miss skips disconnected or reassigned sockets and triggers recovery and caching once', async t => {
+    const {consensus, jobs, sockets, connect} = validator(t);
+    const full = config.MODE_NODE_SYNC_FULL;
+    config.MODE_NODE_SYNC_FULL = true;
+    t.after(() => {
+        config.MODE_NODE_SYNC_FULL = full;
+        cache.removeCacheItem('validation', 'joined');
+    });
+    const sync = t.mock.method(peer, 'transactionSyncByWebSocket', async () => {});
+    const fetch = t.mock.method(wallet, 'requestTransactionFromNetwork', async () => {});
+    const store = t.mock.method(cache, 'setCacheItem');
+    const [offline, reassigned, live, other] = ['offline', 'reassigned', 'live', 'other'].map(connect);
+    [offline, reassigned, live, other].forEach((client, i) => client.start('attempt-' + i));
+    sockets.delete(offline.socket.connectionID);
+    reassigned.socket.nodeID = 'replacement';
+    const miss = {cause: 'transaction_not_found', transaction_id_fail: 'ancestor'};
+    jobs[0].reject(miss);
+    await new Promise(resolve => setImmediate(resolve));
+    const cached = connect('cached');
+    cached.start('later');
+    assert.equal(jobs.length, 1);
+    assert.deepEqual(offline.results(), []);
+    assert.deepEqual(reassigned.results(), []);
+    for (const client of [live, other, cached]) {
+        assert.deepEqual(client.results(), [{...miss, transaction_id: 'joined', type: 'validation_response', valid: false}]);
+    }
+    assert.equal(sync.mock.callCount(), 1);
+    assert.equal(sync.mock.calls[0].arguments[0], 'ancestor');
+    assert.ok([live.socket, other.socket].includes(sync.mock.calls[0].arguments[1]));
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(fetch.mock.calls[0].arguments[0], 'ancestor');
+    assert.equal(store.mock.callCount(), 1);
+    assert.deepEqual(consensus._transactionValidationState, {});
+});
+
+test('disconnecting a requester releases only its own connection and the last departure retires the job', async t => {
+    const {consensus, jobs, connect} = validator(t);
+    const first = connect('first');
+    const other = connect('other');
+    first.start('one');
+    other.start('two');
+    consensus.removeValidationRequester(first.socket);
+    assert.equal(consensus._transactionValidationState.first, undefined);
+    assert.equal(consensus._validationJobs.size, 1);
+    consensus.removeValidationRequester(other.socket);
+    assert.equal(consensus._validationJobs.size, 0);
+
+    const replacement = connect('replacement');
+    replacement.socket.nodeID = first.socket.nodeID;
+    replacement.start('new');
+    consensus.removeValidationRequester(first.socket);
+    assert.equal(jobs.length, 2);
+    jobs[0].reject({cause: 'transaction_not_found', transaction_id_fail: 'old'});
+    jobs[1].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(first.results(), []);
+    assert.deepEqual(other.results(), []);
+    assert.deepEqual(replacement.results(), [{transaction_id: 'joined', type: 'validation_response', valid: true}]);
+    assert.equal(cache.getCacheItem('validation', 'joined'), null);
+});
+
+test('a late completion after reset cannot answer or release the replacement job for the same payment', async t => {
+    const {consensus, jobs, connect} = validator(t);
+    const first = connect('first');
+    const other = connect('other');
+    first.start('old');
+    other.start('old-other');
+    consensus.clearState();
+    first.start('new');
+    jobs[0].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(first.results(), []);
+    assert.deepEqual(other.results(), []);
+    other.start('new-other');
+    assert.equal(jobs.length, 2);
+    jobs[1].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    for (const client of [first, other]) {
+        assert.deepEqual(client.results(), [{transaction_id: 'joined', type: 'validation_response', valid: true}]);
+    }
+    assert.deepEqual(consensus._transactionValidationState, {});
 });
 
 test('a validation deadline check immediately sends a non-voting result and releases the slot', async t => {
@@ -179,7 +362,7 @@ test('a validator cannot send a stale timeout after clearState or a disconnected
     assert.deepEqual(messages.map(message => message.content.type), ['validation_start', 'validation_start']);
 });
 
-test('a saturated validator wakes one opted-in requester per release without admitting it or retaining a transaction', async t => {
+test('a saturated validator admits peers joining a live payment and wakes one waiter per completed payment', async t => {
     const {consensus, ws, messages} = setup(config.NODE_MILLIX_VERSION);
     const recipients = new Map();
     t.mock.method(network, 'getWebSocketByID', id => recipients.get(id));
@@ -190,6 +373,13 @@ test('a saturated validator wakes one opted-in requester per release without adm
         recipients.set(current.connectionID, current);
         consensus.processTransactionValidationRequest({transaction_id: current.nodeID}, current);
     }
+    for (const id of ['joined-a', 'joined-b']) {
+        const recipient = {...ws, nodeID: id, connectionID: id};
+        recipients.set(id, recipient);
+        consensus.processTransactionValidationRequest({transaction_id: 'active-0', request_id: id}, recipient);
+        assert.deepEqual(messages.at(-1).content, {transaction_id: 'active-0', request_id: id, type: 'validation_start'});
+    }
+    assert.equal(completed.length, config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX);
     const waiting = id => {
         const recipient = {...ws, nodeID: id, connectionID: id};
         recipients.set(id, recipient);
@@ -212,6 +402,7 @@ test('a saturated validator wakes one opted-in requester per release without adm
     assert.equal(notices().length, 0);
     completed[0]();
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(messages.filter(message => message.type === 'transaction_validation_response' && message.content.valid).length, 3);
     assert.deepEqual(notices(), [{type: 'transaction_validation_available', content: {request_id: 'first-attempt'}}]);
     assert.equal(consensus._transactionValidationState.first, undefined);
     assert.equal(completed.length, config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX);

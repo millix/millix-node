@@ -610,6 +610,7 @@ export default Base => class TransactionReadMysql extends Base {
     }
 
     // Probe transaction_input_spent_output with each exact output pair.
+    // A null exclusion includes every spender when rechecking multiple payments.
     _readCompetingInputBatch(transactionID, inputs, includeShardZero) {
         const single = inputs.length === 1;
         const sources = single ? '' :
@@ -617,12 +618,12 @@ export default Base => class TransactionReadMysql extends Base {
         const probe = schema => single ? `
             SELECT i.transaction_id, i.output_transaction_id, i.output_position
             FROM ${schema}transaction_input i JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE i.output_transaction_id = ? AND i.output_position = ? AND i.transaction_id <> ?` : `
+            WHERE i.output_transaction_id = ? AND i.output_position = ? AND NOT (i.transaction_id <=> ?)` : `
             SELECT i.transaction_id, i.output_transaction_id, i.output_position
             FROM source s
             JOIN ${schema}transaction_input i ON i.output_transaction_id = s.output_transaction_id AND i.output_position = s.output_position
             JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE i.transaction_id <> ?`;
+            WHERE NOT (i.transaction_id <=> ?)`;
         const parameters = inputs.flatMap(input => [input.output_transaction_id, input.output_position]);
         parameters.push(transactionID);
         if (includeShardZero) {

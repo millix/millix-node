@@ -978,7 +978,7 @@ class Wallet {
 
     _finishVerifiedRead(transactionID, result, damaged = new Set(), unavailable) {
         if (damaged.size || unavailable) {
-            cache.removeCacheItem('validation', transactionID);
+            walletTransactionConsensus.invalidateValidationResult(transactionID);
             for (const repository of damaged) {
                 repository.clearTransactionObjectCache(transactionID);
             }
@@ -988,6 +988,8 @@ class Wallet {
             if (!result) {
                 throw {cause: 'peer_error', transaction_id_fail: transactionID};
             }
+            // A higher-priority copy can become readable without any write.
+            result.unreliable = true;
         }
         if (!result) {
             throw {cause: 'transaction_not_found', transaction_id_fail: transactionID};
@@ -1312,7 +1314,7 @@ class Wallet {
                                if (!deleted && await incompleteRepository.hasTransaction(transaction.transaction_id)) {
                                    throw Error('transaction_repair_deferred');
                                }
-                               cache.removeCacheItem('validation', transaction.transaction_id);
+                               walletTransactionConsensus.invalidateValidationResult(transaction.transaction_id);
                            }
 
                            if (![
@@ -2014,6 +2016,7 @@ class Wallet {
     }
 
     _onPeerConnectionClosed(ws) {
+        walletTransactionConsensus.removeValidationRequester(ws);
     }
 
     _doShardZeroPruning() {

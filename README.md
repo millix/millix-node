@@ -151,7 +151,22 @@ The node logs `[wallet-transaction-consensus-status] consensus backlog` at start
 
 `last_minute.net_reduction` is finalized minus received minus reopened. It tracks local activity, so shard moves, maintenance, other writers and differences in sampling time can cause it to differ from the measured rate. One double-spend finalization that reopens one dependent transaction leaves the total unchanged.
 
-`transaction_validation_count` increases once a valid consensus decision has been verified on every stored copy. A `validation timing` line describes work performed for a peer. The wallet-specific unstable count tracks matching outputs and the legacy ledger counts refresh separately.
+`transaction_validation_count` increases once a valid consensus decision has been verified on every stored copy. The wallet-specific unstable count tracks matching outputs and the legacy ledger counts refresh separately.
+
+An inbound validation occupies one slot per transaction. Peers requesting the same payment during its validation window can join even when all slots are occupied. Each gets an acknowledgment and keeps its own deadline. A retry on the same connection updates the attempt ID without extending the deadline. The validator sends the result to all connected requesters still within their deadlines. The last departure or completion frees one slot.
+
+Each validator keeps completed, conclusive decisions in memory for up to 90 seconds. Neither a hit nor a successful evidence check extends this deadline. The cache holds at most 256 results and 8 MiB of serialized evidence, evicting the oldest entries first. It skips proxy-backed decisions, time-sensitive rejections, incomplete or unreliable reads, timeouts and other abstentions. A missing transaction has its own two-second retry delay that a database write can end early.
+
+When a peer joins or repeats a request after a possible write, the validator compares the records used by the group in batches before replying. This includes the payment, its funding history, any competitors and their funding, missing records, and the set of spenders for each exact output checked. Unrelated writes and unused prefetched records leave the result intact. A quiet database lets the validator skip the comparison. This optimization assumes writes go through the node's database pools. Direct edits from external tools can go undetected.
+
+Each `validation timing` line covers one payment. `requesters` counts admissions, excluding retries on the same connection. `rechecks` counts evidence comparisons and `recheckMs` measures their total time. `restarts` counts walks repeated for a group already in progress. The `resultCache` field identifies how the validator answered.
+
+| `resultCache` | Work performed |
+| --- | --- |
+| `hit` | Replied immediately without a slot, database reads or signature checks. |
+| `rechecked` | Confirmed the evidence in batches and reused the completed decision. |
+| `invalidated` | Could not confirm a cached decision and ran validation again. |
+| `miss` | Started a fresh validation with no usable cached decision. |
 
 When a busy validator announces a vacancy, `capacityHintRequests` counts requests sent using that notice and `capacityHintAccepted` counts how many the validator admitted. These counters appear in the round logs when used. Only a validation response can contribute a vote.
 
@@ -163,7 +178,13 @@ When all slots are occupied and another eligible transaction is waiting, `draini
 * A first round with one or two votes, below half the required voter count, can yield after two validation windows without a new vote. `paused stalled round` and `resumed stalled round` identify the handoff. At most one round can pause. Fresh work gets one turn, then the next free slot goes to the paused round. It keeps its votes, validator exclusions and original watchdog deadline. Votes expire with the round.
 * Every attempt that reaches the watchdog deadline counts as stalled, including later rounds and rounds that collected most of their votes. The scheduler retains this history for one watchdog window after the cooldown.
 
-In `validation timing`, `pairedFundingReads` counts funding reads that check shard zero and retrieve the attached shard's transaction in one SQLite query. `combinedFundingLookups` counts the subset that also checks both spend indexes for the current signed input. These lookups contribute to `lookups` and `pairedLookups`, with their time included in `readMs`. Compare `readMs` and `lookupMs` together across versions. Validators verify competing spends independently on every request, including spends marked invalid locally.
+In `validation timing`, `pairedFundingReads` counts funding reads that check shard zero and retrieve the attached shard's transaction in one SQLite query. `combinedFundingLookups` counts the subset that also checks both spend indexes for the current signed input. These lookups contribute to `lookups` and `pairedLookups`, with their time included in `readMs`. Compare `readMs` and `lookupMs` together across versions. Every walk checks competing spends, including spends marked invalid locally.
+
+`signatures` counts signature checks performed for the group. `signatureMs` is part of `payloadMs`. `sharedSignatures` counts successful checks the validator reused for the same signing digest, public key and signature. Each validator can reuse up to 4,096 checks for 90 seconds from verification, including checks on common ancestors of different payments. Resetting consensus clears this history.
+
+For first requests, compare `validation timing` lines with `resultCache` set to `miss`, `sharedReads` and `sharedSignatures` both zero and similar `signatures`, `inputs` and `maxDepth`. The `verifier` field identifies the backend. On Node.js 18 or newer, installing optional dependencies lets the validator use `secp256k1-verify/native` when a matching binary is available. The builds include that binary in `build/`. If it cannot load at startup, verification uses the existing `secp256k1` package. Signing always uses the existing package.
+
+On SQLite, a batch of funding transactions or competing spenders takes one query per shard when the worker can read the address table. `readBatches` counts groups of IDs requested by the validator. It can take multiple queries to find those IDs across shards.
 
 On SQLite pools with multiple workers, wallet sync, spend queue and checkup pages share one background reader at a time. Foreground reads can pass a waiting page for up to 50 ms when a reader is available. Wallet sync reads 64 rows per page and spend queue backfill reads 32. Full scans may take longer under load.
 

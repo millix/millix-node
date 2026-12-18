@@ -43,13 +43,18 @@ test('one shard lookup returns every matching spender, including flagged rows, f
     assert.equal(query.mock.callCount(), 0);
     const rows = await repository.listCompetingTransactionInputs('target', [source('a', 0), source('b', 1), source('a', 0)]);
     assert.equal(query.mock.callCount(), 1);
-    rows.sort((a, b) => a.transaction_id.localeCompare(b.transaction_id) || a.output_position - b.output_position);
+    const order = (a, b) => a.transaction_id.localeCompare(b.transaction_id) || a.output_position - b.output_position;
+    rows.sort(order);
     assert.deepEqual(rows, [
         {transaction_id: 'invalid', ...source('a', 0)},
         {transaction_id: 'other', ...source('a', 0)},
         {transaction_id: 'other', ...source('b', 1)}
     ]);
     assert.deepEqual(await repository.listCompetingTransactionInputs('target', [source('b', 1)]), [rows[2]]);
+    const target = {transaction_id: 'target', ...source('a', 0)};
+    const all = inputs => repository.listCompetingTransactionInputs(null, inputs).then(matches => matches.sort(order));
+    assert.deepEqual(await all([source('a', 0)]), [rows[0], rows[1], target]);
+    assert.deepEqual(await all([source('a', 0), source('b', 1)]), [...rows, target]);
 });
 
 test('SQLite probes the composite spend index once per output in a full batch', {skip: isMysql}, async t => {
@@ -103,9 +108,13 @@ test('one fresh indexed probe covers shard zero and the first attached shard wit
     const late = {transaction_id: 'late', ...b};
     assert.deepEqual(await lookup(inputs), {'a:0': [first, second, {transaction_id: 'third', ...a}], 'b:1': [late]});
     assert.deepEqual(await lookup([a, b], a), {'b:1': [late]});
+    // Both stored copies of the target are visible to a recheck.
+    const all = async pairs => (await shard.listCompetingTransactionInputs(null, pairs, true)).map(row => row.transaction_id).sort();
+    assert.deepEqual(await all([a]), ['first', 'second', 'target', 'target']);
+    assert.deepEqual(await all([a, b]), ['first', 'late', 'second', 'target', 'target']);
     assert.equal(rootQueries.mock.callCount(), 0);
     const queries = probes.mock.calls.filter(call => call.arguments[0].includes('UNION ALL'));
-    assert.equal(queries.length, 3);
+    assert.equal(queries.length, 5);
     assert.equal(work.snapshot().pairedLookups, 3);
     if (!isMysql) {
         for (const {arguments: [sql, parameters]} of queries) {
@@ -149,6 +158,9 @@ test('a SQLite worker reuses probes without retaining bindings, snapshots or fai
     assert.deepEqual(await lookup([a]), []);
     assert.deepEqual(await lookup([b, a]), [late]);
     assert.deepEqual(await lookup([b, a], 'late'), []);
+    assert.deepEqual(await lookup([b, a], null), [late]);
+    assert.deepEqual(await lookup([b], 'late'), []);
+    assert.deepEqual(await lookup([b], null), [late]);
     await exec('ALTER TABLE shard_zero.transaction_input RENAME TO hidden');
     await assert.rejects(lookup([b]), /no such table/);
     await exec('ALTER TABLE shard_zero.hidden RENAME TO transaction_input');
@@ -190,6 +202,24 @@ test('a spend moving between SQLite snapshots is probed again in source-first or
         [{transaction_id: id, ...source(input.output_transaction_id, input.output_position)}]);
     assert.match(reads.mock.calls.at(-2).arguments[0], /FROM shard_zero\.transaction_input/);
     assert.match(reads.mock.calls.at(-1).arguments[0], /FROM main\.transaction_input/);
+});
+
+test('MySQL binds the optional exclusion once per shard on single and batched spend probes', async t => {
+    const a = source('a', 0);
+    const b = source('b', 1);
+    const rows = [{transaction_id: 'target', ...a}];
+    const query = t.mock.fn(async () => rows);
+    const repository = new TransactionMysql({query, shardZero: '`root`'});
+    for (const paired of [false, true]) {
+        for (const inputs of [[a], [a, b]]) {
+            assert.deepEqual(await repository.listCompetingTransactionInputs(null, inputs, paired), rows);
+            const [sql, params] = query.mock.calls.at(-1).arguments;
+            assert.equal(sql.match(/NOT \(i\.transaction_id <=> \?\)/g).length, paired ? 2 : 1);
+            assert.equal(sql.includes('`root`.transaction_input'), paired);
+            const expected = inputs.length === 1 ? ['a', 0, null] : ['a', 0, 'b', 1, null];
+            assert.deepEqual(params, paired ? expected.concat(inputs.length === 1 ? expected : [null]) : expected);
+        }
+    }
 });
 
 test('MySQL binds bounded batches and a failed batch rejects the whole competing-spend lookup', async t => {
