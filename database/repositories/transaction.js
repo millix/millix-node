@@ -12,6 +12,7 @@ import console from '../../core/console';
 import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
+import {settleDelay} from '../../core/wallet/spend-rules';
 import runTransaction from '../pool/run-transaction.cjs';
 import competingInputs from './sqlite-competing-inputs.cjs';
 import ledgerAuditSQL from './ledger-audit-sql.cjs';
@@ -2619,7 +2620,8 @@ export default class Transaction {
     }
 
     findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
-        const insertDate = Math.floor(Date.now() / 1000) - 30;
+        // a spend broadcast with it has time to arrive first
+        const insertDate = Math.floor(Date.now() / 1000) - settleDelay();
         const params = [insertDate, JSON.stringify(excludeTransactionIDList || [])];
         let expirationFilter = '';
         if (!returnHibernatedTransactions) {

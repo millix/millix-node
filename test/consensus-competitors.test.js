@@ -6,6 +6,9 @@ const source = {output_transaction_id: 'funding', output_position: 0};
 
 function setup(t) {
     const consensus = new WalletTransactionConsensus();
+    // Every spend seen in time and none final: under the spend rules too,
+    // their dates decide. test/consensus-late-spend.test.js covers the rest.
+    consensus._readSpendStanding = async ids => new Map(ids.map(id => [id, {final: false, firstSeen: 0}]));
     const pairs = {};
     for (const id of ['competitor', 'target']) {
         pairs[id] = {

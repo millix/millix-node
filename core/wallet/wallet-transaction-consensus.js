@@ -26,6 +26,7 @@ import ValidationResultCache, {
 } from './validation-result-cache';
 import backlogMetrics from '../backlog-metrics';
 import {countBacklog} from '../../database/repositories/eligible-backlog';
+import {isFinalRecord, OUTPUT_EXPIRY_START, rankSpends, spendRulesActive} from './spend-rules';
 
 
 const MAX_VALIDATOR_RETRY_WAIT = 60 * 1000;
@@ -613,7 +614,29 @@ export class WalletTransactionConsensus {
             }
         }
 
-        for (const {transactionID, transaction} of _.sortBy(candidates, ['time', 'transactionID'])) {
+        let order = _.sortBy(candidates, ['time', 'transactionID']);
+        if (spendRulesActive()) {
+            let standing;
+            try {
+                standing = await this._readSpendStanding(candidates.map(candidate => candidate.transactionID));
+            }
+            catch (error) {
+                return unavailable(targetID);
+            }
+            this._checkValidationTime(context, depth);
+            // A spend this node has not stored counts as seen now: whether
+            // it is late changes with time, and so can this verdict.
+            if ([...standing.values()].some(({firstSeen}) => firstSeen == null)) {
+                context.work.uncacheable = true;
+            }
+            order = rankSpends(candidates.map(candidate => ({...candidate, ...standing.get(candidate.transactionID)})));
+            if (!order) {
+                // Every spend is late and none is final here. Nodes that saw
+                // them in time decide; this one abstains.
+                return unavailable(targetID);
+            }
+        }
+        for (const {transactionID, transaction} of order) {
             // Reaching the caller's own position just lets it continue checking
             // the rest of its inputs. It has not yet proved this transaction.
             if (transactionID === targetID) {
@@ -1009,6 +1032,10 @@ export class WalletTransactionConsensus {
         const sources = new Map();
         const sourceIDs = new Set(transaction.transaction_input_list.map(input => input.output_transaction_id));
         const spendReference = input => _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id']);
+        // A spend's date must fall within TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN
+        // of its source's date, which the input states. Hold the input to it.
+        const bindDates = spendRulesActive() &&
+                          walletUtils.getTransactionDateFromNormalizedObject(transaction).getTime() > OUTPUT_EXPIRY_START * 1000;
         for (const input of transaction.transaction_input_list) {
             this._checkValidationTime(context, depth);
             context.work.counts.inputs++;
@@ -1026,6 +1053,10 @@ export class WalletTransactionConsensus {
             if (output.address_base !== input.address_base || output.address_version !== input.address_version ||
                 output.address_key_identifier !== input.address_key_identifier) {
                 throw {cause: 'transaction_invalid', transaction_id_fail: transactionID, message: 'invalid input address'};
+            }
+            if (bindDates && Number(input.output_transaction_date) !==
+                Math.floor(walletUtils.getTransactionDateFromNormalizedObject(source).getTime() / 1000)) {
+                throw {cause: 'transaction_invalid', transaction_id_fail: transactionID, message: 'invalid input date'};
             }
             inputTotalAmount += output.amount;
 
@@ -2444,9 +2475,7 @@ export class WalletTransactionConsensus {
     // another final transaction here already spends, or none. A read error
     // rejects: the write waits rather than risk spending an output twice.
     async _findFinalCompetitor(transaction) {
-        const repositories = [SHARD_ZERO_NAME, ...Object.keys(database.shards).filter(id => id !== SHARD_ZERO_NAME)]
-            .map(id => database.getRepository('transaction', id))
-            .filter(Boolean);
+        const repositories = this._transactionRepositories();
         const spends = new Map([[transaction.transaction_id, transaction.transaction_input_list]]);
         for (const sourceID of new Set(transaction.transaction_input_list.map(input => input.output_transaction_id))) {
             for (const repository of repositories) {
@@ -2458,15 +2487,7 @@ export class WalletTransactionConsensus {
             }
         }
 
-        const isFinal = async id => {
-            for (const repository of repositories) {
-                const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
-                if (stored?.is_stable === 1 && stored.status !== 3 && outputs.length && outputs.every(output => output.is_double_spend !== 1)) {
-                    return true;
-                }
-            }
-            return false;
-        };
+        const isFinal = async id => (await this._readSpendStanding([id])).get(id).final;
         for (const [spendID, inputs] of spends) {
             const byOutput = await this._lookupSpenders(inputs, spendID);
             for (const input of inputs) {
@@ -2481,6 +2502,34 @@ export class WalletTransactionConsensus {
             }
         }
         return null;
+    }
+
+    _transactionRepositories() {
+        return [SHARD_ZERO_NAME, ...Object.keys(database.shards).filter(id => id !== SHARD_ZERO_NAME)]
+            .map(id => database.getRepository('transaction', id))
+            .filter(Boolean);
+    }
+
+    // For each spend: final, if some stored copy here is final, and
+    // firstSeen, the earliest create_date of its copies, or null when this
+    // node has not stored it. A read error rejects.
+    async _readSpendStanding(transactionIDs) {
+        const repositories = this._transactionRepositories();
+        const standing = new Map();
+        for (const id of transactionIDs) {
+            const known = {final: false, firstSeen: null};
+            for (const repository of repositories) {
+                const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
+                if (stored) {
+                    known.final ||= isFinalRecord(stored, outputs);
+                    if (Number.isFinite(stored.create_date)) {
+                        known.firstSeen = Math.min(known.firstSeen ?? Infinity, stored.create_date);
+                    }
+                }
+            }
+            standing.set(id, known);
+        }
+        return standing;
     }
 
     async _persistValid(transactionID, transaction) {

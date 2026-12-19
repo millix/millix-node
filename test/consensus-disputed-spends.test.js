@@ -7,7 +7,7 @@ import secp256k1 from 'secp256k1';
 import {isMysql} from './database';
 import {failedFundingChildren, setup, setupTracked, useDiskProofs, validationTimings} from './consensus-fixture';
 import {openLedger} from './transaction-ledger';
-import {buildTransaction, escrowInput, newKey, walletAddress} from './helper';
+import {buildTransaction, escrowInput, newKey, spendRules, walletAddress} from './helper';
 import cache from '../core/cache';
 import config from '../core/config/config';
 import console from '../core/console';
@@ -678,7 +678,10 @@ test('a finalized double spend still needs independent evidence on the next vali
     }
 });
 
+// Before the spend rules. With them, the finalized spend wins: see
+// test/consensus-late-spend.test.js.
 test('a verified stable write cannot hide an earlier competing spend from a new validator request', {timeout: 30000}, async t => {
+    spendRules(t, null);
     const {main, consensus, funding, input, refresh, payment, markInvalid, request} = await setup(t);
     const target = await payment();
     await consensus._persistValid(target.transaction_id, target);

@@ -6,6 +6,7 @@ import ntp from '../ntp';
 import database from '../../database/database';
 import walletUtils from './wallet-utils';
 import {compactSnapshot, recordDigest, restoreCompact} from './compact-validation-evidence';
+import {spendRulesActive} from './spend-rules';
 
 export const LIFETIME_MS = 90000;
 const DISPUTE_LIFETIME_MS = 2 * 60 * 60 * 1000;
@@ -14,7 +15,7 @@ const MAX_VERDICTS = 65536;
 const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
 // Increment when verification semantics change independently of the settings.
-const PROOF_VERSION = 1;
+const PROOF_VERSION = 2;
 
 function validationRules() {
     const addresses = database.getRepository('address');
@@ -27,7 +28,9 @@ function validationRules() {
         config.TRANSACTION_INPUT_MAX, config.TRANSACTION_OUTPUT_MAX, config.TRANSACTION_PARENT_MAX,
         config.TRANSACTION_SIGNATURE_MAX, config.BRIDGE_TRANSACTION_VERSION_BURN,
         config.BRIDGE_TRANSACTION_VERSION_MINT, config.ADDRESS_VERSION_BRIDGE,
-        config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX
+        config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX,
+        // a verdict from before activation does not hold after it
+        config.CONSENSUS_SPEND_RULES_ACTIVATION_DATE, config.CONSENSUS_SPEND_SETTLE_WINDOW, spendRulesActive()
     ];
 }
 

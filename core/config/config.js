@@ -55,6 +55,8 @@ const const_value_default = {
     'ESCROW_ACTIVATION_DATE'    : null,
     // null: the network's default below
     'ESCROW_MULTISIG_ACTIVATION_DATE': null,
+    // null: the network's default below
+    'CONSENSUS_SPEND_RULES_ACTIVATION_DATE': null,
 
     // brokers (net/broker/broker.js). CLOUD_BROKER_LIST holds the brokers
     // this node knows as {address, public_key}; the first one sells this
@@ -893,6 +895,16 @@ export const TRANSACTION_CLOCK_SKEW_TOLERANCE                  = 10;
 export const TRANSACTION_PROGRESSIVE_SYNC_TIMESPAN             = 60;
 export const TRANSACTION_OUTPUT_REFRESH_OLDER_THAN             = 10;
 export const TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN              = 10;
+// the rules for competing spends (core/wallet/spend-rules.js) apply from
+// this time on, read on the node's own clock: never from a transaction date,
+// which its signer chooses. null: not scheduled yet.
+export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK = null;
+export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK = null;
+export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE              = getConstValue('CONSENSUS_SPEND_RULES_ACTIVATION_DATE') ?? (MODE_TEST_NETWORK ? CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK : CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK);
+// seconds. under those rules a spend this node first saw more than this
+// after its signed date is late, and a transaction waits this long after
+// this node first saw it before its own consensus round starts.
+export const CONSENSUS_SPEND_SETTLE_WINDOW                     = 120;
 export const NODE_CONNECTION_INBOUND_MAX                       = 60;
 export const NODE_CONNECTION_OUTBOUND_MAX                      = 60;
 export const NODE_CONNECTION_PUBLIC_PERCENT                    = 0.2;
@@ -1364,6 +1376,8 @@ export default {
     TRANSACTION_PROGRESSIVE_SYNC_TIMESPAN,
     TRANSACTION_OUTPUT_REFRESH_OLDER_THAN,
     TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN,
+    CONSENSUS_SPEND_RULES_ACTIVATION_DATE,
+    CONSENSUS_SPEND_SETTLE_WINDOW,
     NETWORK_LONG_TIME_WAIT_MAX,
     NETWORK_SHORT_TIME_WAIT_MAX,
     WALLET_ADDRESS_GENERATE_MAX,

@@ -4,6 +4,7 @@ import {promisify} from 'node:util';
 import {Database} from '../database/database';
 import {countBacklog} from '../database/repositories/eligible-backlog';
 import {isMysql, openTestDatabase} from './database';
+import {settleDelay} from '../core/wallet/spend-rules';
 
 test('eligible backlog matches selection across wallet keys and the global fallback', async t => {
     const db = await openTestDatabase(t, 'shard');
@@ -11,7 +12,7 @@ test('eligible backlog matches selection across wallet keys and the global fallb
     const write = isMysql ? db.query.bind(db) : promisify(db.run).bind(db);
     const now = Math.floor(Date.now() / 1000);
     t.mock.method(Date, 'now', () => now * 1000);
-    const insert = async (id, keys, {status = 1, date = now, age = 31, stable = 0, outputStable = stable} = {}) => {
+    const insert = async (id, keys, {status = 1, date = now, age = settleDelay() + 1, stable = 0, outputStable = stable} = {}) => {
         await write('INSERT INTO \`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, status, create_date, is_stable)' +
             " VALUES (?, 's', ?, 'n', 'h', ?, ?, ?)", [id, date, status, now - age, stable]);
         for (const [position, key] of keys.entries()) {
@@ -21,7 +22,7 @@ test('eligible backlog matches selection across wallet keys and the global fallb
     };
     await insert('general', ['other']);
     await insert('both', ['local', 'local', 'external']);
-    await insert('too-new', ['other'], {age: 30});
+    await insert('too-new', ['other'], {age: settleDelay()});
     await insert('new-wallet', ['local', 'external', 'external'], {age: 1});
     await insert('invalid', ['other'], {status: 3});
     await insert('invalid-wallet', ['external'], {status: 3});

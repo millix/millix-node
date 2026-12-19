@@ -2,6 +2,7 @@ import config from '../../core/config/config';
 import ntp from '../../core/ntp';
 import {marks} from '../../core/wallet/ledger-read';
 import {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
+import {settleDelay} from '../../core/wallet/spend-rules';
 
 // Count the union of getWalletUnstableTransactions and findUnstableTransaction
 // on this shard, regardless of which key gets first pick. Use two indexed
@@ -10,7 +11,7 @@ import {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 export async function countBacklog(repository, walletKeys = [], excluded = [], fullValidation = config.MODE_NODE_VALIDATION_FULL) {
     const keys = [...new Set(walletKeys)].filter(key => key != null);
     const mysql = config.DATABASE_ENGINE === 'mysql';
-    let parameters = [Math.floor(Date.now() / 1000) - 30];
+    let parameters = [Math.floor(Date.now() / 1000) - settleDelay()];
     let eligible = 't.is_stable = 0 AND t.status <> 3 AND t.create_date < ?';
     if (!fullValidation) {
         eligible += ` AND (t.transaction_date > ? OR EXISTS (

@@ -35,6 +35,15 @@ export function now() {
     return Math.floor(Date.now() / 1000);
 }
 
+// the rules for competing spends (core/wallet/spend-rules.js) from the given
+// time on the node's clock (seconds), or never (null), for one test. A test
+// that depends on them sets them: the network's date can pass.
+export function spendRules(t, activation = 0) {
+    const previous = config.CONSENSUS_SPEND_RULES_ACTIVATION_DATE;
+    config.CONSENSUS_SPEND_RULES_ACTIVATION_DATE = activation;
+    t.after(() => config.CONSENSUS_SPEND_RULES_ACTIVATION_DATE = previous);
+}
+
 /**
  * a key pair the way the node uses them: private_key is a 32 byte buffer,
  * public_key the base58 compressed public key, address_base its address.

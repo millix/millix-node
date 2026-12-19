@@ -7,6 +7,7 @@ import console from '../../../core/console';
 import ntp from '../../../core/ntp';
 import cache from '../../../core/cache';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
+import {settleDelay} from '../../../core/wallet/spend-rules';
 import {singleValidationQuery} from '../validation-metadata';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
@@ -767,7 +768,7 @@ export default Base => class TransactionReadMysql extends Base {
     // for, only those not yet expired or with an unbound signer
     findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
         const excluded   = excludeTransactionIDList || [];
-        const parameters = [Math.floor(Date.now() / 1000) - 30, ...excluded];
+        const parameters = [Math.floor(Date.now() / 1000) - settleDelay(), ...excluded];
         let expiration   = '';
         if (!returnHibernatedTransactions) {
             expiration = ' AND (t.transaction_date > ? OR EXISTS (SELECT 1 FROM transaction_signature s WHERE s.transaction_id = t.transaction_id AND s.status = ?))';

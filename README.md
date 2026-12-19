@@ -169,6 +169,22 @@ The validator can reuse a proven `transaction_invalid`, `transaction_invalid_amo
 
 The child decision references the original evidence, including competing spends and stable leaves. It expires no later than that evidence. A write triggers a comparison of the affected snapshots before reuse. If a later branch touches a skipped transaction or conflicts with one of its inputs, the validator retries the walk with funding shortcuts disabled. Evicting a snapshot also removes decisions that depend on it.
 
+#### Competing spends
+
+When two transactions spend the same output, the earlier transaction date wins. The signer chooses that date, so on its own it cannot rank a spend revealed long after its competitor was finalized. The node guards against that case in three ways:
+
+- It never writes a transaction stable while another transaction it has already finalized spends one of the same outputs, whatever its peers vote. The same check covers each unstable source that the write would make final. It logs `not finalized: a competing spend is already final` with both IDs and the output, and asks again five minutes later.
+- It hibernates a transaction only after finalizing it, and only once 10 minutes have passed since it first saw the transaction. Its validation queue orders transactions by when it first saw them, then by date.
+- The `ledger_audit` job reads each shard, about six pages of 5,000 inputs a minute. It logs the first 50 findings of each pass, as `[ledger-audit] output spent by more than one final transaction` or `[ledger-audit] input date is not the date of its source`. At the end of each pass, `[ledger-audit] pass complete` gives the totals. It changes nothing.
+
+From `CONSENSUS_SPEND_RULES_ACTIVATION_DATE`, read on the node's own clock, validators rank competing spends by more than their dates:
+
+1. A spend this node has finalized wins.
+2. Next come spends the node first saw within `CONSENSUS_SPEND_SETTLE_WINDOW` (2 minutes) of their date, earliest date first.
+3. A late spend wins only if every spend ranked above it is proven invalid. If every spend is late and none is final, the validator abstains with `peer_error`, leaving the decision to nodes that saw the spends in time.
+
+After activation the validator also rejects an input whose stated source date (`output_transaction_date`) is not its source's transaction date (`transaction_invalid`, `invalid input date`). A transaction then waits the settle window, not 30 seconds, after the node first saw it before its own consensus round starts. The wallet's own transactions are not delayed. No activation date is scheduled yet. Every node must use the same date, so the node never loads it from the config table.
+
 #### Persistent rejection proofs
 
 The node also saves independently proven rejections and the evidence needed to check them in `millix_validation_proofs.sqlite` in the node's data folder. SQLite and MySQL nodes both use this local file. Replying to a peer leaves the ledger's transaction status, stability and double-spend flags unchanged. The cache uses a separate private authentication key in `millix_validation_proofs.key`. Losing the key discards the old proofs. If the cache is unavailable the validator continues with memory and ordinary validation.

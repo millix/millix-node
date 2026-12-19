@@ -9,6 +9,7 @@ import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-cons
 import wallet from '../core/wallet/wallet';
 import database from '../database/database';
 import Transaction from '../database/repositories/transaction';
+import {settleDelay} from '../core/wallet/spend-rules';
 
 const schema = readFileSync(path.join(__dirname, '../scripts/initialize-millix-shard-sqlite3.sql'), 'utf8');
 const walletKey = 'wallet-key';
@@ -45,6 +46,9 @@ async function setup(t, consensus = new WalletTransactionConsensus()) {
     return {main, other, consensus, now: Math.floor(Date.now() / 1000)};
 }
 
+// first seen long enough ago for the global queue, whatever the spend rules
+const settled = now => now - settleDelay() - 30;
+
 function runSQL(connection, sql, parameters) {
     return new Promise((resolve, reject) => connection.run(sql, parameters, error => error ? reject(error) : resolve()));
 }
@@ -65,7 +69,7 @@ test('with local wallet priority disabled, picks the oldest wallet candidate acr
     t.after(() => config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = previousPriority);
     config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET = false;
     const fallback = t.mock.method(main, 'findUnstableTransaction');
-    await addTransaction(main, 'older-non-wallet', now - 240, now - 60);
+    await addTransaction(main, 'older-non-wallet', now - 240, settled(now));
     await addTransaction(main, 'newer-wallet', now - 60, now, walletKey);
     await addTransaction(main, 'wallet-b', now - 180, now, externalKey);
     await addTransaction(other, 'wallet-z', now - 180, now, externalKey);
@@ -106,7 +110,7 @@ test('with local wallet priority enabled, selects local, external, then general 
     await addTransaction(other, 'older-local', now - 90, now, walletKey);
     await addTransaction(main, 'newer-external', now - 120, now, externalKey);
     await addTransaction(other, 'older-external', now - 180, now, externalKey);
-    await addTransaction(main, 'general', now - 240, now - 60);
+    await addTransaction(main, 'general', now - 240, settled(now));
 
     const [local, isLocalWalletTransaction] = await consensus._selectPendingTransaction(consensus._validationReservations);
     assert.equal(local.transaction_id, 'older-local');
@@ -133,13 +137,13 @@ test('picks the oldest eligible fallback across shards with more than 1000 exclu
     }
     consensus._consensusRoundState.tracked = {active: true};
     consensus.getRetryTransactionList().deferred = Date.now() + 60_000;
-    await addTransaction(main, 'newer', now - 90, now - 60);
-    await addTransaction(main, 'general-b', now - 120, now - 60);
-    await addTransaction(other, 'general-z', now - 120, now - 60);
-    await addTransaction(other, 'general-a', now - 120, now - 60);
-    await addTransaction(other, 'rejected-1099', now - 180, now - 60);
-    await addTransaction(other, 'tracked', now - 181, now - 60);
-    await addTransaction(other, 'deferred', now - 182, now - 60);
+    await addTransaction(main, 'newer', now - 90, settled(now));
+    await addTransaction(main, 'general-b', now - 120, settled(now));
+    await addTransaction(other, 'general-z', now - 120, settled(now));
+    await addTransaction(other, 'general-a', now - 120, settled(now));
+    await addTransaction(other, 'rejected-1099', now - 180, settled(now));
+    await addTransaction(other, 'tracked', now - 181, settled(now));
+    await addTransaction(other, 'deferred', now - 182, settled(now));
     await addTransaction(other, 'just-synced', now - 183, now);
 
     const [selected, isWalletTransaction] = await consensus._selectPendingTransaction(consensus._validationReservations);
@@ -150,7 +154,7 @@ test('picks the oldest eligible fallback across shards with more than 1000 exclu
 test('rechecks wallet priority when refreshing rejected transactions makes one eligible', async t => {
     const {main, other, consensus, now} = await setup(t);
     const fallback = t.mock.method(main, 'findUnstableTransaction');
-    await addTransaction(main, 'older-non-wallet', now - 180, now - 60);
+    await addTransaction(main, 'older-non-wallet', now - 180, settled(now));
     await addTransaction(other, 'wallet-reset', now - 120, now, walletKey);
     await addTransaction(other, 'wallet-still-deferred', now - 121, now, walletKey);
     consensus.getRejectedTransactionList().add('wallet-reset').add('wallet-still-deferred');
@@ -165,7 +169,7 @@ test('rechecks wallet priority when refreshing rejected transactions makes one e
 for (const [query, key] of [['getWalletUnstableTransactions', walletKey], ['findUnstableTransaction', 'non-wallet-key']]) {
     test(`a shard failure during ${query} aborts the selection`, async t => {
         const {main, other, consensus, now} = await setup(t);
-        await addTransaction(main, 'candidate-on-healthy-shard', now - 120, now - 60, key);
+        await addTransaction(main, 'candidate-on-healthy-shard', now - 120, settled(now), key);
         t.mock.method(other, query, async() => {
             throw new Error('test shard read failure');
         });

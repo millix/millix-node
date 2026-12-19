@@ -25,6 +25,7 @@ import signature from '../core/crypto/signature';
 import wallet from '../core/wallet/wallet';
 import walletSync from '../core/wallet/wallet-sync';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../core/wallet/wallet-utils';
+import {settleDelay} from '../core/wallet/spend-rules';
 
 const transactionDate = ntp.now().getTime() / 1000;
 const addressVersion  = config.MODE_TEST_NETWORK ? 'lal' : '0a0';
@@ -807,7 +808,7 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
             const copyWithoutMarker = _.cloneDeep(moved);
             copyWithoutMarker.transaction_signature_list.find(signer => signer.address_base === owner.address_base).status = 1;
             assert.equal(transactions.isSameTransactionObject(_.cloneDeep(pending), copyWithoutMarker), false);
-            await runSQL(mainDB, 'UPDATE `transaction` SET create_date = ? WHERE transaction_id = ?', [date - 60, invalid.transaction_id]);
+            await runSQL(mainDB, 'UPDATE `transaction` SET create_date = ? WHERE transaction_id = ?', [date - settleDelay() - 30, invalid.transaction_id]);
             assert.deepEqual((await transactions.findUnstableTransaction([], false)).map(row => row.transaction_id), [invalid.transaction_id]);
 
             const acceptLegitimate = async () => {
