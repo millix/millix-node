@@ -45,6 +45,21 @@ export function rankSpends(candidates, now) {
     return order.length && order[0].rank === 2 ? null : order;
 }
 
+// An output that more than one final transaction spends on this node, as the
+// ledger audit finds it: the spend to keep and the ones to invalidate, ranked
+// as the rules rank spends none of which is final. A spend seen in time beats
+// a late one; among spends seen in time the earliest date wins. When this
+// node saw none of them in time, as when it synced them later, it cannot
+// tell which one the network saw first and gives no plan (null).
+// spends: {transactionID, time, firstSeen}.
+export function finalConflictPlan(spends, now) {
+    const order = rankSpends(spends.map(spend => ({...spend, final: false})), now);
+    if (!order?.length) {
+        return null;
+    }
+    return {keep: order[0].transactionID, invalidate: order.slice(1).map(spend => spend.transactionID)};
+}
+
 // Before this date (seconds) outputs did not expire (wallet-utils), so the
 // source date an input states decided nothing.
 export const OUTPUT_EXPIRY_START = 1597838399;

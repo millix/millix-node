@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import config from '../core/config/config';
 import ntp from '../core/ntp';
-import {isTimely, rankSpends, settleDelay, spendRulesActive} from '../core/wallet/spend-rules';
+import {finalConflictPlan, isTimely, rankSpends, settleDelay, spendRulesActive} from '../core/wallet/spend-rules';
 
 const W = config.CONSENSUS_SPEND_SETTLE_WINDOW;
 const NOW = 2000000000;
@@ -53,4 +53,15 @@ test('a final spend first, then timely spends by date, then late ones', () => {
 test('only late spends and none final: no order', () => {
     assert.equal(rankSpends([spend('a', NOW - 100, W + 1), spend('b', NOW - W - 1, null)], NOW), null);
     assert.deepEqual(ids(rankSpends([spend('a', NOW - 100, W + 1), spend('b', NOW - 90, W + 1, true)], NOW)), ['b', 'a']);
+});
+
+test('two final spends of one output: keep the one seen in time, earliest date first, and none when neither was', () => {
+    // the hidden spend has the earlier date but this node saw it a year late
+    assert.deepEqual(finalConflictPlan([spend('hidden', NOW - 400, 365 * 86400, true), spend('spread', NOW - 300, 5, true)], NOW),
+        {keep: 'spread', invalidate: ['hidden']});
+    // both seen in time: the earliest date, as the rules before activation
+    assert.deepEqual(finalConflictPlan([spend('b', NOW - 300, 5, true), spend('a', NOW - 301, 9, true), spend('c', NOW - 299, W + 1, true)], NOW),
+        {keep: 'a', invalidate: ['b', 'c']});
+    // a node that synced both later cannot tell
+    assert.equal(finalConflictPlan([spend('a', NOW - 400, W + 1, true), spend('b', NOW - 300, 86400, true)], NOW), null);
 });

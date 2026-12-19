@@ -2510,20 +2510,26 @@ export class WalletTransactionConsensus {
             .filter(Boolean);
     }
 
-    // For each spend: final, if some stored copy here is final, and
-    // firstSeen, the earliest create_date of its copies, or null when this
-    // node has not stored it. A read error rejects.
+    // For each spend: final, if some stored copy here is final; firstSeen,
+    // the earliest create_date of its copies, or null when this node has not
+    // stored it; date, its signed date in seconds as stored, or null. A read
+    // error rejects.
     async _readSpendStanding(transactionIDs) {
         const repositories = this._transactionRepositories();
         const standing = new Map();
         for (const id of transactionIDs) {
-            const known = {final: false, firstSeen: null};
+            const known = {final: false, firstSeen: null, date: null};
             for (const repository of repositories) {
                 const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
                 if (stored) {
                     known.final ||= isFinalRecord(stored, outputs);
                     if (Number.isFinite(stored.create_date)) {
                         known.firstSeen = Math.min(known.firstSeen ?? Infinity, stored.create_date);
+                    }
+                    // getTransaction gives the date as a Date
+                    const date = stored.transaction_date == null ? NaN : Math.floor(new Date(stored.transaction_date).getTime() / 1000);
+                    if (Number.isFinite(date)) {
+                        known.date ??= date;
                     }
                 }
             }

@@ -5,8 +5,9 @@
 // spends an output of those transactions, so all spenders of one output are
 // always read together. own and zero are schema prefixes ('main.',
 // 'shard_zero.', '' or 'millix.'); zero is null when shard zero is not
-// reachable from this connection. Transactions dated before 1597838399, when
-// outputs started to expire, are left out of the input-date check.
+// reachable from this connection. Transactions dated 1597838399 or earlier,
+// before outputs started to expire (wallet-utils), are left out of the
+// input-date check, as the validator leaves them out.
 const OUTPUT_EXPIRY_START = 1597838399;
 
 function range(bounded) {
@@ -51,7 +52,7 @@ module.exports = function ledgerAuditSQL({own, zero}, pageSize) {
                       JOIN ${own}\`transaction\` t ON t.transaction_id = i.transaction_id
                       LEFT JOIN ${own}\`transaction\` s ON s.transaction_id = i.output_transaction_id
                       ${zero ? `LEFT JOIN ${zero}\`transaction\` z ON z.transaction_id = i.output_transaction_id` : ''}
-                      WHERE ${range(bounded)} AND t.status <> 3 AND t.transaction_date >= ${OUTPUT_EXPIRY_START}
+                      WHERE ${range(bounded)} AND t.status <> 3 AND t.transaction_date > ${OUTPUT_EXPIRY_START}
                         AND ${source} IS NOT NULL AND i.output_transaction_date <> ${source}
                       ORDER BY i.output_transaction_id, i.output_position, i.transaction_id`,
                 repeat: 1

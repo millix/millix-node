@@ -175,7 +175,7 @@ When two transactions spend the same output, the earlier transaction date wins. 
 
 - It never writes a transaction stable while another transaction it has already finalized spends one of the same outputs, whatever its peers vote. The same check covers each unstable source that the write would make final. It logs `not finalized: a competing spend is already final` with both IDs and the output, and asks again five minutes later.
 - It hibernates a transaction only after finalizing it, and only once 10 minutes have passed since it first saw the transaction. Its validation queue orders transactions by when it first saw them, then by date.
-- The `ledger_audit` job reads each shard, about six pages of 5,000 inputs a minute. It logs the first 50 findings of each pass, as `[ledger-audit] output spent by more than one final transaction` or `[ledger-audit] input date is not the date of its source`. At the end of each pass, `[ledger-audit] pass complete` gives the totals. It changes nothing.
+- The `ledger_audit` job reads each shard, about six pages of 5,000 inputs a minute. It logs the first 50 findings of each pass, as `[ledger-audit] output spent by more than one final transaction` or `[ledger-audit] input date is not the date of its source`. At the end of each pass, `[ledger-audit] pass complete` gives the totals. It changes nothing. For each output that more than one final transaction spends, it proposes the spend to keep and the spends to invalidate, ranked by the rules below as if none of them were final: a spend this node saw in time beats a late one, then the earliest date wins. A node that saw none of them in time, such as one that synced them later, proposes nothing (`keep` is null) and counts the output as `undecided`. The private API `get_ledger_audit_report` returns the last completed pass of each shard, with up to 1,000 of these plans, and the progress of the pass under way.
 
 From `CONSENSUS_SPEND_RULES_ACTIVATION_DATE`, read on the node's own clock, validators rank competing spends by more than their dates:
 
@@ -184,6 +184,13 @@ From `CONSENSUS_SPEND_RULES_ACTIVATION_DATE`, read on the node's own clock, vali
 3. A late spend wins only if every spend ranked above it is proven invalid. If every spend is late and none is final, the validator abstains with `peer_error`, leaving the decision to nodes that saw the spends in time.
 
 After activation the validator also rejects an input whose stated source date (`output_transaction_date`) is not its source's transaction date (`transaction_invalid`, `invalid input date`). A transaction then waits the settle window, not 30 seconds, after the node first saw it before its own consensus round starts. The wallet's own transactions are not delayed. No activation date is scheduled yet. Every node must use the same date, so the node never loads it from the config table.
+
+Before the date is set:
+
+1. Upgrade the nodes to a release with these changes. Until the date they vote as before.
+2. Once a pass completes, read `get_ledger_audit_report` on nodes that were online when the spends were made. Invalidate each plan's `invalidate` spends with `invalidate_transaction` on every node that holds them. Transactions that spend their outputs go back to validation. For an output undecided on one node, use the plan of a node that saw its spends in time.
+3. Check `misdated`. From the date, a validator rejects a transaction with a misdated input whenever it validates it. Stable transactions are not validated again unless a competing spend contests them, so the count that matters is that of unstable or contested transactions.
+4. Set the date in a release, on the test network first (`CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK`), then on the main network (`CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK`), once most validators run a release with the rules.
 
 #### Persistent rejection proofs
 

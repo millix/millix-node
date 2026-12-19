@@ -1079,6 +1079,15 @@
       "version_released": "1.27.0",
       "permission": "{\"require_identity\": true, \"private\": true}",
       "enable": true
+    },
+    {
+      "id": "BNb06JCMW8nAfcHU",
+      "name": "get_ledger_audit_report",
+      "description": "returns what the ledger audit found on this node: for each shard, the last completed pass, with the outputs that more than one final transaction spends, each with the spend to keep and the spends to invalidate, and the pass under way. it changes nothing",
+      "method": "GET",
+      "version_released": "1.27.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }

@@ -4,12 +4,14 @@ import {mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
+import _ from 'lodash';
 import {isMysql} from './database';
 import {setup} from './consensus-fixture';
 import {SHARD_ID, VERSION} from './helper';
 import config from '../core/config/config';
 import console from '../core/console';
-import {LedgerAudit} from '../core/wallet/ledger-audit';
+import ledgerAudit, {LedgerAudit} from '../core/wallet/ledger-audit';
+import auditReportAPI from '../api/BNb06JCMW8nAfcHU/index';
 
 // Two spends of the first output of the fixture's funding, both final: the
 // trace a late double spend leaves. A third and a fourth spend of it are no
@@ -71,6 +73,19 @@ test('an input that claims another date than the output it spends is reported, u
     }]);
 });
 
+test('inputs of a transaction dated 1597838399 or earlier, when outputs did not expire, are not checked', async t => {
+    const {main, funding, input, sign, save} = await setup(t);
+    const claimed = funding.transaction_date + 1;
+    const spendAt = async (position, date) => {
+        const spent = {...input(funding, position), output_transaction_date: claimed};
+        return save(sign([spent], [spent.amount - config.TRANSACTION_FEE_PROXY], VERSION.transaction_signed, date));
+    };
+    await spendAt(0, 1597838399);
+    const checked = await spendAt(1, 1597838400);
+    const {misdated} = await main.auditSpendPage('', 100);
+    assert.deepEqual(misdated.map(found => found.transaction_id), [checked.transaction_id]);
+});
+
 test('pages never split the spenders of one output', async t => {
     const {main, conflict} = await doubleFinalized(t);
     for (const pageSize of [1, 2, 3]) {
@@ -116,7 +131,7 @@ test('a shard that reaches shard zero also checks the spends stored there', {tim
 });
 
 test('the job reads a few pages per run and logs its findings and a summary of each pass', async t => {
-    const {main, conflict} = await doubleFinalized(t);
+    const {main, conflict, first, second} = await doubleFinalized(t);
     const log = t.mock.method(console, 'log', () => {});
     const audit = new LedgerAudit();
     const passes = () => log.mock.calls.filter(call => call.arguments[0] === '[ledger-audit] pass complete');
@@ -127,11 +142,16 @@ test('the job reads a few pages per run and logs its findings and a summary of e
     }
     assert.ok(runs > 1);
     const findings = log.mock.calls.filter(call => call.arguments[0] === '[ledger-audit] output spent by more than one final transaction');
-    assert.deepEqual(findings.map(call => JSON.parse(call.arguments[2])), [conflict]);
+    const found = findings.map(call => JSON.parse(call.arguments[2]));
+    assert.deepEqual(found.map(({spender_list, keep, invalidate, ...rest}) => rest), [conflict]);
+    // both seen in time here: the earliest date is kept
+    assert.deepEqual(found.map(({keep, invalidate}) => ({keep, invalidate})), [{keep: first.transaction_id, invalidate: [second.transaction_id]}]);
     const report = audit.getReport()[main.database.shardID];
     assert.equal(report.pages, runs);
     assert.equal(report.conflicts, 1);
+    assert.equal(report.undecided, 0);
     assert.equal(report.misdated, 0);
+    assert.deepEqual(report.plan_list, found);
 
     // A failed page is retried by the next run, which then starts the next pass.
     const read = main.auditSpendPage.bind(main);
@@ -142,4 +162,73 @@ test('the job reads a few pages per run and logs its findings and a summary of e
     page.mock.mockImplementation(read);
     await audit._doLedgerAudit({pages: 1, pageSize: 1});
     assert.deepEqual(page.mock.calls.map(call => call.arguments[0]), ['', '']);
+});
+
+// a whole pass of a new audit: the report of the fixture's shard
+async function completedPass(main) {
+    const audit = new LedgerAudit();
+    await audit._doLedgerAudit({pages: 100, pageSize: 100});
+    return audit.getReport()[main.database.shardID];
+}
+
+test('a doubly spent output comes with the spend to keep, or none when this node saw no spend of it in time', async t => {
+    const {main, update, conflict, first, second} = await doubleFinalized(t);
+    t.mock.method(console, 'log', () => {});
+    const W = config.CONSENSUS_SPEND_SETTLE_WINDOW;
+    const seen = (transaction, after) => update(`UPDATE \`transaction\` SET create_date = ${transaction.transaction_date + after} WHERE transaction_id = ?`, transaction.transaction_id);
+    assert.ok(first.transaction_date < second.transaction_date);
+
+    // both seen in time: the earliest date
+    await seen(first, W);
+    await seen(second, 0);
+    let report = await completedPass(main);
+    const dates = new Map([first, second].map(transaction => [transaction.transaction_id, transaction.transaction_date]));
+    assert.deepEqual(report.plan_list, [{
+        ...conflict,
+        spender_list: conflict.transaction_id_list.map(id => ({
+            transaction_id  : id,
+            transaction_date: dates.get(id),
+            first_seen      : dates.get(id) + (id === first.transaction_id ? W : 0)
+        })),
+        keep        : first.transaction_id,
+        invalidate  : [second.transaction_id]
+    }]);
+
+    // the earlier one reached this node late: the one seen in time is kept
+    await seen(first, W + 1);
+    report = await completedPass(main);
+    assert.deepEqual(_.pick(report.plan_list[0], ['keep', 'invalidate']), {keep: second.transaction_id, invalidate: [first.transaction_id]});
+    assert.equal(report.undecided, 0);
+
+    // neither in time, as on a node that synced both later: no plan
+    await seen(second, W + 1);
+    report = await completedPass(main);
+    assert.deepEqual(_.pick(report.plan_list[0], ['keep', 'invalidate']), {keep: null, invalidate: []});
+    assert.equal(report.conflicts, 1);
+    assert.equal(report.undecided, 1);
+});
+
+test('get_ledger_audit_report returns the pass under way on each shard, then the last completed one', async t => {
+    const {main, first} = await doubleFinalized(t);
+    t.mock.method(console, 'log', () => {});
+    const shardID = main.database.shardID;
+    const ask = () => {
+        let body;
+        auditReportAPI.handler(null, {query: {}}, {send: answer => body = answer});
+        return body;
+    };
+
+    await ledgerAudit._doLedgerAudit({pages: 1, pageSize: 1});
+    let body = ask();
+    assert.equal(body.api_status, 'success');
+    assert.equal(body.report[shardID], undefined);
+    assert.equal(body.progress[shardID].pages, 1);
+
+    while (!ledgerAudit.getReport()[shardID]) {
+        await ledgerAudit._doLedgerAudit({pages: 1, pageSize: 1});
+    }
+    body = ask();
+    assert.equal(body.progress[shardID], undefined);
+    assert.equal(body.report[shardID].conflicts, 1);
+    assert.equal(body.report[shardID].plan_list[0].keep, first.transaction_id);
 });
