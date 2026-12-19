@@ -2395,6 +2395,17 @@ export class WalletTransactionConsensus {
         let shards;
         try {
             transaction ??= (await this._loadVerifiedTransaction(transactionID, false)).transaction;
+            const competitor = await this._findFinalCompetitor(transaction);
+            if (competitor) {
+                // Peers on the old rules can vote for a late spend. This node
+                // never makes an output spent twice; the payment is asked again.
+                console.log('[wallet-transaction-consensus-status] not finalized: a competing spend is already final', transactionID,
+                    JSON.stringify(competitor));
+                if (this._consensusRoundState[transactionID] === round) {
+                    this._setAside(transactionID, 5 * 60 * 1000);
+                }
+                return;
+            }
             shards = await this._persistValid(transactionID, transaction);
         }
         catch (error) {
@@ -2426,6 +2437,50 @@ export class WalletTransactionConsensus {
         catch (error) {
             console.error('[wallet-transaction-consensus-status] valid transaction cleanup failed after persistence', transactionID, error);
         }
+    }
+
+    // A stable write makes final the transaction and every source it marks
+    // stable on the way (_writeStable). The first spend of theirs whose output
+    // another final transaction here already spends, or none. A read error
+    // rejects: the write waits rather than risk spending an output twice.
+    async _findFinalCompetitor(transaction) {
+        const repositories = [SHARD_ZERO_NAME, ...Object.keys(database.shards).filter(id => id !== SHARD_ZERO_NAME)]
+            .map(id => database.getRepository('transaction', id))
+            .filter(Boolean);
+        const spends = new Map([[transaction.transaction_id, transaction.transaction_input_list]]);
+        for (const sourceID of new Set(transaction.transaction_input_list.map(input => input.output_transaction_id))) {
+            for (const repository of repositories) {
+                const source = await repository.getTransaction(sourceID);
+                if (source && source.is_stable !== 1) {
+                    spends.set(sourceID, await repository.getTransactionInputs(sourceID));
+                    break;
+                }
+            }
+        }
+
+        const isFinal = async id => {
+            for (const repository of repositories) {
+                const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
+                if (stored?.is_stable === 1 && stored.status !== 3 && outputs.length && outputs.every(output => output.is_double_spend !== 1)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const [spendID, inputs] of spends) {
+            const byOutput = await this._lookupSpenders(inputs, spendID);
+            for (const input of inputs) {
+                for (const {transaction_id: competitorID} of byOutput[outputKey(input)] || []) {
+                    if (!spends.has(competitorID) && await isFinal(competitorID)) {
+                        return {
+                            transaction_id: spendID, competitor_id: competitorID,
+                            ..._.pick(input, ['output_transaction_id', 'output_position'])
+                        };
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     async _persistValid(transactionID, transaction) {
@@ -2980,7 +3035,9 @@ export class WalletTransactionConsensus {
     }
 
     async _findPendingTransaction(reservations, freshOnly) {
-        const oldestTransaction = transactions => _.sortBy(transactions, ['transaction_date', 'transaction_id'])[0];
+        // First seen first: a signed date is the sender's choice, so a
+        // back-dated transaction must not jump the queue.
+        const oldestTransaction = transactions => _.sortBy(transactions, ['create_date', 'transaction_date', 'transaction_id'])[0];
 
         const walletQueryStart = Date.now();
         let excluded = this._getPendingTransactionExclusions();

@@ -176,7 +176,7 @@ export default Base => class TransactionReadMysql extends Base {
             `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM (SELECT DISTINCT transaction_id` + ' FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0) AS o ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id' +
             (excluded.length ? ` WHERE t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
-            ' ORDER BY t.transaction_date ASC, t.transaction_id ASC LIMIT 1',
+            ' ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC LIMIT 1',
             [addressKeyIdentifier, ...excluded]
         );
     }
@@ -777,7 +777,7 @@ export default Base => class TransactionReadMysql extends Base {
             `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM \`transaction\` t WHERE t.create_date < ?` + ' AND t.is_stable = 0 AND t.status <> 3 ' +
             'AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)' +
             (excluded.length ? ` AND t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
-            expiration + ' ORDER BY t.transaction_date, t.transaction_id LIMIT 1',
+            expiration + ' ORDER BY t.create_date, t.transaction_date, t.transaction_id LIMIT 1',
             parameters
         );
     }

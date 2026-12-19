@@ -95,14 +95,9 @@ export default Base => class TransactionWriteMysql extends Base {
         const unboundSigners      = new Set(transaction.transaction_signature_list.filter(signer => !walletUtils.isValidTransactionSignerKey(signer)));
         const hasInvalidSignerKey = unboundSigners.size > 0;
         const transactionDate     = Math.floor(new Date(transaction.transaction_date).getTime() / 1000);
-        let status;
-        if (!isWalletTransaction) {
-            const expireDate = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
-            status           = Math.round(expireDate / 1000) < transactionDate ? 1 : 2;
-        }
-        else {
-            status = 1;
-        }
+        // Never hibernated on arrival, whatever date it claims: only once
+        // this node has finalized it (transaction_expire_transactions_on_shard).
+        const status              = 1;
         const rowCreateDate = Math.floor(Date.now() / 1000);
         const signerKeys    = [];
         const stored        = {

@@ -8,7 +8,7 @@ import secp256k1 from 'secp256k1';
 import sqlite3 from 'sqlite3';
 import transactionDetails from '../api/IBHgAmydZbmTUAe8/index';
 import cache from '../core/cache';
-import config from '../core/config/config';
+import config, {DATABASE_CONNECTION} from '../core/config/config';
 import eventBus from '../core/event-bus';
 import genesisConfig from '../core/genesis/genesis-config';
 import database from '../database/database';
@@ -480,7 +480,7 @@ describe(`signer binding (${config.MODE_TEST_NETWORK ? 'test network' : 'main ne
         const [signer] = transaction.transaction_signature_list;
         for (const [connection, migrationDirectory] of [[mainDB, 'migration'], [shardDB, 'migration/shard']]) {
             const schema = new Schema(connection);
-            assert.equal(await schema.getVersion(), '31');
+            assert.equal(await schema.getVersion(), DATABASE_CONNECTION.SCHEMA_VERSION);
             await runSQL(connection, 'ALTER TABLE transaction_signature DROP COLUMN signer_data');
             await runSQL(connection, 'UPDATE schema_information SET value = ? WHERE key = ?', ['28', 'version']);
             await runSQL(connection, 'INSERT INTO transaction_signature (transaction_id, shard_id, address_base, signature) VALUES (?, ?, ?, ?)',

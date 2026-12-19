@@ -68,7 +68,7 @@ test('SQLite can count a large retry list without scanning stable wallet history
     assert.equal(query.mock.callCount(), 1);
     const [sql, parameters] = query.mock.calls[0].arguments;
     const plan = await repository._allRows('EXPLAIN QUERY PLAN ' + sql, parameters);
-    assert.ok(plan.some(row => /SEARCH t .*\(is_stable=\?\)/.test(row.detail)));
+    assert.ok(plan.some(row => /SEARCH t .*\(is_stable=\?( AND create_date<\?)?\)/.test(row.detail)));
     assert.ok(plan.some(row => /SEARCH o .*\(address_key_identifier=\? AND is_stable=\?\)/.test(row.detail)));
 });
 

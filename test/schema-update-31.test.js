@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import sqlite3 from 'sqlite3';
+import {DATABASE_CONNECTION} from '../core/config/config';
 import Schema from '../database/repositories/schema';
 import CloudOffer from '../database/repositories/cloud-offer';
 import {RENAME_LIST} from '../scripts/migration/schema-update-31';
@@ -161,11 +162,13 @@ describe('schema-update-31', () => {
         assert.deepEqual(await all(connection, 'SELECT address_key_identifier FROM cloud_host'), [{address_key_identifier: KEY}]);
     });
 
-    test('a fresh install is at 31 and its shard migration is a version step', async () => {
-        const main  = await readFile(path.join(__dirname, '..', 'scripts', 'initialize-millix-sqlite3.sql'), 'utf8');
-        const shard = await readFile(path.join(__dirname, '..', 'scripts', 'initialize-millix-shard-sqlite3.sql'), 'utf8');
-        assert.match(main, /VALUES \("version", "31"\)/);
-        assert.match(shard, /VALUES \("version", "31"\)/);
+    // includes, not match: a failed match on a whole schema file stalls the test reporter
+    test('a fresh install is at the current version and the shard migration 31 is a version step', async () => {
+        const version = `VALUES ("version", "${DATABASE_CONNECTION.SCHEMA_VERSION}")`;
+        for (const file of ['initialize-millix-sqlite3.sql', 'initialize-millix-shard-sqlite3.sql']) {
+            const sql = await readFile(path.join(__dirname, '..', 'scripts', file), 'utf8');
+            assert.ok(sql.includes(version), `${file} does not create ${version}`);
+        }
         assert.match(await readFile(path.join(MIGRATION_DIR, 'shard', 'schema-update-31.sql'), 'utf8'), /SET value = "31"/);
     });
 });

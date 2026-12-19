@@ -27,6 +27,7 @@ CREATE INDEX idx_transaction_id_transaction_date ON `transaction` (transaction_i
 CREATE INDEX idx_transaction_is_parent ON `transaction` (is_parent);
 CREATE INDEX idx_transaction_is_stable_transaction_date ON `transaction` (is_stable, transaction_date);
 CREATE INDEX idx_transaction_create_date ON `transaction` (create_date);
+CREATE INDEX idx_transaction_is_stable_create_date ON `transaction` (is_stable, create_date, transaction_date, transaction_id);
 
 CREATE TABLE transaction_parent
 (
@@ -136,4 +137,4 @@ CREATE TABLE schema_information
 );
 CREATE INDEX idx_schema_information_create_date ON schema_information (create_date);
 
-INSERT INTO schema_information (key, value) VALUES ("version", "31");
+INSERT INTO schema_information (key, value) VALUES ("version", "32");

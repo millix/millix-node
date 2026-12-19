@@ -15,7 +15,6 @@ import walletSync from '../core/wallet/wallet-sync';
 //
 // A test marked todo describes the planned fix and fails until that change
 // lands. Remove the mark when it does.
-const LOCAL = 'PR 2: a node does not hibernate, prioritize or finalize a late spend';
 const RULES = 'PR 3: a finalized spend beats a later competitor, whatever its date';
 const YEAR  = 365 * 24 * 60 * 60;
 
@@ -78,45 +77,93 @@ test('an input must carry the real date of the output it spends', {todo: RULES, 
     assert.deepEqual(verdict(await request(payment)), {valid: false, cause: 'transaction_invalid'});
 });
 
-test('a node does not finalize a late ancestor when its peers vote the child valid', {todo: LOCAL, timeout: 30000}, async t => {
-    const {main, late, save, refresh, input, consensus} = await lateSpend(t);
-    await save(late);
-    const carrier = await refresh([input(late)], 0, now());
-    t.mock.method(console, 'log', () => {});
+// Votes enough valid rounds for the transaction, as validators still on
+// the old rules would, and returns the node's log of its own decision.
+async function finalize(t, consensus, transaction) {
+    const log = t.mock.method(console, 'log', () => {});
     t.mock.method(walletSync, 'syncTransactionSpendingOutputs', () => {});
     t.mock.method(wallet, 'notifyTransactionChanged', () => {});
     t.mock.method(wallet, '_checkIfWalletUpdate', () => {});
-    const id = carrier.transaction_id;
+    const id = transaction.transaction_id;
     consensus._consensusRoundState[id] = {
-        transaction: carrier, active: true, consensus_round_count: 0, consensus_round_validation_count: 0,
+        transaction, active: true, consensus_round_count: 0, consensus_round_validation_count: 0,
         consensus_round_invalid_count: 0, consensus_round_double_spend_count: 0, consensus_round_not_found_count: 0,
         consensus_round_response: [{}], consensus_round_node_discard: new Set(), timestamp: Date.now(),
         requestPeerValidation: () => {}, resolve: t.mock.fn()
     };
-    // Validators still on the old rules vote for the child.
     for (let i = 0; i < config.CONSENSUS_ROUND_NODE_COUNT * config.CONSENSUS_ROUND_VALIDATION_REQUIRED; i++) {
         await consensus.processTransactionValidationResponse({transaction_id: id, valid: true}, {nodeID: 'validator-' + i});
     }
+    const refusals = log.mock.calls.filter(call => call.arguments[0].endsWith('] not finalized: a competing spend is already final'));
+    log.mock.restore();
+    return refusals.map(call => JSON.parse(call.arguments[2]));
+}
+
+test('a node does not finalize a late spend when its peers vote it valid', {timeout: 30000}, async t => {
+    const {main, late, finalized, save, consensus, source} = await lateSpend(t);
+    await save(late);
+    assert.deepEqual(await finalize(t, consensus, late), [{
+        transaction_id       : late.transaction_id,
+        competitor_id        : finalized.transaction_id,
+        output_transaction_id: source.transaction_id,
+        output_position      : 0
+    }]);
     assert.equal((await main.getTransaction(late.transaction_id)).is_stable, 0);
-    assert.equal((await main.getTransaction(id)).is_stable, 0);
+    assert.ok(consensus.getRetryTransactionList()[late.transaction_id] > Date.now());
 });
 
-test('a late transaction is not hibernated when it arrives', {todo: LOCAL}, async t => {
+test('a node does not finalize a late ancestor when its peers vote the child valid', {timeout: 30000}, async t => {
+    const {main, late, save, refresh, input, consensus} = await lateSpend(t);
+    await save(late);
+    const carrier = await refresh([input(late)], 0, now());
+    const [refusal] = await finalize(t, consensus, carrier);
+    assert.equal(refusal.transaction_id, late.transaction_id);
+    assert.equal((await main.getTransaction(late.transaction_id)).is_stable, 0);
+    assert.equal((await main.getTransaction(carrier.transaction_id)).is_stable, 0);
+});
+
+for (const [state, change] of [
+    ['invalid', (fixture, competitor) => fixture.markInvalid(competitor)],
+    ['a double spend', (fixture, competitor) => fixture.main.updateTransactionAsDoubleSpend(competitor.transaction_id, competitor.transaction_input_list[0])],
+    ['not final yet', () => {}]
+]) {
+    test(`a competing spend that is ${state} does not stop the node finalizing`, {timeout: 30000}, async t => {
+        const fixture = await setup(t);
+        const {main, funding, input, store, payment, consensus} = fixture;
+        const target = await payment();
+        const competitor = await store([input(funding)], [100]);
+        await change(fixture, competitor);
+        assert.deepEqual(await finalize(t, consensus, target), []);
+        assert.equal((await main.getTransaction(target.transaction_id)).is_stable, 1);
+    });
+}
+
+test('a late transaction is not hibernated when it arrives', async t => {
     const {main, late, save} = await lateSpend(t);
     await save(late, false);
     assert.equal((await main.getTransaction(late.transaction_id)).status, 1);
 });
 
-test('hibernation waits until the node has finalized the transaction', {todo: LOCAL}, async t => {
-    const {main, late, save} = await lateSpend(t);
+test('only a transaction this node finalized and first saw ten minutes ago is hibernated', async t => {
+    const {main, late, save, payment, consensus, update} = await lateSpend(t);
+    const expire = () => main.expireTransactionsOnShard(now() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60, [newKey().address_base]);
+    const status = async transaction => (await main.getTransaction(transaction.transaction_id)).status;
     await save(late);
-    await main.expireTransactionsOnShard(now() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60, [newKey().address_base]);
-    const stored = await main.getTransaction(late.transaction_id);
-    assert.equal(stored.is_stable, 0);
-    assert.equal(stored.status, 1);
+    const recent = await payment();
+    await consensus._persistValid(recent.transaction_id, recent);
+    await update(`UPDATE \`transaction\` SET transaction_date = ${now() - YEAR} WHERE transaction_id = ?`, recent.transaction_id);
+    await expire();
+    // not final, however old its date
+    assert.equal(await status(late), 1);
+    // final, but first seen moments ago
+    assert.equal(await status(recent), 1);
+    await update(`UPDATE \`transaction\` SET create_date = ${now() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60} WHERE transaction_id = ?`, recent.transaction_id);
+    await expire();
+    assert.equal(await status(recent), 2);
+    assert.equal(await status(late), 1);
 });
 
-test('the validation queue does not favor a back-dated transaction', {todo: LOCAL}, async t => {
+test('the validation queue does not favor a back-dated transaction', async t => {
     const {main, late, save, payment, update} = await lateSpend(t);
     const timely = await payment();
     await save(late);
@@ -126,6 +173,9 @@ test('the validation queue does not favor a back-dated transaction', {todo: LOCA
     await update(`UPDATE \`transaction\` SET create_date = ${seen - 35} WHERE transaction_id = ?`, late.transaction_id);
     const [next] = await main.findUnstableTransaction([], config.MODE_NODE_VALIDATION_FULL);
     assert.equal(next.transaction_id, timely.transaction_id);
+    // seen in the same second, the earlier date goes first, as before
+    await update(`UPDATE \`transaction\` SET create_date = ${seen - 40} WHERE transaction_id = ?`, late.transaction_id);
+    assert.equal((await main.findUnstableTransaction([], config.MODE_NODE_VALIDATION_FULL))[0].transaction_id, late.transaction_id);
 });
 
 // What the fix must keep working.

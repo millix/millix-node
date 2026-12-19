@@ -106,6 +106,7 @@ CREATE INDEX idx_transaction_id_transaction_date ON `transaction` (transaction_i
 CREATE INDEX idx_transaction_is_parent ON `transaction` (is_parent);
 CREATE INDEX idx_transaction_is_stable_transaction_date ON `transaction` (is_stable, transaction_date);
 CREATE INDEX idx_transaction_create_date ON `transaction` (create_date);
+CREATE INDEX idx_transaction_is_stable_create_date ON `transaction` (is_stable, create_date, transaction_date, transaction_id);
 
 CREATE TABLE transaction_parent
 (
@@ -500,7 +501,7 @@ CREATE TABLE normalization
 );
 CREATE INDEX idx_normalization_create_date ON normalization (create_date);
 
-INSERT INTO schema_information (key, value) VALUES ("version", "31");
+INSERT INTO schema_information (key, value) VALUES ("version", "32");
 
 INSERT INTO address_version(version, is_main_network, is_default, regex_pattern)
 VALUES ("0a0", 1, 1, "(?<address>.*)(?<version>0a0)(?<identifier>.*)"),

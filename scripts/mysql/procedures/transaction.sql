@@ -675,7 +675,7 @@ BEGIN
         SELECT t.transaction_id
         FROM `transaction` t
         WHERE t.transaction_date <= p_expire_time
-          AND t.status = 1
+          AND t.status = 1 AND t.is_stable = 1 AND t.create_date <= p_expire_time
           AND NOT EXISTS (
               SELECT 1 FROM transaction_output o
               WHERE o.transaction_id = t.transaction_id AND o.is_stable = 0

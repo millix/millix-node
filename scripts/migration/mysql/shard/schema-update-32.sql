@@ -1,0 +1,5 @@
+-- schema-update-32 (SQLite: idx_transaction_is_stable_create_date, the
+-- unstable transactions first seen first for findUnstableTransaction). On
+-- MySQL that index is transaction_unstable_by_seen in
+-- scripts/mysql/indexes/transaction-read.sql, made at every start where it is
+-- missing, so this version changes nothing else.

@@ -275,7 +275,7 @@ export default class Transaction {
                                INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id
                                WHERE o.address_key_identifier = ? AND o.is_stable = 0
                                  AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
-                               ORDER BY t.transaction_date ASC, t.transaction_id ASC
+                               ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC
                                LIMIT 1`, [addressKeyIdentifier, JSON.stringify(excludeTransactionIDList || [])], (err, rows) => {
                 if (err) {
                     return reject(err);
@@ -851,16 +851,9 @@ export default class Transaction {
                 });
                 const addressList     = {};
                 const transactionDate = Math.floor(new Date(transaction.transaction_date).getTime() / 1000);
-                // verify if expire time is greater than
-                // transaction data
-                let status;
-                if (!isWalletTransaction) {
-                    const expireDate = ntp.now().getTime() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60 * 1000;
-                    status           = Math.round(expireDate / 1000) < transactionDate ? 1 : 2;
-                }
-                else {
-                    status = 1;
-                }
+                // Never hibernated on arrival, whatever date it claims: only
+                // once this node has finalized it (expireTransactionsOnShard).
+                const status          = 1;
 
                 if (!hasInvalidSignerKey) {
                     transaction.transaction_parent_list.forEach(parentTransaction => {
@@ -2642,7 +2635,7 @@ export default class Transaction {
                                  AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)
                                  AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
                                  ${expirationFilter}
-                               ORDER BY t.transaction_date ASC, t.transaction_id ASC
+                               ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC
                                LIMIT 1`, params, (err, rows) => {
                 if (err) {
                     return reject(err);
@@ -3789,7 +3782,7 @@ export default class Transaction {
                     WITH expired AS (SELECT t.transaction_id
                                      FROM 'transaction' t
                                      WHERE t.transaction_date <= ${expireTime}
-                                       AND t.status = 1
+                                       AND t.status = 1 AND t.is_stable = 1 AND t.create_date <= ${expireTime}
                                        AND NOT EXISTS
                                            (SELECT o.transaction_id
                                             FROM transaction_output o
@@ -3833,7 +3826,7 @@ export default class Transaction {
                 this.database.all(`SELECT t.transaction_id
                                      FROM 'transaction' t
                                      WHERE t.transaction_date <= ?1
-                                       AND t.status = 1
+                                       AND t.status = 1 AND t.is_stable = 1 AND t.create_date <= ?1
                                        AND NOT EXISTS
                                            (SELECT o.transaction_id
                                             FROM transaction_output o
