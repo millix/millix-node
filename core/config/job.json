@@ -203,6 +203,22 @@
         "run_delay": 30000,
         "enable": true
       }
+    },
+    "ledger_audit": {
+      "type": "function",
+      "group": "wallet",
+      "processor": "localhost_wallet",
+      "payload": {
+        "module": "ledger-audit",
+        "function_name": "_doLedgerAudit"
+      },
+      "object_list": [],
+      "priority": 0,
+      "option_list": {
+        "run_always": 1,
+        "run_delay": 60000,
+        "enable": true
+      }
     }
   }
 }

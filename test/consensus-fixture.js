@@ -16,30 +16,32 @@ import peer from '../net/peer';
 // Two outputs of the same stable transaction can have different winning spends.
 // Each later transaction is signed and stored before setting any local flags.
 export async function setup(t, {extraPayments = 0} = {}) {
-    const {main, update} = await openLedger(t);
+    const {main, update, openShard} = await openLedger(t);
     const owner = newKey();
     const address = walletAddress(owner);
     const fee = config.TRANSACTION_FEE_PROXY;
     const amount = 2000 + (2 + extraPayments) * fee;
     let date = now() - 45 - extraPayments;
-    const store = async (inputList, amounts, version = VERSION.transaction_signed, transactionDate = date++) => {
-        const transaction = buildTransaction({
-            inputList,
-            outputList: amounts.map(amount => ({...address, amount})),
-            signerList: [owner],
-            transactionDate,
-            version
-        });
+    const sign = (inputList, amounts, version = VERSION.transaction_signed, transactionDate = date++) => buildTransaction({
+        inputList,
+        outputList: amounts.map(amount => ({...address, amount})),
+        signerList: [owner],
+        transactionDate,
+        version
+    });
+    // isWalletTransaction false stores it as a transaction of another wallet
+    const save = async (transaction, isWalletTransaction = true) => {
         await main.addTransactionFromObject({
             ...structuredClone(transaction),
             transaction_date: new Date(transaction.transaction_date * 1000).toISOString()
-        }, true);
+        }, isWalletTransaction);
         t.after(() => {
             main.clearTransactionObjectCache(transaction.transaction_id);
             cache.removeCacheItem('validation', transaction.transaction_id);
         });
         return transaction;
     };
+    const store = (inputList, amounts, version, transactionDate) => save(sign(inputList, amounts, version, transactionDate));
     const funding = await store([escrowInput(address, 2 * amount + fee, date - 15)], [amount, amount]);
     await main.setTransactionAsStable(funding.transaction_id);
     await main.setOutputAsStable(funding.transaction_id);
@@ -79,7 +81,7 @@ export async function setup(t, {extraPayments = 0} = {}) {
         sockets.set(nodeID, ws);
         validator.processTransactionValidationRequest({transaction_id: transaction.transaction_id}, ws);
     });
-    return {main, funding, input, store, refresh, payment, markInvalid, request, consensus, update};
+    return {main, address, funding, input, sign, save, store, refresh, payment, markInvalid, request, consensus, update, openShard};
 }
 
 // The in-memory SQLite fixture has no write revisions. Use the node's pool

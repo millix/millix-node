@@ -10,6 +10,7 @@ import peer from '../net/peer';
 import wallet from '../core/wallet/wallet';
 import walletSync from '../core/wallet/wallet-sync';
 import walletTransactionConsensus from '../core/wallet/wallet-transaction-consensus';
+import ledgerAudit from '../core/wallet/ledger-audit';
 import config from '../core/config/config';
 import moment from 'moment';
 import fs from 'fs';
@@ -32,7 +33,8 @@ class JobEngine {
             wallet,
             peer,
             'wallet-transaction-consensus': walletTransactionConsensus,
-            'wallet-sync'                 : walletSync
+            'wallet-sync'                 : walletSync,
+            'ledger-audit'                : ledgerAudit
         };
     }
 

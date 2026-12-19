@@ -1,0 +1,147 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {setup} from './consensus-fixture';
+import {escrowInput, newKey, now, VERSION} from './helper';
+import config from '../core/config/config';
+import console from '../core/console';
+import wallet from '../core/wallet/wallet';
+import walletSync from '../core/wallet/wallet-sync';
+
+// The late double spend. B spends an output and the network finalizes it:
+// stable, then hibernated. A year later the key's owner reveals A, another
+// spend of the same output that claims an earlier date. Spends of one
+// output are ranked by their signed date, which the signer chooses, so
+// today A wins and B stays final as well: the output is spent twice.
+//
+// A test marked todo describes the planned fix and fails until that change
+// lands. Remove the mark when it does.
+const LOCAL = 'PR 2: a node does not hibernate, prioritize or finalize a late spend';
+const RULES = 'PR 3: a finalized spend beats a later competitor, whatever its date';
+const YEAR  = 365 * 24 * 60 * 60;
+
+const verdict = reply => ({valid: reply.valid, ...(reply.cause && {cause: reply.cause})});
+const VALID = {valid: true};
+const DOUBLE_SPEND = {valid: false, cause: 'transaction_double_spend'};
+
+async function lateSpend(t) {
+    const fixture = await setup(t);
+    const {main, address, sign, save, store, input, consensus, update} = fixture;
+    const fee = config.TRANSACTION_FEE_PROXY;
+    const then = now() - YEAR;
+    const amount = fixture.funding.transaction_output_list.find(output => output.output_position === 0).amount;
+    // Its own source is not stored: the stable mark ends every walk here.
+    const source = await store([escrowInput(address, 2 * amount + fee, then - 15, 7)], [amount, amount], VERSION.transaction_signed, then);
+    await main.setTransactionAsStable(source.transaction_id);
+    await main.setOutputAsStable(source.transaction_id);
+    const spend = (date, position = 0) => {
+        const spent = input(source, position);
+        return sign([spent], [spent.amount - fee], VERSION.transaction_signed, date);
+    };
+    const finalized = await save(spend(then + 60));
+    await consensus._persistValid(finalized.transaction_id, finalized);
+    // Seen, finalized and hibernated a year ago. Write the flags directly so
+    // the scenario does not depend on the hibernation rules PR 2 changes.
+    for (const id of [source.transaction_id, finalized.transaction_id]) {
+        await update(`UPDATE \`transaction\` SET status = 2, create_date = ${then + 60}, stable_date = ${then + 70} WHERE transaction_id = ?`, id);
+        await update('UPDATE transaction_input SET status = 2 WHERE transaction_id = ?', id);
+        await update('UPDATE transaction_output SET status = 2 WHERE transaction_id = ?', id);
+        main.clearTransactionObjectCache(id);
+    }
+    const stored = await main.getTransaction(finalized.transaction_id);
+    assert.equal(stored.is_stable, 1);
+    assert.equal(stored.status, 2);
+    // A: signed with a date before B, first seen today
+    const late = spend(then + 30);
+    return {...fixture, source, finalized, late, spend, then, fee};
+}
+
+test('a spend revealed a year after its finalized competitor loses, whatever date it claims', {todo: RULES, timeout: 30000}, async t => {
+    const {late, finalized, save, request} = await lateSpend(t);
+    await save(late);
+    assert.deepEqual(verdict(await request(late)), DOUBLE_SPEND);
+    assert.deepEqual(verdict(await request(finalized)), VALID);
+});
+
+test('a fresh refresh cannot carry a late ancestor past its finalized competitor', {todo: RULES, timeout: 30000}, async t => {
+    const {late, save, refresh, input, request} = await lateSpend(t);
+    await save(late);
+    const carrier = await refresh([input(late)], 0, now());
+    assert.deepEqual(verdict(await request(carrier)), DOUBLE_SPEND);
+});
+
+test('an input must carry the real date of the output it spends', {todo: RULES, timeout: 30000}, async t => {
+    const {source, input, sign, save, request, fee} = await lateSpend(t);
+    // The output is a year old, so a payment dated today could not spend it.
+    // Its input claims the output is a minute old instead.
+    const spent = {...input(source, 1), output_transaction_date: now() - 60};
+    const payment = await save(sign([spent], [spent.amount - fee], VERSION.transaction_signed, now()));
+    assert.deepEqual(verdict(await request(payment)), {valid: false, cause: 'transaction_invalid'});
+});
+
+test('a node does not finalize a late ancestor when its peers vote the child valid', {todo: LOCAL, timeout: 30000}, async t => {
+    const {main, late, save, refresh, input, consensus} = await lateSpend(t);
+    await save(late);
+    const carrier = await refresh([input(late)], 0, now());
+    t.mock.method(console, 'log', () => {});
+    t.mock.method(walletSync, 'syncTransactionSpendingOutputs', () => {});
+    t.mock.method(wallet, 'notifyTransactionChanged', () => {});
+    t.mock.method(wallet, '_checkIfWalletUpdate', () => {});
+    const id = carrier.transaction_id;
+    consensus._consensusRoundState[id] = {
+        transaction: carrier, active: true, consensus_round_count: 0, consensus_round_validation_count: 0,
+        consensus_round_invalid_count: 0, consensus_round_double_spend_count: 0, consensus_round_not_found_count: 0,
+        consensus_round_response: [{}], consensus_round_node_discard: new Set(), timestamp: Date.now(),
+        requestPeerValidation: () => {}, resolve: t.mock.fn()
+    };
+    // Validators still on the old rules vote for the child.
+    for (let i = 0; i < config.CONSENSUS_ROUND_NODE_COUNT * config.CONSENSUS_ROUND_VALIDATION_REQUIRED; i++) {
+        await consensus.processTransactionValidationResponse({transaction_id: id, valid: true}, {nodeID: 'validator-' + i});
+    }
+    assert.equal((await main.getTransaction(late.transaction_id)).is_stable, 0);
+    assert.equal((await main.getTransaction(id)).is_stable, 0);
+});
+
+test('a late transaction is not hibernated when it arrives', {todo: LOCAL}, async t => {
+    const {main, late, save} = await lateSpend(t);
+    await save(late, false);
+    assert.equal((await main.getTransaction(late.transaction_id)).status, 1);
+});
+
+test('hibernation waits until the node has finalized the transaction', {todo: LOCAL}, async t => {
+    const {main, late, save} = await lateSpend(t);
+    await save(late);
+    await main.expireTransactionsOnShard(now() - config.TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN * 60, [newKey().address_base]);
+    const stored = await main.getTransaction(late.transaction_id);
+    assert.equal(stored.is_stable, 0);
+    assert.equal(stored.status, 1);
+});
+
+test('the validation queue does not favor a back-dated transaction', {todo: LOCAL}, async t => {
+    const {main, late, save, payment, update} = await lateSpend(t);
+    const timely = await payment();
+    await save(late);
+    // Both have waited long enough to be selected. The timely one arrived first.
+    const seen = now();
+    await update(`UPDATE \`transaction\` SET create_date = ${seen - 40} WHERE transaction_id = ?`, timely.transaction_id);
+    await update(`UPDATE \`transaction\` SET create_date = ${seen - 35} WHERE transaction_id = ?`, late.transaction_id);
+    const [next] = await main.findUnstableTransaction([], config.MODE_NODE_VALIDATION_FULL);
+    assert.equal(next.transaction_id, timely.transaction_id);
+});
+
+// What the fix must keep working.
+
+test('of two spends seen moments apart, the earlier date still wins', {timeout: 30000}, async t => {
+    const {funding, input, store, request} = await setup(t);
+    const spent = input(funding);
+    const first = await store([spent], [spent.amount - config.TRANSACTION_FEE_PROXY]);
+    const second = await store([spent], [spent.amount - config.TRANSACTION_FEE_PROXY]);
+    assert.deepEqual(verdict(await request(second)), DOUBLE_SPEND);
+    assert.deepEqual(verdict(await request(first)), VALID);
+});
+
+test('an old ancestor that nothing else spends is still accepted', {timeout: 30000}, async t => {
+    const {spend, then, save, refresh, input, request} = await lateSpend(t);
+    const ancestor = await save(spend(then + 30, 1));
+    const carrier = await refresh([input(ancestor)], 0, now());
+    assert.deepEqual(verdict(await request(carrier)), VALID);
+});

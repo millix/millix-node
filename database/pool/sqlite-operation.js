@@ -31,7 +31,10 @@ const maintenance = [
     [/^INSERT OR REPLACE INTO node_attribute \(node_id, attribute_type_id, value\)/i, 'addNodeAttribute'],
     [/^SELECT \(SELECT COUNT\(\*\) FROM `transaction` t WHERE t\.is_stable = 0 AND t\.status <> 3 AND t\.create_date < \?/i, 'consensusBacklog'],
     [/^SELECT (?:i\.transaction_id, i\.output_transaction_id, i\.output_position|JSON_GROUP_ARRAY\(JSON_ARRAY\(i\.transaction_id, s\.key\)\) AS spends) FROM /i, 'competingInputs'],
-    [/^UPDATE ['"`]?transaction['"`]? AS t SET is_stable\s*=\s*1\b/i, 'updateTransactionAsStable']
+    [/^UPDATE ['"`]?transaction['"`]? AS t SET is_stable\s*=\s*1\b/i, 'updateTransactionAsStable'],
+    [/^SELECT output_transaction_id FROM main\.transaction_input WHERE output_transaction_id > \? ORDER BY/i, 'ledgerAudit'],
+    [/^SELECT output_transaction_id, output_position, COUNT\(DISTINCT transaction_id\) AS spender_count\b/i, 'ledgerAudit'],
+    [/^SELECT i\.transaction_id, i\.output_transaction_id, i\.output_position, i\.output_transaction_date\b/i, 'ledgerAudit']
 ];
 
 // Called only for slow jobs. A transaction occupies one connection for

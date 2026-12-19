@@ -14,6 +14,7 @@ import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import runTransaction from '../pool/run-transaction.cjs';
 import competingInputs from './sqlite-competing-inputs.cjs';
+import ledgerAuditSQL from './ledger-audit-sql.cjs';
 import validationQuery from './validation-query.cjs';
 import {orderSQL, unspentOutputQuery, walletTransactionQuery} from '../../core/wallet/wallet-page';
 import {
@@ -3987,5 +3988,45 @@ export default class Transaction {
             this.database.all('SELECT transaction_id FROM `transaction` WHERE status = 2 AND transaction_id > ? ORDER BY transaction_id LIMIT ?',
                 [cursor || '', limit], (err, rows) => err ? reject(err) : resolve(rows.map(row => row.transaction_id)));
         });
+    }
+
+    // The schemas a ledger audit page reads. MySQL names its own.
+    _ledgerAuditSchemas(withShardZero) {
+        return {own: 'main.', zero: withShardZero ? 'shard_zero.' : null};
+    }
+
+    /**
+     * a page of the ledger audit (core/wallet/ledger-audit.js): the inputs
+     * that spend outputs of the source transactions after the cursor ('' to
+     * start), read in background. withShardZero adds the spends in shard
+     * zero, for a shard that reaches it. Changes nothing.
+     * @return {Promise<{next: string|null, conflicts: Array, misdated: Array}>}
+     * next is the cursor of the next page, null after the last one
+     */
+    async auditSpendPage(cursor, pageSize, withShardZero = false) {
+        const after = cursor || '';
+        const sql = ledgerAuditSQL(this._ledgerAuditSchemas(withShardZero), pageSize);
+        const [edge] = await this._allRows(sql.boundary, [after], {background: true});
+        const next = edge?.output_transaction_id ?? null;
+        const read = ({sql: text, repeat}) => {
+            const bounds = next === null ? [after] : [after, next];
+            return this._allRows(text, Array.from({length: repeat}, () => bounds).flat(), {background: true});
+        };
+        const conflicts = await read(sql.conflicts(next !== null));
+        const misdated = await read(sql.misdated(next !== null));
+        return {
+            next,
+            conflicts: conflicts.map(row => ({
+                output_transaction_id: row.output_transaction_id,
+                output_position      : Number(row.output_position),
+                transaction_id_list  : String(row.spender_list).split(',').sort()
+            })),
+            misdated: misdated.map(row => ({
+                ...row,
+                output_position        : Number(row.output_position),
+                output_transaction_date: Number(row.output_transaction_date),
+                source_transaction_date: Number(row.source_transaction_date)
+            }))
+        };
     }
 }

@@ -1,0 +1,61 @@
+// Read-only SQL for the ledger audit (core/wallet/ledger-audit.js), the same
+// text on SQLite and MySQL apart from the schema prefixes.
+//
+// A page is a range of source transaction IDs. It holds every input that
+// spends an output of those transactions, so all spenders of one output are
+// always read together. own and zero are schema prefixes ('main.',
+// 'shard_zero.', '' or 'millix.'); zero is null when shard zero is not
+// reachable from this connection. Transactions dated before 1597838399, when
+// outputs started to expire, are left out of the input-date check.
+const OUTPUT_EXPIRY_START = 1597838399;
+
+function range(bounded) {
+    return bounded ? 'i.output_transaction_id > ? AND i.output_transaction_id <= ?' : 'i.output_transaction_id > ?';
+}
+
+// a spend still final on this node: stable, not invalid, not a double spend
+function finalSpends(schema, bounded) {
+    return `SELECT i.output_transaction_id, i.output_position, i.transaction_id
+            FROM ${schema}transaction_input i
+            JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
+            WHERE ${range(bounded)} AND t.is_stable = 1 AND t.status <> 3
+              AND NOT EXISTS (SELECT 1 FROM ${schema}transaction_output o
+                              WHERE o.transaction_id = t.transaction_id AND o.is_double_spend = 1)`;
+}
+
+module.exports = function ledgerAuditSQL({own, zero}, pageSize) {
+    const schemas = zero ? [own, zero] : [own];
+    return {
+        // the last source ID of the page, or none on the last page
+        boundary: `SELECT output_transaction_id FROM ${own}transaction_input
+                   WHERE output_transaction_id > ? ORDER BY output_transaction_id
+                   LIMIT 1 OFFSET ${Math.max(0, Number(pageSize) - 1)}`,
+        // outputs that more than one final transaction spends
+        conflicts: bounded => ({
+            sql: `SELECT output_transaction_id, output_position, COUNT(DISTINCT transaction_id) AS spender_count,
+                         GROUP_CONCAT(DISTINCT transaction_id) AS spender_list
+                  FROM (${schemas.map(schema => finalSpends(schema, bounded)).join(' UNION ALL ')}) audit_spend
+                  GROUP BY output_transaction_id, output_position
+                  HAVING COUNT(DISTINCT transaction_id) > 1
+                  ORDER BY output_transaction_id, output_position`,
+            repeat: schemas.length
+        }),
+        // inputs whose claimed output date is not the source's date. Spenders
+        // in shard zero are checked once pruning has moved them here.
+        misdated: bounded => {
+            const source = zero ? 'COALESCE(s.transaction_date, z.transaction_date)' : 's.transaction_date';
+            return {
+                sql: `SELECT i.transaction_id, i.output_transaction_id, i.output_position, i.output_transaction_date,
+                             ${source} AS source_transaction_date
+                      FROM ${own}transaction_input i
+                      JOIN ${own}\`transaction\` t ON t.transaction_id = i.transaction_id
+                      LEFT JOIN ${own}\`transaction\` s ON s.transaction_id = i.output_transaction_id
+                      ${zero ? `LEFT JOIN ${zero}\`transaction\` z ON z.transaction_id = i.output_transaction_id` : ''}
+                      WHERE ${range(bounded)} AND t.status <> 3 AND t.transaction_date >= ${OUTPUT_EXPIRY_START}
+                        AND ${source} IS NOT NULL AND i.output_transaction_date <> ${source}
+                      ORDER BY i.output_transaction_id, i.output_position, i.transaction_id`,
+                repeat: 1
+            };
+        }
+    };
+};

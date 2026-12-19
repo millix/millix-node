@@ -1288,6 +1288,11 @@ export default Base => class TransactionReadMysql extends Base {
         return this._allBalance('address', stable);
     }
 
+    // the ledger audit's schemas: this database, and shard zero by its name
+    _ledgerAuditSchemas(withShardZero) {
+        return {own: '', zero: withShardZero && this.database.shardZero ? `${this.database.shardZero}.` : null};
+    }
+
     // cloud sync: the hibernated transactions' ids after the cursor, in id
     // order: index transaction_status (status, then the primary key), named
     // because the optimizer otherwise takes transaction_status_date and sorts
