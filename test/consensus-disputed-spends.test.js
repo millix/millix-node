@@ -1248,13 +1248,11 @@ for (const winnerFirst of [true, false]) {
     });
 }
 
-test('a disputed walk keeps its slot across the reply deadline and accepts a fresh attempt', {timeout: 30000}, async t => {
+test('a retained dispute shares its slot across the deadline while the foreground slot serves another payment', {timeout: 30000}, async t => {
     const {consensus, funding, input, refresh, payment, request} = await setupTracked(t);
     const winner = await refresh([input(funding)]);
     const target = await payment();
-    const limit = config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX;
-    config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = 1;
-    t.after(() => config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = limit);
+    const unrelated = await refresh([input(funding, 1)]);
     const walks = t.mock.method(consensus, '_validateTransaction');
     const lookup = holdRead(t, consensus, '_getValidInputOnDoubleSpend');
     const available = t.mock.method(peer, 'transactionValidationAvailable', () => {});
@@ -1275,6 +1273,10 @@ test('a disputed walk keeps its slot across the reply deadline and accepts a fre
     assert.equal(consensus._validationJobs.size, 1);
     assert.equal(consensus._validationResults.get(target.transaction_id), undefined);
 
+    const foreground = holdRead(t, consensus, '_loadVerifiedTransaction');
+    const other = request(unrelated, 'live');
+    await foreground.snapshot;
+    assert.deepEqual(consensus.getBacklogStats().validator, {limit: 2, active: 2, background: 1, waiting: 0});
     assert.equal((await request(winner, 'b')).reason, 'capacity');
     const waiting = network.getWebSocketByID('b');
     waiting.nodeConnectionReady = true;
@@ -1286,13 +1288,43 @@ test('a disputed walk keeps its slot across the reply deadline and accepts a fre
     assert.equal(consensus._transactionValidationState.a.job, job);
     lookup.release();
     assert.equal((await retry).cause, 'transaction_double_spend');
-    assert.equal(walks.mock.callCount(), 1);
-    assert.equal(consensus._validationJobs.size, 0);
-    assert.deepEqual(consensus._transactionValidationState, {});
+    assert.equal(walks.mock.callCount(), 2);
+    assert.equal(consensus._validationJobs.size, 1);
     assert.equal(available.mock.callCount(), 1);
     assert.equal(available.mock.calls[0].arguments[0], 'ticket');
     assert.deepEqual(peer.transactionValidationResponse.mock.calls.filter(call => call.arguments[2])
         .map(call => call.arguments[0].cause), ['consensus_timeout', 'transaction_double_spend']);
+    foreground.release();
+    assert.ok((await other).valid);
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.deepEqual(consensus._transactionValidationState, {});
+});
+
+test('a late join that leaves defers its comparison but the next requester must still prove the winning spend', {timeout: 30000}, async t => {
+    const {consensus, funding, input, refresh, payment, request, update} = await setupTracked(t);
+    const winner = await refresh([input(funding)]);
+    const target = await payment();
+    const log = t.mock.method(console, 'log', () => {});
+    const lookup = holdRead(t, consensus, '_getValidInputOnDoubleSpend');
+    const jobs = t.mock.method(consensus, '_validateTransactionInConsensusRound');
+    const compare = t.mock.method(consensus, '_validationEvidenceMatches');
+    const first = request(target, 'first');
+    await lookup.snapshot;
+    consensus._transactionValidationState.first.timestamp -= config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal((await first).cause, 'consensus_timeout');
+    await update("UPDATE transaction_signature SET signature = 'bad' WHERE transaction_id = ?", winner.transaction_id);
+    request(target, 'late');
+    consensus.removeValidationRequester({nodeID: 'late', connectionID: 'late'});
+    lookup.release();
+    await jobs.mock.calls[0].result;
+    assert.equal(compare.mock.callCount(), 0);
+    assert.equal(validationTimings(log)[0].deferredRechecks, 1);
+    assert.equal(consensus._validationResults.get(target.transaction_id).group.canShare(), false);
+    const next = await request(target, 'next');
+    assert.equal(compare.mock.callCount(), 1);
+    assert.equal(next.cause, 'peer_error');
+    await wallet._transactionIntegrityRecoveries.get(winner.transaction_id);
 });
 
 test('a broken chain finishes without a waiter and expires two hours from completion', {timeout: 30000}, async t => {
@@ -1808,6 +1840,28 @@ for (const cause of ['transaction_invalid_amount', 'transaction_double_spend']) 
     });
 }
 
+test('a disk proof with too many funding sources still checks its spenders and answers direct requests', {timeout: 30000}, async t => {
+    const {consensus, failed, request} = await failedFundingChildren(t, 'transaction_double_spend');
+    const restart = await useDiskProofs(t, consensus);
+    const loss = await request(failed);
+    assert.equal(loss.cause, 'transaction_double_spend');
+    const validator = await restart();
+    const check = validator._checkValidationEvidence.bind(validator);
+    t.mock.method(validator, '_checkValidationEvidence', (job, evidence) => {
+        // Fill just the optional overlap index, keeping the real proof and ledger small.
+        for (let i = 0; i < 65536; i++) {
+            evidence.sources.set(String(i), 0);
+        }
+        return check(job, evidence);
+    });
+    const probes = t.mock.method(validator, '_lookupSpenders');
+    const walks = t.mock.method(validator, '_validateTransaction');
+    assert.deepEqual(await request(failed, 'direct', validator), loss);
+    assert.ok(probes.mock.callCount() > 0);
+    assert.equal(walks.mock.callCount(), 0);
+    assert.equal(validator._validationResults.get(failed.transaction_id).group.sources, undefined);
+});
+
 test('a linked disk proof preserves the original invalid address message through two children', {timeout: 30000}, async t => {
     const {consensus, funding, input, store, payment, request} = await setupTracked(t);
     const restart = await useDiskProofs(t, consensus);
@@ -1911,6 +1965,27 @@ test('a different clock offset after restart permits a disk proof when corrected
     const log = t.mock.method(console, 'log', () => {});
     assert.deepEqual(await request(first, 'peer', validator), loss);
     assert.equal(validationTimings(log)[0].diskProofHits, 1);
+});
+
+test('a configuration without a disk budget uses 5 GiB and honors smaller or disabled overrides', async t => {
+    const validator = new WalletTransactionConsensus();
+    validator.clearState();
+    const folder = await mkdtemp(path.join(os.tmpdir(), 'millix-cache-budget-'));
+    const previous = config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB;
+    t.after(async () => {
+        config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB = previous;
+        await validator.stop();
+        await rm(folder, {recursive: true, force: true});
+    });
+    delete config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB;
+    await validator._openValidationProofStore(folder);
+    assert.equal(validator._proofStore._maxBytes, 5 * 1024 ** 3);
+    config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB = 32;
+    await validator._openValidationProofStore(folder);
+    assert.equal(validator._proofStore._maxBytes, 32 * 1024 ** 2);
+    config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB = 0;
+    await validator._openValidationProofStore(folder);
+    assert.ok(!validator._proofStore);
 });
 
 test('disabled and unavailable disk proof storage leave memory validation operational', {timeout: 30000}, async t => {

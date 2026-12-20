@@ -3,6 +3,21 @@ import {deserialize, serialize} from 'v8';
 
 const DIGEST_BYTES = 32;
 
+// Each demanded ID appears once in the dictionary. Count only its code
+// units, the fixed digests and the probe words. Additional IDs and V8
+// framing can only increase the size. Avoid hashing an entire history
+// synchronously when it cannot possibly fit in the cache.
+export function minimumCompactBytes({transactions, probes}) {
+    let bytes = transactions.size * DIGEST_BYTES;
+    for (const id of transactions.keys()) {
+        bytes += id.length;
+    }
+    for (const probe of probes) {
+        bytes += (4 + (probe.spenders?.length || 0)) * Int32Array.BYTES_PER_ELEMENT;
+    }
+    return bytes;
+}
+
 function requireEvidence(condition) {
     if (!condition) {
         throw new TypeError('Unsupported validation evidence');

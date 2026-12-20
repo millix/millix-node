@@ -72,7 +72,7 @@ test('unsupported or incomplete evidence cannot silently match a different recor
     assert.throws(() => restoreCompact(serialize(data)), TypeError);
 });
 
-test('a large decision fits the eight MiB budget even with 30,000 additional rival IDs', () => {
+test('a large decision stays under eight MiB even with 30,000 additional rival IDs', () => {
     const id = i => String(i).padStart(50, '0');
     const ids = Array.from({length: 46000}, (_, i) => id(i));
     const transactions = new Map(ids.map(transaction_id => [transaction_id, {transaction_id}]));

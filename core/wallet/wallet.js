@@ -42,7 +42,6 @@ class Wallet {
         this.mode                            = WALLET_MODE.CONSOLE;
         this.INACTIVE_SHARD_ID               = 'AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M';
         this._activeWallets                  = {};
-        this._activeConsensusRound           = {};
         this._transactionReceivedFromNetwork = {};
         this._transactionOnRoute             = {};
         this._transactionRequested           = {};
@@ -2044,7 +2043,7 @@ class Wallet {
 
     _doStateInspector() {
         let networkTransactions = _.keys(this._transactionReceivedFromNetwork);
-        console.log('[wallet] status (_transactionReceivedFromNetwork:', networkTransactions.length, ' | _transactionValidationRejected:', walletTransactionConsensus.getRejectedTransactionList().size, ' | _activeConsensusRound:', _.keys(this._activeConsensusRound).length + ')');
+        console.log('[wallet] status (_transactionReceivedFromNetwork:', networkTransactions.length, ' | _transactionValidationRejected:', walletTransactionConsensus.getRejectedTransactionList().size, ' | _activeConsensusRound:', walletTransactionConsensus.getActiveConsensusRoundCount() + ')');
 
         if (!this._maxBacklogThresholdReached && mutex.getKeyQueuedSize([`transaction_${genesisConfig.genesis_shard_id}`]) >= config.WALLET_TRANSACTION_QUEUE_SIZE_MAX) {
             this._maxBacklogThresholdReached = true;

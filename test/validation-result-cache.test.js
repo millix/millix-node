@@ -7,6 +7,8 @@ import ValidationResultCache, {
 import FundingProofCache from '../core/wallet/funding-proof-cache';
 import database from '../database/database';
 
+const MiB = 1024 * 1024;
+
 function job(id, payload = '') {
     return {
         id, policy: validationPolicy(), canShare: () => true, work: {},
@@ -25,15 +27,38 @@ test('completed results are bounded by count and snapshot bytes, including large
     assert.equal(cache.entries.size, 256);
     assert.equal(cache.get('0'), undefined);
     assert.ok(cache.get('1'));
-    const large = 'a'.repeat(5 * 1024 * 1024);
+    const large = 'a'.repeat(32 * MiB);
     cache.save(job('large', large), {valid: true});
+    assert.ok(cache.get('large'));
     cache.save(job('next', large), {valid: true});
     assert.equal(cache.entries.size, 1);
     assert.equal(cache.bytes, cache.get('next').snapshot.length);
-    cache.save(job('oversize', large + large), {valid: true});
+    const stats = {};
+    cache.save(job('oversize', large + large), {valid: true}, undefined, undefined, stats);
+    assert.equal(stats.cacheSkipReason, 'oversize');
+    assert.ok(stats.cacheBytes > 64 * MiB);
     assert.equal(cache.get('oversize'), undefined);
     cache.delete('next');
     assert.equal(cache.bytes, 0);
+});
+
+test('a disputed history too large to cache is rejected before hashing any of its records', () => {
+    const cache = new ValidationResultCache();
+    const walk = job('dispute');
+    const stats = {};
+    let inspected = false;
+    Object.defineProperty(walk.evidence.transactions.get('dispute'), 'transaction', {
+        get() { inspected = true; return {transaction_id: 'dispute'}; }
+    });
+    const probe = {transactionID: 'dispute', input: {output_transaction_id: 'source', output_position: 0},
+        spenders: Array(252).fill({transaction_id: 'competitor'})};
+    walk.evidence.probes = Array(65536).fill(probe);
+    cache.save(walk, {valid: false, cause: 'transaction_double_spend'}, undefined, undefined, stats);
+    assert.equal(inspected, false);
+    assert.equal(stats.cacheSkipReason, 'oversize');
+    assert.ok(stats.cacheMinBytes > 64 * MiB);
+    assert.equal(cache.bytes, 0);
+    assert.equal(cache.get('dispute'), undefined);
 });
 
 test('the result and evidence are detached and a rule change invalidates both', t => {
@@ -208,14 +233,14 @@ test('linked proofs share the byte budget, carry deep probes and expire with the
 
 test('evicting a shared snapshot retires every dependent decision without retaining the evicted bytes', () => {
     const cache = new ValidationResultCache();
-    cache.save(job('base', 'x'.repeat(5 * 1024 * 1024)), {valid: true});
+    cache.save(job('base', 'x'.repeat(32 * MiB)), {valid: true});
     const child = job('child');
     child.evidence.funding = new Set([cache.get('base').group]);
     cache.save(child, {valid: true});
     const grandchild = job('grandchild');
     grandchild.evidence.funding = new Set([cache.get('child').group, ...child.evidence.funding]);
     cache.save(grandchild, {valid: true});
-    cache.save(job('other', 'y'.repeat(5 * 1024 * 1024)), {valid: true});
+    cache.save(job('other', 'y'.repeat(32 * MiB)), {valid: true});
     assert.deepEqual([...cache.entries.keys()], ['other']);
     assert.equal(cache.bytes, cache.get('other').snapshot.length);
 });

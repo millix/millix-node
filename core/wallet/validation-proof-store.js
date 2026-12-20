@@ -3,10 +3,13 @@ import {promises as fs} from 'fs';
 import path from 'path';
 import {promisify} from 'util';
 import sqlite3 from 'sqlite3';
+import {MAX_EVIDENCE_BYTES} from '../config/validation-cache';
 
 const VERSION = 1;
 const MAX_PENDING = 32;
-const MAX_PENDING_BYTES = 32 * 1024 * 1024;
+// The write queue also owns metadata, aliases and dependency IDs. Leave
+// room for those alongside a full-size proof, independent of disk capacity.
+const MAX_PENDING_BYTES = 2 * MAX_EVIDENCE_BYTES;
 const MAX_INVALIDATIONS = 4096;
 const NAME = 'millix_validation_proofs';
 
@@ -143,7 +146,7 @@ export default class ValidationProofStore {
             // Bound the expanded size before SQLite materializes any buffers.
             const chunks = await this._all(`SELECT c.body FROM part p LEFT JOIN chunk c ON c.digest = p.digest
                 WHERE p.owner = ? AND (SELECT sum(length(c.body)) FROM part p JOIN chunk c ON c.digest = p.digest
-                                       WHERE p.owner = ?) <= ? ORDER BY p.position`, [key, key, MAX_PENDING_BYTES]);
+                                       WHERE p.owner = ?) <= ? ORDER BY p.position`, [key, key, MAX_EVIDENCE_BYTES]);
             const snapshots = chunks.map(chunk => chunk.body);
             if (!Buffer.isBuffer(metadata) || !Buffer.isBuffer(mac) || mac.length !== 32 ||
                 !snapshots.length || !snapshots.every(Buffer.isBuffer) ||
@@ -163,10 +166,13 @@ export default class ValidationProofStore {
         if (!this._ready || this._failed || !ids.length || !snapshots.length || this._pending >= MAX_PENDING) {
             return;
         }
+        const evidenceBytes = snapshots.reduce((n, buffer) => n + buffer.length, 0);
+        if (evidenceBytes > MAX_EVIDENCE_BYTES) {
+            return;
+        }
         const names = JSON.stringify([...new Set(ids)]);
         const sources = JSON.stringify([...new Set(dependencies)]);
-        const bytes = snapshots.reduce((n, buffer) => n + buffer.length, metadata.length) +
-                      Buffer.byteLength(names) + Buffer.byteLength(sources);
+        const bytes = evidenceBytes + metadata.length + Buffer.byteLength(names) + Buffer.byteLength(sources);
         if (this._pendingBytes + bytes > Math.min(this._maxBytes, MAX_PENDING_BYTES)) {
             return;
         }

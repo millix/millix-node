@@ -145,7 +145,9 @@ test('a slow read on the writer reports progress separately from queue time for 
     assert.deepEqual(await query, []);
     await script;
     assert.equal(warn.mock.callCount(), 4);
-    assert.deepEqual(warn.mock.calls[2].arguments[1], {
+    const {workerMs, ...completed} = warn.mock.calls[2].arguments[1];
+    assert.ok(Number.isInteger(workerMs) && workerMs >= 0 && workerMs < 81020);
+    assert.deepEqual(completed, {
         ...warn.mock.calls[0].arguments[1], state: 'completed', executionMs: 81020
     });
     assert.deepEqual(warn.mock.calls[3].arguments, ['[pool-worker] sqlite write queue', {
@@ -180,6 +182,7 @@ test('a burst of slow readers cannot suppress a slow writer failure or expose bi
 test('slow job descriptions use only known SQL labels, never free-form identifiers or values', () => {
     const describe = sql => describeOperation({type: 'exec', data: {sql}});
     assert.equal(describe('PRAGMA wal_checkpoint(TRUNCATE)').maintenance, 'wal_checkpoint');
+    assert.equal(describe('SELECT * FROM transaction_output WHERE transaction_id = ? AND output_position = ?').maintenance, 'getTransactionOutput');
     assert.equal(describe('DROP TABLE IF EXISTS transaction_expired; ...').maintenance, 'expireTransactionsOnShard');
     assert.equal(describe('DROP TABLE IF EXISTS transaction_input_chain; ...').maintenance, 'setPathAsStableFrom');
     assert.equal(describe('SELECT (SELECT COUNT(*) FROM `transaction` t WHERE t.is_stable = 0 AND t.status <> 3 AND t.create_date < ?) AS eligible').maintenance,

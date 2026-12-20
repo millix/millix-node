@@ -254,6 +254,92 @@ test('a late completion after reset cannot answer or release the replacement job
     assert.deepEqual(consensus._transactionValidationState, {});
 });
 
+test('only one of two disputes can outlive its requesters, even with late joins and retries', async t => {
+    const {consensus, jobs, connect} = validator(t);
+    const log = t.mock.method(console, 'log', () => {});
+    const first = connect('first');
+    const second = connect('second');
+    const joining = connect('joining');
+    const waiting = connect('waiting');
+    const start = (client, id) => consensus.processTransactionValidationRequest({
+        transaction_id: id, request_id: id, notify_available: true
+    }, client.socket);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    start(first, 'long');
+    start(second, 'other');
+    const long = consensus._validationJobs.get('long');
+    const other = consensus._validationJobs.get('other');
+    consensus._retainDisputedJob(long);
+    consensus._retainDisputedJob(other);
+    now += 1000;
+    start(joining, 'other');
+    now += config.CONSENSUS_VALIDATION_WAIT_TIME_MAX - 1000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(first.results()[0].cause, 'consensus_timeout');
+    assert.equal(second.results()[0].cause, 'consensus_timeout');
+    assert.deepEqual(joining.results(), []);
+    start(first, 'long');
+    assert.equal(first.messages.at(-1).content.type, 'validation_start');
+    assert.equal(jobs.length, 2);
+    start(waiting, 'other');
+    assert.equal(waiting.messages.at(-1).content.reason, 'capacity');
+    now += 1000;
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.equal(joining.results()[0].cause, 'consensus_timeout');
+    assert.equal(consensus._validationJobs.has('other'), false);
+    assert.equal(waiting.messages.at(-1).type, 'transaction_validation_available');
+    const timeouts = log.mock.calls.filter(call => call.arguments[0].endsWith('] validator timeout'));
+    assert.equal(JSON.parse(timeouts.at(-1).arguments.at(-1)).releasedForCapacity, true);
+
+    start(waiting, 'fresh');
+    jobs[2].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(waiting.results()[0].valid);
+    assert.equal(consensus._validationJobs.get('long'), long);
+    start(waiting, 'other');
+    const replacement = consensus._validationJobs.get('other');
+    jobs[1].reject({cause: 'transaction_double_spend'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(replacement, other);
+    assert.equal(consensus._validationJobs.get('other'), replacement);
+    assert.equal(joining.results().length, 1);
+    assert.equal(consensus._validationResults.get('other'), undefined);
+    jobs[3].resolve();
+    jobs[0].resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(first.results().at(-1).valid);
+    assert.ok(waiting.results().at(-1).valid);
+    assert.equal(consensus._validationJobs.size, 0);
+    assert.equal(waiting.messages.filter(message => message.type === 'transaction_validation_available').length, 1);
+});
+
+for (const limit of [1, 2, 4]) {
+    test(`disconnects leave a foreground slot with ${limit} configured workers`, async t => {
+        const previous = config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX;
+        config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = limit;
+        t.after(() => config.CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX = previous);
+        const {consensus, connect, jobs} = validator(t);
+        const clients = Array.from({length: limit}, (_, i) => connect('peer-' + i));
+        for (const {socket} of clients) {
+            consensus.processTransactionValidationRequest({transaction_id: socket.nodeID}, socket);
+            consensus._retainDisputedJob(consensus._validationJobs.get(socket.nodeID));
+        }
+        for (const {socket} of clients) {
+            consensus.removeValidationRequester(socket);
+        }
+        assert.deepEqual(consensus.getBacklogStats().validator, {
+            active: limit - 1, background: limit - 1, limit, waiting: 0
+        });
+        const fresh = connect('fresh');
+        fresh.start('request');
+        jobs[limit].resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(fresh.results()[0].valid);
+        assert.ok(clients.every(client => client.results().length === 0));
+    });
+}
+
 test('a validation deadline check immediately sends a non-voting result and releases the slot', async t => {
     const {consensus, messages, ws} = setup(config.NODE_MILLIX_VERSION);
     const log = t.mock.method(console, 'log', () => {});

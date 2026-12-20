@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {promisify} from 'node:util';
 import sqlite3 from 'sqlite3';
+import config from '../core/config/config';
 import ValidationProofStore from '../core/wallet/validation-proof-store';
 
 const MiB = 1024 * 1024;
@@ -69,6 +70,27 @@ test('a restart preserves private authenticated proof groups and their remaining
     assert.equal(again.has('child'), true);
     again.delete(replacement.key);
     assert.deepEqual(await again.get('child'), {...original, ids: ['child']});
+});
+
+test('the 5 GiB default persists a full 64 MiB proof plus metadata and rejects larger snapshots', async t => {
+    const {open, file} = await setup(t);
+    const budget = config.CONSENSUS_VALIDATION_PROOF_CACHE_MIB * MiB;
+    assert.equal(budget, 5 * 1024 * MiB);
+    const store = await open(budget);
+    assert.ok((await stat(file)).size < MiB);
+    const snapshot = Buffer.alloc(64 * MiB, 42);
+    store.save(proof(['large'], ['source'], [snapshot]));
+    await store.drain();
+    assert.ok((await stat(file)).size > 64 * MiB);
+    store.save(proof(['too-large'], ['source'], [snapshot, Buffer.from('x')]));
+    const restarted = await open(budget);
+    assert.equal(restarted.has('too-large'), false);
+    const row = await restarted.get('large');
+    assert.equal(row.snapshots.length, 1);
+    assert.ok(row.snapshots[0].equals(snapshot));
+    restarted.invalidate('source');
+    await restarted.drain();
+    assert.equal(restarted.has('large'), false);
 });
 
 test('shared snapshots survive supersession and invalidation until their final owner is removed', async t => {

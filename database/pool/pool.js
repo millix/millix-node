@@ -242,7 +242,7 @@ export class Pool {
 
     // Measure connection occupancy from dispatch through the worker reply.
     // This includes worker and message delays. Queue time is separate.
-    _logSlowOperation(worker, state, error) {
+    _logSlowOperation(worker, state, error, workerMs) {
         const job = worker.job;
         if (job?.startedAt === undefined) {
             return;
@@ -270,6 +270,7 @@ export class Pool {
         console.warn('[pool-worker] sqlite slow operation', {
             database: path.basename(this.databaseName), job: job.id, role, state, ...(locked ? {code} : {}),
             ...describeOperation(job.message), waitMs: job.waitMs, executionMs,
+            ...(workerMs !== undefined && {workerMs}),
             pendingWrites: this.size === 1 ? this.queue.filter(item => !item.read).length : this.writeQueue.length
         });
     }
@@ -344,7 +345,7 @@ export class Pool {
         worker
             .on('message', result => {
                 const job = worker.job;
-                this._logSlowOperation(worker, result.err ? 'failed' : 'completed', result.err);
+                this._logSlowOperation(worker, result.err ? 'failed' : 'completed', result.err, result.workerMs);
                 worker.job = null;
                 if (result.err) {
                     job.reject(result.err);

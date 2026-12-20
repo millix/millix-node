@@ -5,14 +5,14 @@ import genesisConfig from '../genesis/genesis-config';
 import ntp from '../ntp';
 import database from '../../database/database';
 import walletUtils from './wallet-utils';
-import {compactSnapshot, recordDigest, restoreCompact} from './compact-validation-evidence';
+import {MAX_EVIDENCE_BYTES} from '../config/validation-cache';
+import {compactSnapshot, minimumCompactBytes, recordDigest, restoreCompact} from './compact-validation-evidence';
 import {spendRulesActive} from './spend-rules';
 
 export const LIFETIME_MS = 90000;
 const DISPUTE_LIFETIME_MS = 2 * 60 * 60 * 1000;
 const MAX_RESULTS = 256;
 const MAX_VERDICTS = 65536;
-const MAX_EVIDENCE_BYTES = 8 * 1024 * 1024;
 
 // Increment when verification semantics change independently of the settings.
 const PROOF_VERSION = 2;
@@ -161,9 +161,17 @@ export function sameValidationRecord(before, after) {
            disputed(before) === disputed(after) && _.isEqual(before.transaction, after.transaction);
 }
 
-export function cacheableEvidence({id, evidence, work, policy, canShare}) {
-    return evidence?.transactions.has(id) && !evidence.usedProxy && !evidence.missing.size &&
-           !evidence.unavailable && !work.uncacheable && canShare && policy === validationPolicy();
+function cacheSkipReason({id, evidence, work, policy, canShare}) {
+    if (!evidence?.transactions.has(id)) return 'missing_root';
+    if (evidence.usedProxy) return 'proxy';
+    if (evidence.missing.size) return 'missing_records';
+    if (evidence.unavailable) return 'unavailable';
+    if (work.uncacheable) return 'unreliable_or_time_dependent';
+    if (!canShare || policy !== validationPolicy()) return 'policy_changed';
+}
+
+export function cacheableEvidence(job) {
+    return !cacheSkipReason(job);
 }
 
 // Detach from the live walk. Keep no database rows, speculative reads,
@@ -478,21 +486,34 @@ export default class ValidationResultCache {
 
     // confirmed(id, pair) names a finalized consensus decision that the
     // stored payment still reflects. Only a proven rejection can carry it.
-    save(job, result, store, confirmed) {
+    save(job, result, store, confirmed, stats = {}) {
         const {id, evidence, policy, canShare} = job;
-        if (!cacheableEvidence(job)) {
+        const reason = cacheSkipReason(job);
+        if (reason) {
+            stats.cacheSkipReason = reason;
             return;
         }
         const extended = !!evidence.disputed || result.valid === false;
         const funding = new Set(evidence.funding);
         let data;
         try {
+            if (extended) {
+                const minimum = minimumCompactBytes(evidence);
+                if (minimum > MAX_EVIDENCE_BYTES) {
+                    stats.cacheSkipReason = 'oversize';
+                    stats.cacheMinBytes = minimum;
+                    return;
+                }
+            }
             data = extended ? compactSnapshot(evidence, describeRecord) : snapshot(evidence);
         }
         catch {
+            stats.cacheSkipReason = 'encoding_failed';
             return;
         }
+        stats.cacheBytes = data.length;
         if (data.length > MAX_EVIDENCE_BYTES) {
+            stats.cacheSkipReason = 'oversize';
             return;
         }
         // Independently proven ancestors share one snapshot and expiry.
@@ -529,6 +550,7 @@ export default class ValidationResultCache {
         let lifetime = extended ? DISPUTE_LIFETIME_MS : LIFETIME_MS;
         for (const proof of funding) {
             if (!this.current(proof, policy)) {
+                stats.cacheSkipReason = 'stale_funding';
                 return;
             }
             lifetime = Math.min(lifetime, proof.created + proof.lifetime - created);

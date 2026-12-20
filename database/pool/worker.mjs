@@ -1,4 +1,5 @@
 import {parentPort} from 'worker_threads';
+import {performance} from 'perf_hooks';
 import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
@@ -96,8 +97,9 @@ parentPort.on('message', ({
             clearProbes();
         }
         const reusable = type === 'all' && Array.isArray(parameters) && probeBindings.get(sql) === parameters.length;
+        const startedAt = performance.now();
         sqliteLock.execute(database, type, sql, parameters, (err, data) => {
-            parentPort.postMessage({err, data});
+            parentPort.postMessage({err, data, workerMs: Math.round(performance.now() - startedAt)});
         }, reusable ? prepared : null);
     } else if (type === 'transaction') {
         runTransaction(database, data.parameters, {deferLock: data.deferLock})

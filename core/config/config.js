@@ -1,3 +1,5 @@
+import {DEFAULT_PROOF_CACHE_MIB} from './validation-cache';
+
 const const_value_default = {
     'MODE_DEBUG'                : false,
     'MODE_TEST_NETWORK'         : false,
@@ -26,7 +28,7 @@ const const_value_default = {
     'CONSENSUS_VALIDATION_WAIT_TIME_MAX': 15 * 1000,
     'CONSENSUS_WATCHDOG_WAIT_TIME_MAX'  : 60 * 1000,
     'CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET': true,
-    'CONSENSUS_VALIDATION_PROOF_CACHE_MIB': 64,
+    'CONSENSUS_VALIDATION_PROOF_CACHE_MIB': DEFAULT_PROOF_CACHE_MIB,
 
     'MODE_VPN_EXIT'              : false,
     'VPN_RECEIPT_INTERVAL_BYTES' : 1024 * 1024,
