@@ -286,6 +286,31 @@ export default class Transaction {
         });
     }
 
+    /**
+     * the payments marked invalid that spend from or pay to a key. Read from the key's own inputs and
+     * outputs (idx_transaction_input_address_key_identifier,
+     * idx_transaction_output_address_key_identifier_is_stable_is_spent_status), then each payment by its id:
+     * never a walk over every payment marked invalid in the ledger.
+     */
+    listInvalidTransactionsOf(addressKeyIdentifier) {
+        return new Promise((resolve, reject) => {
+            this.database.all(`WITH mine(id) AS (SELECT i.transaction_id FROM transaction_input i
+                                                 WHERE i.address_key_identifier = ? AND i.status = 3
+                                                 UNION
+                                                 SELECT o.transaction_id FROM transaction_output o
+                                                 WHERE o.address_key_identifier = ? AND o.is_stable = 1 AND o.status = 3)
+                               SELECT t.transaction_id, t.transaction_date
+                               FROM mine CROSS JOIN \`transaction\` t ON t.transaction_id = mine.id
+                               WHERE t.status = 3`, [addressKeyIdentifier, addressKeyIdentifier], (err, rows) => {
+                if (err) {
+                    return reject(err);
+                }
+                rows.forEach(row => row.transaction_date = new Date(row.transaction_date * 1000));
+                resolve(rows);
+            });
+        });
+    }
+
     countAllUnstableTransactions() {
         return new Promise((resolve, reject) => {
             this.database.get(`select ((select count(*)
@@ -312,6 +337,20 @@ export default class Transaction {
                     return reject(err);
                 }
                 resolve(data.count || 0);
+            });
+        });
+    }
+
+    // how many payments to a key are pending (countWalletUnstableTransactions counts their outputs)
+    countWalletUnstablePayments(addressKeyIdentifier) {
+        return new Promise((resolve, reject) => {
+            this.database.get(`SELECT COUNT(DISTINCT transaction_id) AS transaction_count
+                               FROM transaction_output
+                               WHERE address_key_identifier = ? AND is_stable = 0`, [addressKeyIdentifier], (err, row) => {
+                if (err) {
+                    return reject(err);
+                }
+                resolve(row?.transaction_count || 0);
             });
         });
     }

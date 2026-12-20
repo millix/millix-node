@@ -123,6 +123,9 @@ export class WalletTransactionConsensus {
         // how many times each payment was set aside in a row: its next wait doubles each time (_setAside)
         this._transactionRetryAttempt               = {};
         this._transactionObjectCache                = {};
+        // fresh hearings given to payments marked invalid, per payment: {count, next} (_hearAgain). Kept across a restart of the network.
+        this._invalidHearings                     ??= new Map();
+        this._invalidHearingScan                  ??= {at: 0, list: undefined, index: 0, running: false};
         this._lastTransactionValidatedTimestamp     = undefined;
         this.transactionValidationCount             = 0;
     }
@@ -130,6 +133,8 @@ export class WalletTransactionConsensus {
     async initialize() {
         this.clearState();
         task.scheduleTask('wallet_transaction_consensus_do_transaction_validation', () => this.doValidateTransaction(), 15000);
+        task.scheduleTask('wallet_transaction_consensus_invalid_rehearing', () => this._hearInvalidWalletPayment()
+            .catch(error => console.log('[wallet-transaction-consensus-rehearing] scan failed', error)), 60000);
         this._backlogSample = null;
         this._sampleBacklog();
         task.scheduleTask(BACKLOG_TASK, () => this._sampleBacklog(), BACKLOG_INTERVAL);
@@ -2544,14 +2549,23 @@ export class WalletTransactionConsensus {
             return;
         }
 
-        if (data.valid !== true && (data.valid !== false || ![
+        // A node from before 27ff7ee answers 'transaction_invalid' with "invalid transaction found: <id>" when its own
+        // ledger holds <id>, the payment asked about or one that funds it, marked invalid. It repeats its mark; it has not
+        // checked the payment. A validator since 27ff7ee abstains there (hasDisputedTransactionStatus). The old answer
+        // is taken the same way here: as no answer, and another validator is asked.
+        const repeatsStoredMark = data.valid === false && data.cause === 'transaction_invalid' &&
+                                  typeof data.message === 'string' && data.message.startsWith('invalid transaction found');
+        if (repeatsStoredMark || (data.valid !== true && (data.valid !== false || ![
             'transaction_double_spend',
             'transaction_not_found',
             'transaction_invalid',
             'transaction_invalid_amount'
-        ].includes(data.cause))) {
+        ].includes(data.cause)))) {
             const stats = this._getRoundStats(consensusData);
-            if (data.cause === 'peer_error') {
+            if (repeatsStoredMark) {
+                stats.storedMarks = (stats.storedMarks || 0) + 1;
+            }
+            else if (data.cause === 'peer_error') {
                 stats.peerErrors++;
             }
             else if (data.cause === 'transaction_validation_max_depth') {
@@ -2708,6 +2722,7 @@ export class WalletTransactionConsensus {
                             try {
                                 await this._persistInvalidation(transactionID);
                                 persisted = true;
+                                this._noteInvalidRuling(transactionID);
                                 const payment = transaction || (await this._loadVerifiedTransaction(transactionID, false)).transaction;
                                 await this.resetInputsSpentByTransaction(payment);
                                 await this.resetValidTransactionSpendingFromInvalidTransaction(payment);
@@ -2784,6 +2799,7 @@ export class WalletTransactionConsensus {
             await this._checkValidInputs(transaction);
             await wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
             await wallet.notifyTransactionChanged([transaction], 'transaction_validation:valid');
+            await this._hearInvalidSpendersOf(transactionID);
         }
         catch (error) {
             console.error('[wallet-transaction-consensus-status] valid transaction cleanup failed after persistence', transactionID, error);
@@ -2914,6 +2930,145 @@ export class WalletTransactionConsensus {
             if (source && (source.output.status === 3 || source.output.is_double_spend === 1)) {
                 await source.repository.resetTransaction(id);
             }
+        }
+    }
+
+    // A stored payment as this node holds it: plain reads, nothing asked of the network. undefined when no shard holds it.
+    _readStored(transactionID) {
+        return database.firstShards(async shardID => {
+            const repository = database.getRepository('transaction', shardID);
+            const header     = repository && await repository.getTransaction(transactionID);
+            if (!header) {
+                return undefined;
+            }
+            header.transaction_output_list = await repository.getTransactionOutputs(transactionID);
+            header.transaction_input_list  = await repository.getTransactionInputs(transactionID);
+            return header;
+        });
+    }
+
+    // Three rounds of 'invalid' were just made final for this payment: its next hearing waits, twice as long each time.
+    _noteInvalidRuling(transactionID) {
+        const hearing = this._invalidHearings.get(transactionID) || {count: 0};
+        hearing.next  = Date.now() + config.CONSENSUS_INVALID_RECHECK_WAIT * 2 ** hearing.count;
+        this._invalidHearings.set(transactionID, hearing);
+    }
+
+    // Is this one of the wallet's payments, marked invalid, that this node's own ledger gives no reason to reject?
+    //  - each output it spends is held here settled, not invalid and not a double spend;
+    //  - no other payment spending any of them is settled, and none dated before it is still being validated
+    //    (of two that spend the same money the earlier goes first, as a validator ranks them);
+    //  - the signed payment passes this node's own check.
+    // Then the mark is all that stands against it, and a mark is not covered by the payment's id: it came from what
+    // peers answered. While the mark stands the money the payment spent shows as free, and a wallet that spends it
+    // again makes a double spend.
+    async _readyForFreshHearing(transactionID) {
+        const stored = await this._readStored(transactionID);
+        const ownKey = wallet.defaultKeyIdentifier;
+        if (!stored || stored.status !== 3 || !stored.transaction_input_list.length || !ownKey ||
+            !stored.transaction_input_list.concat(stored.transaction_output_list).some(row => row.address_key_identifier === ownKey)) {
+            return false;
+        }
+        for (const input of stored.transaction_input_list) {
+            const source = await database.firstShards(shardID => database.getRepository('transaction', shardID)
+                                                                         .getOutput(input.output_transaction_id, input.output_position));
+            if (!source || source.is_stable !== 1 || source.status === 3 || source.is_double_spend === 1) {
+                return false;
+            }
+        }
+        const time     = row => new Date(row.transaction_date).getTime();
+        const ruledOut = row => row.status === 3 || row.is_double_spend === 1;
+        const byOutput = await this._lookupSpenders(stored.transaction_input_list, transactionID);
+        for (const otherID of new Set(Object.values(byOutput).flat().map(row => row.transaction_id))) {
+            const other = otherID !== transactionID && await this._readStored(otherID);
+            if (!other || ruledOut(other) || other.transaction_output_list.some(ruledOut)) {
+                continue;
+            }
+            if (other.is_stable === 1 || time(other) < time(stored) || (time(other) === time(stored) && otherID < transactionID)) {
+                return false;
+            }
+        }
+        const {transaction} = await this._loadVerifiedTransaction(transactionID, false);
+        await this._verifyTransactionPayload(transaction);
+        return true;
+    }
+
+    // Put a payment marked invalid back to validation, as resetValidation does by hand: this node's own check first,
+    // then its peers. At most CONSENSUS_INVALID_RECHECK_MAX times in one run, and not before the wait since its last
+    // ruling is over. Resolves true when it was put back.
+    async _hearAgain(transactionID) {
+        const hearing = this._invalidHearings.get(transactionID) || {count: 0, next: 0};
+        if (hearing.count >= config.CONSENSUS_INVALID_RECHECK_MAX || hearing.next > Date.now() || this._consensusRoundState[transactionID]) {
+            return false;
+        }
+        if (!await this._readyForFreshHearing(transactionID).catch(() => false)) {
+            return false;
+        }
+        hearing.count++;
+        hearing.next = Infinity;                                // until it is ruled invalid again (_noteInvalidRuling)
+        this._invalidHearings.set(transactionID, hearing);
+        console.log('[wallet-transaction-consensus-rehearing]', transactionID, 'is marked invalid and this ledger gives no reason to reject it:',
+            'validated again, hearing', hearing.count, 'of', config.CONSENSUS_INVALID_RECHECK_MAX);
+        await wallet.resetTransactionValidationByTransactionId(transactionID);
+        return true;
+    }
+
+    // A payment just settled. The payments spending it that are marked invalid were held back by its state: hear
+    // them, the oldest first.
+    async _hearInvalidSpendersOf(transactionID) {
+        const rows = await database.applyShards(shardID => database.getRepository('transaction', shardID).getSpendTransactions(transactionID));
+        const spenders = [];
+        for (const spenderID of new Set(rows.map(row => row.transaction_id))) {
+            const header = await database.firstShards(shardID => database.getRepository('transaction', shardID).getTransaction(spenderID));
+            if (header?.status === 3) {
+                spenders.push(header);
+            }
+        }
+        spenders.sort((a, b) => new Date(a.transaction_date) - new Date(b.transaction_date) || (a.transaction_id < b.transaction_id ? -1 : 1));
+        for (const spender of spenders) {
+            await this._hearAgain(spender.transaction_id);
+        }
+    }
+
+    // Once a minute, while fewer of the wallet's payments are pending than the node validates at once: go on through the
+    // wallet's payments marked invalid, oldest first, up to 500 of them, and hear the first one that is ready. The list
+    // is read once a pass and read again when the pass ends. A slot is always left for the wallet's new payments. A full
+    // node always has other payments to validate, so this does not wait for an idle slot.
+    async _hearInvalidWalletPayment() {
+        const scan = this._invalidHearingScan, ownKey = wallet.defaultKeyIdentifier, PAGE = 500;
+        if (scan.running || Date.now() - scan.at < 60 * 1000 || !ownKey) {
+            return;
+        }
+        scan.running = true;
+        scan.at      = Date.now();
+        try {
+            // a slot stays free for the wallet's own payments: a hearing only while fewer of them are pending than the
+            // node validates at once (a wallet whose old history is still coming in always has one pending)
+            const pending = await database.applyShards(async shardID => [await database.getRepository('transaction', shardID)
+                                                                                    .countWalletUnstablePayments(ownKey)]);
+            if (_.sum(pending) >= config.CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX) {
+                return;
+            }
+            if (!scan.list || scan.key !== ownKey) {
+                scan.list  = (await database.applyShards(shardID => database.getRepository('transaction', shardID)
+                                                                           .listInvalidTransactionsOf(ownKey)))
+                    .sort((a, b) => a.transaction_date - b.transaction_date || (a.transaction_id < b.transaction_id ? -1 : 1))
+                    .map(row => row.transaction_id);
+                scan.key   = ownKey;
+                scan.index = 0;
+            }
+            for (const end = Math.min(scan.index + PAGE, scan.list.length); scan.index < end;) {
+                const transactionID = scan.list[scan.index++];
+                if (await this._hearAgain(transactionID)) {
+                    return transactionID;
+                }
+            }
+            if (scan.index >= scan.list.length) {
+                scan.list = undefined;                                              // the end of the pass: read the list again
+            }
+        }
+        finally {
+            scan.running = false;
         }
     }
 

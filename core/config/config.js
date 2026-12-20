@@ -874,6 +874,10 @@ export const CONSENSUS_WATCHDOG_WAIT_TIME_MAX                  = getConstValue('
 export const CONSENSUS_VALIDATION_RETRY_WAIT_TIME              = 10 * 1000;
 // the longest wait before a payment set aside is asked again (wallet-transaction-consensus.js _setAside)
 export const CONSENSUS_VALIDATION_RETRY_WAIT_MAX               = 6 * 60 * 60 * 1000;
+// a payment marked invalid that this node's own ledger gives no reason to reject is validated again
+// (wallet-transaction-consensus.js _hearAgain): the wait after a ruling, doubled each time, and how many times in one run
+export const CONSENSUS_INVALID_RECHECK_WAIT                    = 10 * 60 * 1000;
+export const CONSENSUS_INVALID_RECHECK_MAX                     = 3;
 export const CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX         = 2;
 export const CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX         = 2;
 export const CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET      = true;
@@ -1276,6 +1280,8 @@ export default {
     CONSENSUS_WATCHDOG_WAIT_TIME_MAX,
     CONSENSUS_VALIDATION_RETRY_WAIT_TIME,
     CONSENSUS_VALIDATION_RETRY_WAIT_MAX,
+    CONSENSUS_INVALID_RECHECK_WAIT,
+    CONSENSUS_INVALID_RECHECK_MAX,
     CONSENSUS_VALIDATION_PARALLEL_PROCESS_MAX,
     CONSENSUS_VALIDATION_PARALLEL_REQUEST_MAX,
     CONSENSUS_VALIDATION_INPUT_TRANSACTION_RESET,
