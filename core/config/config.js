@@ -897,11 +897,10 @@ export const TRANSACTION_CLOCK_SKEW_TOLERANCE                  = 10;
 export const TRANSACTION_PROGRESSIVE_SYNC_TIMESPAN             = 60;
 export const TRANSACTION_OUTPUT_REFRESH_OLDER_THAN             = 10;
 export const TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN              = 10;
-// the rules for competing spends (core/wallet/spend-rules.js) apply from
-// this time on, read on the node's own clock: never from a transaction date,
-// which its signer chooses. null: not scheduled yet.
-export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK = null;
-export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK = null;
+// Both networks activate the competing-spend rules at 2026-12-19 00:00 UTC.
+// The node checks its own clock against these Unix timestamps in seconds.
+export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK = 1797638400;
+export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK = 1797638400;
 export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE              = getConstValue('CONSENSUS_SPEND_RULES_ACTIVATION_DATE') ?? (MODE_TEST_NETWORK ? CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK : CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK);
 // seconds. under those rules a spend this node first saw more than this
 // after its signed date is late, and a transaction waits this long after

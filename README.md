@@ -176,7 +176,7 @@ The child decision references the original evidence, including competing spends 
 
 #### Competing spends
 
-When two transactions spend the same output, the earlier transaction date wins. The signer chooses that date, so on its own it cannot rank a spend revealed long after its competitor was finalized. The node guards against that case in three ways:
+Before activation, the earlier transaction date won when two transactions spent the same output. The signer chooses that date, so on its own it cannot rank a spend revealed long after its competitor was finalized. The node guards against that case in three ways:
 
 - It never writes a transaction stable while another transaction it has already finalized spends one of the same outputs, whatever its peers vote. The same check covers each unstable source that the write would make final. It logs `not finalized: a competing spend is already final` with both IDs and the output, and asks again five minutes later.
 - It hibernates a transaction only after finalizing it, and only once 10 minutes have passed since it first saw the transaction. Its validation queue orders transactions by when it first saw them, then by date.
@@ -188,14 +188,15 @@ From `CONSENSUS_SPEND_RULES_ACTIVATION_DATE`, read on the node's own clock, vali
 2. Next come spends the node first saw within `CONSENSUS_SPEND_SETTLE_WINDOW` (2 minutes) of their date, earliest date first.
 3. A late spend wins only if every spend ranked above it is proven invalid. If every spend is late and none is final, the validator abstains with `peer_error`, leaving the decision to nodes that saw the spends in time.
 
-After activation the validator also rejects an input whose stated source date (`output_transaction_date`) is not its source's transaction date (`transaction_invalid`, `invalid input date`). A transaction then waits the settle window, not 30 seconds, after the node first saw it before its own consensus round starts. The wallet's own transactions are not delayed. No activation date is scheduled yet. Every node must use the same date, so the node never loads it from the config table.
+Both networks default to **December 19, 2026 at 00:00 UTC** (Unix timestamp `1797638400`). Every node must use the same date, so the node never loads it from the config table. A node starting after this time applies the rules immediately.
 
-Before the date is set:
+After activation the validator also rejects an input whose stated source date (`output_transaction_date`) differs from its source's transaction date (`transaction_invalid`, `invalid input date`). The waiting period before a transaction's first consensus round increases from 30 seconds to two minutes after the node first sees it. The wallet's own transactions are exempt from the delay.
 
-1. Upgrade the nodes to a release with these changes. Until the date they vote as before.
+#### Rollout checks
+
+1. Coordinate the release across validators. Verify the rules on the test network before deploying to the main network.
 2. Once a pass completes, read `get_ledger_audit_report` on nodes that were online when the spends were made. Invalidate each plan's `invalidate` spends with `invalidate_transaction` on every node that holds them. Transactions that spend their outputs go back to validation. For an output undecided on one node, use the plan of a node that saw its spends in time.
-3. Check `misdated`. From the date, a validator rejects a transaction with a misdated input whenever it validates it. Stable transactions are not validated again unless a competing spend contests them, so the count that matters is that of unstable or contested transactions.
-4. Set the date in a release, on the test network first (`CONSENSUS_SPEND_RULES_ACTIVATION_DATE_TEST_NETWORK`), then on the main network (`CONSENSUS_SPEND_RULES_ACTIVATION_DATE_MAIN_NETWORK`), once most validators run a release with the rules.
+3. Check `misdated`. Stable transactions are only validated again if a competing spend contests them, so focus on unstable or contested transactions.
 
 #### Persistent rejection proofs
 
