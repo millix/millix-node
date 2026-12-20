@@ -2997,11 +2997,29 @@ export class WalletTransactionConsensus {
                 }
             }
             console.log(`[wallet-transaction-consensus] restarting network and consensus processes`);
+            // A payment set aside stays set aside across this restart. The restart used to forget every wait
+            // and every count of tries, so the wallet's oldest unanswerable payments were picked again each time and
+            // nothing behind them was ever asked about. The rounds in flight got no verdict either: they are set aside
+            // like any round the watchdog ends.
+            for (const [transactionID, consensusData] of rounds) {
+                if (consensusData.is_wallet_transaction) {
+                    this._setAside(transactionID, 60 * 1000, true);
+                }
+            }
+            const kept = {
+                retryAt: this._transactionRetryValidation,
+                attempt: this._transactionRetryAttempt,
+                stalled: this._stalledTransactions
+            };
+            console.log('[wallet-transaction-consensus] set aside across the restart:', Object.keys(kept.retryAt).length);
             // reset internal state
             await network.stop();
             setTimeout(async() => {
                 await network.initialize();
                 this.clearState();
+                this._transactionRetryValidation = kept.retryAt;
+                this._transactionRetryAttempt    = kept.attempt;
+                this._stalledTransactions        = kept.stalled;
             }, 5000);
             return;
         }
@@ -3144,9 +3162,19 @@ export class WalletTransactionConsensus {
         if (freshOnly) {
             excluded = [...new Set([...excluded, ...this._stalledTransactions.keys()])];
         }
-        let walletTransactions = await this._readWalletTransactions(reservations, excluded);
+        // A payment that already failed a round never goes ahead of one that has not been tried. The wallet's untried payments are read first, oldest first as before; the
+        // ones set aside before are read only when no untried one is waiting, and then as before (those whose wait is
+        // over, oldest first). So an unanswerable payment costs one round, not its place at the head each time it returns.
+        const tried = Object.keys(this._transactionRetryAttempt);
+        let walletTransactions = tried.length ? await this._readWalletTransactions(reservations, [...new Set([...excluded, ...tried])]) : [];
         if (reservations !== this._validationReservations) {
             return;
+        }
+        if (!walletTransactions.length) {
+            walletTransactions = await this._readWalletTransactions(reservations, excluded);
+            if (reservations !== this._validationReservations) {
+                return;
+            }
         }
 
         if (!freshOnly && !walletTransactions.length && this._transactionValidationRejected.size &&

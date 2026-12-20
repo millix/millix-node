@@ -194,8 +194,13 @@ test('a wallet payment set aside comes back once its wait is over, while newer p
     let [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
     assert.equal(selected.transaction_id, 'newer');
 
-    // once it is over, the older payment is picked again: before, it stayed aside until the node restarted
+    // once it is over, a payment that has never been asked about still goes first
     clock.now += 61 * 1000;
+    [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
+    assert.equal(selected.transaction_id, 'newer');
+
+    // and once the newer one has had its go, the older payment is picked again: before, it stayed aside until the node restarted
+    consensus._setAside('newer', 60 * 1000);
     [selected] = await consensus._selectPendingTransaction(consensus._validationReservations);
     assert.equal(selected.transaction_id, 'set-aside');
 });
@@ -212,14 +217,15 @@ test('two stalled payments cannot reclaim both slots when a fresh candidate is a
     await addTransaction(other, 'third', now - 60, now, walletKey);
     await addTransaction(other, 'general', now - 120, now - 120);
     ms += 60000;
-    // The oldest retry retains a turn even with fresh work waiting.
-    assert.equal((await select())[0].transaction_id, 'first');
-    consensus._consensusRoundState.first = {active: true};
+    // A wallet payment that has never been asked about goes ahead of the retries.
     let [candidate, isWallet] = await select();
     assert.equal(candidate.transaction_id, 'third');
     assert.equal(isWallet, true);
     await other.setTransactionAsStable('third');
     await other.setOutputAsStable('third');
+    // With none waiting, the oldest retry takes its turn even with other fresh work waiting.
+    assert.equal((await select())[0].transaction_id, 'first');
+    consensus._consensusRoundState.first = {active: true};
     [candidate, isWallet] = await select();
     assert.equal(candidate.transaction_id, 'general');
     assert.equal(isWallet, false);
@@ -271,7 +277,8 @@ test('a wallet attempt that expired at six of eight votes cannot claim a fresh h
     assert.deepEqual(consensus.getRetryTransactionList(), {});
     assert.equal(consensus.getRejectedTransactionList().size, 0);
     await consensus.doConsensusTransactionValidationWatchDog();
-    assert.equal((await select())[0].transaction_id, 'first');
+    // The payment never asked about goes first; the expired attempts are retries, not fresh work.
+    assert.equal((await select())[0].transaction_id, 'fresh');
     const [target] = await consensus._findPendingTransaction(consensus._validationReservations, true);
     assert.equal(target.transaction_id, 'fresh');
     consensus._consensusRoundState.first = {active: true};
@@ -285,6 +292,8 @@ test('a wallet attempt that expired at six of eight votes cannot claim a fresh h
     await consensus.doConsensusTransactionValidationWatchDog();
     assert.equal(consensus._stalledTransactions.has('first'), true);
     assert.equal(consensus._stalledTransactions.has('second'), false);
+    assert.equal((await select())[0].transaction_id, 'fresh');
+    consensus._consensusRoundState.fresh = {active: true};
     assert.equal((await select())[0].transaction_id, 'second');
 });
 
