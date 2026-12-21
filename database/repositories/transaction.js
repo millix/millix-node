@@ -288,34 +288,19 @@ export default class Transaction {
         });
     }
 
-    countAllUnstableTransactions() {
-        return new Promise((resolve, reject) => {
-            this.database.get(`select ((select count(*)
-                                        from 'transaction'
-                                        where is_stable = 0) +
-                                       (select count(*)
-                                        from shard_zero.'transaction'
-                                        where is_stable = 0)) as count;`, (err, data) => {
-                if (err) {
-                    return reject(err);
-                }
-                resolve(data.count || 0);
-            });
-        });
+    // Let wallet and identity reads pass these scans in the SQLite pool.
+    async countAllUnstableTransactions() {
+        const [row] = await this._allRows(`SELECT
+            (SELECT COUNT(*) FROM \`transaction\` WHERE is_stable = 0) +
+            (SELECT COUNT(*) FROM shard_zero.\`transaction\` WHERE is_stable = 0) AS count`, [], {background: true});
+        return row.count;
     }
 
-    countAllTransactions() {
-        return new Promise((resolve, reject) => {
-            this.database.get(`select ((select count(*)
-                                        from 'transaction') +
-                                      (select count(*)
-                                       from shard_zero.'transaction')) as count;`, (err, data) => {
-                if (err) {
-                    return reject(err);
-                }
-                resolve(data.count || 0);
-            });
-        });
+    async countAllTransactions() {
+        const [row] = await this._allRows(`SELECT
+            (SELECT COUNT(*) FROM \`transaction\`) +
+            (SELECT COUNT(*) FROM shard_zero.\`transaction\`) AS count`, [], {background: true});
+        return row.count;
     }
 
     countWalletUnstableTransactions(addressKeyIdentifier) {

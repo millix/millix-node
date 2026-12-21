@@ -60,6 +60,23 @@ test('real SQLite pools dispatch wallet and spend pages as background work but g
         assert.deepEqual(counts, {walletSyncOutputs: 3, walletSyncInputs: 3, spendQueuePage: 1, competingInputs: 1});
     });
 
+test('stat summary counts both SQLite databases on background readers', {skip: isMysql, timeout: 15000}, async t => {
+    const {repository, exec} = await setup(t, true);
+    await exec(`
+        INSERT INTO main.\`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, is_stable)
+        VALUES ('a', 's', 1, 'node', 'hash', 1), ('b', 's', 2, 'node', 'hash', 0);
+        INSERT INTO shard_zero.\`transaction\` (transaction_id, shard_id, transaction_date, node_id_origin, payload_hash, is_stable)
+        VALUES ('c', 's', 3, 'node', 'hash', 0);`);
+    const pool = repository.database;
+    const dispatched = t.mock.method(pool, '_dispatch');
+    assert.deepEqual(await Promise.all([repository.countAllTransactions(), repository.countAllUnstableTransactions()]), [3, 2]);
+    assert.equal(dispatched.mock.callCount(), 2);
+    for (const {arguments: [worker, job]} of dispatched.mock.calls) {
+        assert.ok(job.background);
+        assert.notEqual(worker, pool.workerList[0]);
+    }
+});
+
 test('wallet sync seeks inside timestamp ties and returns distinct local leaves and outgoing payments from both databases',
     {skip: isMysql}, async t => {
         const {repository, exec, all} = await setup(t);

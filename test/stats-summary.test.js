@@ -31,6 +31,7 @@ const transactionRepository = {
 };
 
 const ask = () => new Promise(resolve => statSummary.handler(null, null, {send: resolve}));
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
 describe('the stat summary\'s wallet balance', () => {
     let restore, walletState;
@@ -105,11 +106,84 @@ describe('the stat summary\'s wallet balance', () => {
         assert.equal(first.transaction.transaction_wallet_unspent_count, 150000);
         const item = cache.cache['api_stats'][`wallet_spent_output_count_and_balance_${KEY}`];
         assert.ok(item.purge_time - Date.now() > 60000, 'its sum is kept for minutes, not seconds');
+        statSummary.clearWalletBalance();
         await ask();
         assert.equal(state.counted.length, 1, 'asked again: not summed again');
     });
 
-    test('the whole-ledger counts hold up the balance once at the start, never after', async() => {
+    test('a balance refresh keeps its previous value across a minute of polls and publishes the late result', {timeout: 1500}, async t => {
+        t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+        wallet.defaultKeyIdentifier = KEY;
+        const pending = t.mock.method(transactionRepository, 'countWalletUnstableTransactions', async() => 0);
+        const first = await ask();
+        assert.equal(first.transaction.transaction_wallet_unstable_count, 0);
+        statSummary.clearWalletBalance();
+        let finish;
+        t.mock.method(transactionRepository, 'getWalletBalance', (key, stable) =>
+            stable ? new Promise(resolve => finish = resolve) : Promise.resolve(0));
+        const refresh = ask();
+        await nextTurn();
+        t.mock.timers.tick(250);
+        assert.deepEqual((await refresh).balance, first.balance);
+        for (let second = 0; second < 60; second++) {
+            t.mock.timers.tick(1000);
+            if (second === 29 || second === 59) {
+                cache._purgeCache();
+            }
+            assert.deepEqual((await ask()).balance, first.balance);
+        }
+        assert.equal(state.counted.length, 2, 'one original balance read and one refresh');
+        assert.equal(pending.mock.callCount(), 3, 'a zero count is read only after each cache purge');
+        finish(200);
+        await nextTurn();
+        assert.deepEqual((await ask()).balance, {stable: 200, unstable: 0});
+    });
+
+    test('a stalled first ledger count leaves the balance and the other count available', {timeout: 1500}, async() => {
+        wallet.defaultKeyIdentifier = KEY;
+        let finish;
+        state.ledgerCount = (name, value) => {
+            state.ledgerCalls++;
+            return name === 'count_unstable' ? new Promise(resolve => finish = resolve) : Promise.resolve(value);
+        };
+        const answers = await Promise.all([ask(), ask(), ask()]);
+        for (const answer of answers) {
+            assert.deepEqual(answer.balance, {stable: 101147749, unstable: 0});
+            assert.equal(answer.transaction.transaction_unstable_count, null);
+            assert.equal(answer.transaction.transaction_count, 9000000);
+        }
+        assert.equal((await ask()).transaction.transaction_unstable_count, null);
+        assert.equal(state.ledgerCalls, 2, 'polls share the same unfinished count');
+        finish(9);
+        await nextTurn();
+        assert.equal((await ask()).transaction.transaction_unstable_count, 9);
+        assert.equal(state.ledgerCalls, 2);
+    });
+
+    test('a slow wallet read does not block the rest of the summary or another wallet', {timeout: 1500}, async t => {
+        wallet.defaultKeyIdentifier = KEY;
+        let finish;
+        const read = t.mock.method(transactionRepository, 'getWalletBalance', (key, stable) => {
+            if (key === KEY && stable) {
+                return new Promise(resolve => finish = resolve);
+            }
+            return Promise.resolve(state.balance[key][stable ? 0 : 1]);
+        });
+        const first = await ask();
+        assert.equal(first.balance.stable, null);
+        assert.equal(first.transaction.transaction_wallet_count, 3);
+        assert.equal(first.transaction.transaction_count, 9000000);
+        assert.ok(first.network && first.log && first.transaction.backlog);
+        await ask();
+        assert.equal(read.mock.calls.filter(call => call.arguments[1]).length, 1);
+        wallet.defaultKeyIdentifier = OTHER_KEY;
+        assert.deepEqual((await ask()).balance, {stable: 5, unstable: 0});
+        finish(101147749);
+        await nextTurn();
+        assert.deepEqual((await ask()).balance, {stable: 5, unstable: 0});
+    });
+
+    test('expired whole-ledger counts refresh in the background', async() => {
         wallet.defaultKeyIdentifier = KEY;
         const first = await ask();
         assert.equal(first.transaction.transaction_count, 9000000);

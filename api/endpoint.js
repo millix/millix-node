@@ -26,11 +26,14 @@ export default class Endpoint {
         }
     }
 
+    getNodePublicKey(nodeID) {
+        return database.getRepository('node').getNodeAttribute(nodeID, 'node_public_key');
+    }
+
     onRequest(app, permission, req, res) {
         if (permission.require_identity) {
             const {nodeID, nodeSignature} = req.params;
-            database.getRepository('node')
-                    .getNodeAttribute(nodeID, 'node_public_key')
+            this.getNodePublicKey(nodeID)
                     .then(publicKey => {
                         if (!publicKey) {
                             return res.status(401).send({

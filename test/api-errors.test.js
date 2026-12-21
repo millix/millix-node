@@ -104,6 +104,24 @@ describe('the node identity check', () => {
         });
     });
 
+    test('a stalled identity lookup fails the stat request once, even if the key arrives later', async t => {
+        t.mock.timers.enable({apis: ['setTimeout']});
+        let finish;
+        restore = stubRepositories({node: {getNodeAttribute: () => new Promise(resolve => finish = resolve)}});
+        const handler = t.mock.method(statSummary, 'handler', () => {});
+        const res = request(statSummary);
+        t.mock.timers.tick(5000);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(res.answers, [{
+            api_status : 'fail',
+            api_message: 'could not check the node identity: node public key lookup timed out'
+        }]);
+        finish('public-key');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(handler.mock.callCount(), 0);
+        assert.equal(res.answers.length, 1);
+    });
+
     test('a rejection without a reason never says undefined', async() => {
         restore    = stubRepositories({node: {getNodeAttribute: () => Promise.reject()}});
         const body = await request(new Probe(() => assert.fail('the handler must not run'))).answered;
@@ -217,7 +235,7 @@ describe('get_stat_summary', () => {
         cache.stop();
     });
 
-    test('a count that fails is answered with the step and the reason, and the lock is released', async() => {
+    test('a count that fails is answered with the step and the reason, and the next request retries', async() => {
         state.countAll = () => Promise.reject(BUSY());
         assert.deepEqual(await ask(), {
             api_status : 'fail',
@@ -226,6 +244,23 @@ describe('get_stat_summary', () => {
 
         state.countAll = () => Promise.resolve(9000000);
         const next     = await ask();
-        assert.equal(next.transaction.transaction_count, 9000000, 'the next ask is answered: the lock was released');
+        assert.equal(next.transaction.transaction_count, 9000000);
+    });
+
+    test('a count that fails after the deadline can be retried without a second response', async t => {
+        t.mock.timers.enable({apis: ['setTimeout']});
+        let fail;
+        state.countAll = () => new Promise((resolve, reject) => fail = reject);
+        const res = response();
+        statSummary.handler(null, null, res);
+        await new Promise(resolve => setImmediate(resolve));
+        t.mock.timers.tick(250);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(res.answers[0].transaction.transaction_count, null);
+        fail(BUSY());
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(res.answers.length, 1);
+        state.countAll = () => Promise.resolve(9000000);
+        assert.equal((await ask()).transaction.transaction_count, 9000000);
     });
 });

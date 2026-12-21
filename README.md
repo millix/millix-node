@@ -136,6 +136,12 @@ The SQLite files are only read: they stay as they were, and the node can go back
 
 `npm test` runs on SQLite, and on MySQL with `MILLIX_DATABASE_ENGINE=mysql` and the settings above pointing at a test server. `test/engines` runs each repository on both engines on the same ledger and checks they answer the same.
 
+## Node stat summary
+
+`get_stat_summary` runs the wallet and ledger reads in parallel after checking the node identity. It waits up to 250 ms for uncached statistics. A slow read continues in the background and subsequent polls share it. The response uses the last completed value for that wallet or ledger, or `null` if no value is available yet. The unspent output count and both balances refresh together. A zero is a measured value.
+
+The network, log and consensus counters remain available while those reads finish. The identity lookup has a separate five-second timeout. If it times out, the request fails without returning any statistics.
+
 ## Monitoring consensus
 
 The node logs `[wallet-transaction-consensus-status] consensus backlog` at startup and once a minute while consensus is running. The same fields appear in `get_stat_summary` under `transaction.backlog`.

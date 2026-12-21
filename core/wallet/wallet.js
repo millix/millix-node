@@ -913,7 +913,7 @@ class Wallet {
         eventBus.emit('wallet_update');
         // start consensus in 1s
         setTimeout(() => walletTransactionConsensus.doValidateTransaction(), 1000);
-        statsApi.clearCacheItem('wallet_balance');
+        statsApi.clearWalletBalance();
     }
 
     getAllTransactions() {
@@ -923,10 +923,10 @@ class Wallet {
         }, 'transaction_date desc');
     }
 
-    getTransactionCount() {
+    getTransactionCount(keyIdentifier = this.defaultKeyIdentifier) {
         return database.applyShards((shardID) => {
             return database.getRepository('transaction', shardID)
-                           .getReceivedTransactionOutputCountByAddressKeyIdentifier(this.defaultKeyIdentifier);
+                           .getReceivedTransactionOutputCountByAddressKeyIdentifier(keyIdentifier);
         }).then(transactionCountList => {
             return _.sum(transactionCountList);
         });
