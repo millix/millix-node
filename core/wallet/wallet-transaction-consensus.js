@@ -1021,6 +1021,78 @@ export class WalletTransactionConsensus {
         return this._lookupSpenders(inputs, transaction.transaction_id, work);
     }
 
+    // The wallet's free outputs that no stored spend still holds, for one
+    // payment the wallet builds. A proxy compares every spender of an input
+    // and ignores the local status flags. A spender this node marked invalid
+    // can still validate, and an output it spends gets the payment rejected
+    // as a double spend. Each spender is validated as a proxy would, once per
+    // filter, with one TRANSACTION_TIME_LIMIT_PROXY for all of them. An
+    // output stays out unless every spender is proven invalid in time. A
+    // failed lookup keeps every output, as before this check.
+    createFreeOutputFilter() {
+        const verdicts = new Map();
+        const proxyTimeLimit = config.TRANSACTION_TIME_LIMIT_PROXY;
+        let proxyTimeStart;
+        const disproved = async transactionID => {
+            if (!verdicts.has(transactionID)) {
+                proxyTimeStart ??= Date.now();
+                if (Date.now() - proxyTimeStart >= proxyTimeLimit) {
+                    return false;
+                }
+                try {
+                    await this._validateTransaction(transactionID, undefined, {proxyTimeStart, proxyTimeLimit});
+                    verdicts.set(transactionID, false);
+                }
+                catch (error) {
+                    // A future date is no proof: the spend becomes valid in time.
+                    verdicts.set(transactionID, provesInvalidSpend(error) && error.message !== 'transaction_date_invalid');
+                }
+            }
+            return verdicts.get(transactionID);
+        };
+
+        return async outputs => {
+            if (!outputs.length) {
+                return outputs;
+            }
+            const inputs = outputs.map(output => ({
+                output_transaction_id: output.transaction_id,
+                output_position      : output.output_position
+            }));
+            let byOutput;
+            try {
+                byOutput = await this._lookupSpenders(inputs, null);
+            }
+            catch (error) {
+                console.log('[wallet-transaction-consensus] could not look up the spenders of the free outputs', error);
+                return outputs;
+            }
+            const free = [];
+            const held = [];
+            for (const [index, input] of inputs.entries()) {
+                let spender = null;
+                for (const row of byOutput[outputKey(input)] || []) {
+                    if (!await disproved(row.transaction_id)) {
+                        spender = row.transaction_id;
+                        break;
+                    }
+                }
+                if (spender) {
+                    held.push(`${outputKey(input)} by ${spender}`);
+                }
+                else {
+                    free.push(outputs[index]);
+                }
+            }
+            if (held.length) {
+                const more = held.length > 10 ? `, and ${held.length - 10} more` : '';
+                console.log(`[wallet-transaction-consensus] ${held.length} free outputs left out, a spend of each is not proven invalid:`,
+                    held.slice(0, 10).join(', ') + more);
+            }
+            return free;
+        };
+    }
+
     async _lookupSpenders(inputs, excludeID, work) {
         // A shard with access to shard zero can probe both indexes in a
         // single read. Keep zero first, before any destination of pruning.

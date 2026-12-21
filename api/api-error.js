@@ -53,3 +53,25 @@ export function sendApiError(res, what, reason) {
         api_message: `${what}: ${describeError(reason)}`
     });
 }
+
+/**
+ * a wallet payment's rejection as an api_message the wallet ui reads
+ * (UserInterfaceError): a rejection the wallet names, {error: 'proxy_not_found'}
+ * or {error: 'transaction_proxy_rejected', data: {cause, transaction_id_fail,
+ * ...}}, as its error and data, without the signed transactions a proxy
+ * rejection carries. anything else, a thrown error included, as
+ * "unexpected generic api error: (<reason>)"
+ * @param reason the rejection reason or the error thrown
+ * @returns {object|string}
+ */
+export function walletErrorMessage(reason) {
+    if (reason && typeof reason === 'object' && !(reason instanceof Error) && typeof reason.error === 'string' && reason.error) {
+        return reason.data === undefined ? {error: reason.error} : {
+            error: reason.error,
+            data : reason.data
+        };
+    }
+    // a signing failure is wrapped as {error: <the error thrown>}
+    const cause = reason && typeof reason === 'object' && !(reason instanceof Error) && reason.error ? reason.error : reason;
+    return `unexpected generic api error: (${describeError(cause)})`;
+}

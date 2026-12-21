@@ -1,6 +1,8 @@
 import Endpoint from '../endpoint';
 import mutex from '../../core/mutex';
 import wallet from '../../core/wallet/wallet';
+import console from '../../core/console';
+import {walletErrorMessage} from '../api-error';
 
 
 /**
@@ -14,7 +16,10 @@ class _kC5N9Tz06b2rA4Pg extends Endpoint {
     /**
      * submits a new aggregation transaction from the active wallet which
      * optimizes the funds and allows spending more funds in fewer
-     * transactions. this API builds the tx payload and submits it
+     * transactions. this API builds the tx payload and submits it.
+     * a failure answers what the wallet rejected it with
+     * (walletErrorMessage): {error: 'transaction_proxy_rejected', data:
+     * {cause: 'transaction_double_spend', ...}}, never "(undefined)"
      * @param app
      * @param req
      * @param res
@@ -31,11 +36,12 @@ class _kC5N9Tz06b2rA4Pg extends Endpoint {
                       });
                   })
                   .catch(e => {
-                      console.log(`[api ${this.endpoint}] error: ${e}`);
+                      const message = walletErrorMessage(e);
+                      console.log(`[api ${this.endpoint}] error:`, message);
                       unlock();
                       res.send({
                           api_status : 'fail',
-                          api_message: `unexpected generic api error: (${e.message})`
+                          api_message: message
                       });
                   });
         });

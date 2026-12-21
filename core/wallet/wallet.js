@@ -30,6 +30,29 @@ import utils, {NodeVersion} from '../utils/utils';
 import escrow from './escrow';
 import request from 'request';
 
+/**
+ * the source of a payment a proxy rejected that this node checks again: the
+ * one the rejection names as failing, invalid or a double spend. none when it
+ * names the payment itself: its sources are not in doubt, and checking them
+ * again only reopens their outputs (one double spend in an aggregation of
+ * 120 inputs reopened all 120 sources, and the next aggregation chose them
+ * again)
+ * @param error the rejection of processTransaction's payment
+ * @returns {string|null} a transaction id
+ */
+export function sourceToRecheck(error) {
+    if (error?.error !== 'transaction_proxy_rejected' || !['transaction_double_spend', 'transaction_invalid'].includes(error.data?.cause)) {
+        return null;
+    }
+    const failed       = error.data.transaction_id_fail;
+    const transactions = error.transaction_list || [];
+    if (!failed || transactions.some(transaction => transaction.transaction_id === failed)) {
+        return null;
+    }
+    const isSource = transactions.some(transaction => transaction.transaction_input_list.some(input => input.output_transaction_id === failed));
+    return isSource ? failed : null;
+}
+
 export const WALLET_MODE = {
     CONSOLE: 'CONSOLE',
     APP    : 'APP'
@@ -464,19 +487,13 @@ class Wallet {
                         this._transactionSendInterrupt = false;
                         unlock();
                         reject(e);
-                        if (e.error === 'transaction_invalid' || (e.error === 'transaction_proxy_rejected' && (e.data.cause === 'transaction_double_spend' || e.data.cause === 'transaction_invalid'))) {
-                            if (e?.transaction_list) {
-                                const transactionsIDList = [];
-                                e.transaction_list.forEach(transaction => {
-                                    transactionsIDList.push(transaction.transaction_id);
-                                    transaction.transaction_input_list.forEach(input => transactionsIDList.push(input.output_transaction_id));
-                                });
-                                this.resetValidation(transactionsIDList).then(_ => _);
-                                this._doWalletUpdate();
-                            }
+                        const source = sourceToRecheck(e);
+                        if (source) {
+                            this.resetValidation([source]).then(_ => _);
+                            this._doWalletUpdate();
                         }
 
-                        if (e.error === 'transaction_proxy_rejected') {
+                        if (e?.error === 'transaction_proxy_rejected') {
                             const ws = _.sample(network.registeredClients);
                             this.syncWalletTransactions(ws, true);
                         }
@@ -498,15 +515,20 @@ class Wallet {
      * the wallet's free outputs over every shard one at a time in amount
      * order, read a page at a time (free-output.js)
      * @param descending largest first
+     * @param filter     outputs => those of them still free, in the same
+     * order (walletTransactionConsensus.createFreeOutputFilter)
      */
-    openFreeOutput(descending, after = null, limit = undefined) {
+    openFreeOutput(descending, after = null, limit = undefined, filter = null) {
         return new FreeOutputCursor((descending, after, limit) => database.applyShards(shardID => database.getRepository('transaction', shardID)
                                                                                                           .listFreeOutputPage(this.defaultKeyIdentifier, {
                                                                                                               descending,
                                                                                                               after,
                                                                                                               limit
                                                                                                           })),
-            outputs => this.keepFreeOutput(outputs), descending, after, limit);
+            async outputs => {
+                const kept = await this.keepFreeOutput(outputs);
+                return filter ? filter(kept) : kept;
+            }, descending, after, limit);
     }
 
     /**
@@ -518,7 +540,10 @@ class Wallet {
      */
     aggregateOutputs(outputList, outputCountMin = 0) {
         return this.processTransaction(() => {
-            return utils.orElsePromise(outputList, () => outputsForAggregation((descending, after, limit) => this.openFreeOutput(descending, after, limit), {
+            // An output whose stored spend validates gets the aggregation
+            // rejected as a double spend: leave it out.
+            const filter = walletTransactionConsensus.createFreeOutputFilter();
+            return utils.orElsePromise(outputList, () => outputsForAggregation((descending, after, limit) => this.openFreeOutput(descending, after, limit, filter), {
                 count       : config.WALLET_AGGREGATION_TRANSACTION_INPUT_COUNT,
                 countMin    : outputCountMin,
                 smallerFirst: config.WALLET_AGGREGATION_CONSUME_SMALLER_FIRST,

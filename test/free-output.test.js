@@ -5,6 +5,8 @@ import config from '../core/config/config';
 import database from '../database/database';
 import wallet from '../core/wallet/wallet';
 import walletUtils from '../core/wallet/wallet-utils';
+import walletTransactionConsensus from '../core/wallet/wallet-transaction-consensus';
+import console from '../core/console';
 import {selectOutputs} from '../core/wallet/output-selection';
 import {compareOutput, FreeOutputCursor, outputsForAggregation, outputsForSpend} from '../core/wallet/free-output';
 import {stubRepositories} from './helper';
@@ -243,8 +245,20 @@ describe('the wallet\'s aggregation and send read by page', () => {
         Object.assign(wallet, saved);
     });
 
-    const serve = list => {
-        restore = stubRepositories({transaction: {listFreeOutputPage: (key, options) => Promise.resolve(page(list, options))}});
+    // spenders: the ids of the stored spends of an output, by
+    // "transaction_id:output_position"
+    const serve = (list, spenders = {}) => {
+        restore = stubRepositories({
+            transaction: {
+                listFreeOutputPage            : (key, options) => Promise.resolve(page(list, options)),
+                listCompetingTransactionInputs: (excludeID, inputs) => Promise.resolve(inputs.flatMap(input => (spenders[`${input.output_transaction_id}:${input.output_position}`] || [])
+                    .map(id => ({
+                        transaction_id       : id,
+                        output_transaction_id: input.output_transaction_id,
+                        output_position      : input.output_position
+                    }))))
+            }
+        });
     };
     const run   = start => {
         signed = null;
@@ -260,6 +274,39 @@ describe('the wallet\'s aggregation and send read by page', () => {
             const whole = await run(() => wallet.aggregateOutputs(list.filter(o => !spending(o)).sort(compareOutput), 50));
             assert.deepEqual(bounded, whole);
         }
+    });
+
+    test('an aggregation leaves out an output a stored spend still holds', async t => {
+        const list   = WALLETS['dust of a few amounts'];
+        const key    = o => `${o.output_transaction_id}:${o.output_position}`;
+        serve(list);
+        const before = await run(() => wallet.aggregateOutputs());
+        restore();
+        // the node marked both spends invalid; one validates, one is a
+        // double spend
+        const [held, freed] = before.srcInputs.slice(3, 5).map(key);
+        const validate      = t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
+            if (id === 'losing-spend') {
+                throw {
+                    cause              : 'transaction_double_spend',
+                    transaction_id_fail: id
+                };
+            }
+        });
+        t.mock.method(console, 'log', () => {});
+        serve(list, {
+            [held] : ['valid-spend'],
+            [freed]: ['losing-spend']
+        });
+        const after = await run(() => wallet.aggregateOutputs());
+        restore();
+        assert.ok(!after.srcInputs.map(key).includes(held));
+        assert.ok(after.srcInputs.map(key).includes(freed));
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]).sort(), ['losing-spend', 'valid-spend']);
+        // the same choice as from every free output but the one held
+        serve([]);
+        const whole = await run(() => wallet.aggregateOutputs(list.filter(o => !spending(o) && `${o.transaction_id}:${o.output_position}` !== held).sort(compareOutput)));
+        assert.deepEqual(after, whole);
     });
 
     test('a send signs what it signs from every free output', async() => {
