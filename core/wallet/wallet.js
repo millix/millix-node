@@ -628,11 +628,37 @@ class Wallet {
         });
     }
 
+    /**
+     * the outputs a caller named for a payment, those the wallet can spend
+     * (keepFreeOutput). a named output a stored spend still holds fails the
+     * payment before it is sent: transaction_output_held, with the outputs in
+     * data.output_list. it is not left out: it may be the output the payment
+     * is for (an nft)
+     * @param outputs the named outputs
+     * @param filter  walletTransactionConsensus.createFreeOutputFilter()
+     */
+    keepNamedOutput(outputs, filter) {
+        return this.keepFreeOutput(outputs).then(async kept => {
+            const free = new Set(await filter(kept));
+            const held = kept.filter(output => !free.has(output));
+            if (held.length) {
+                return Promise.reject({
+                    error: 'transaction_output_held',
+                    data : {output_list: held.map(output => `${output.transaction_id}:${output.output_position}`)}
+                });
+            }
+            return kept;
+        });
+    }
+
     addTransaction(dstOutputs, outputFee, srcOutputs, transactionVersion, outputAttributes = {}) {
         return this.processTransaction(() => {
+            // An output whose stored spend validates gets the payment
+            // rejected as a double spend: leave it out, or refuse a named one.
+            const filter = walletTransactionConsensus.createFreeOutputFilter();
             /* without named outputs, only those the selection can choose from (free-output.js) */
-            return (srcOutputs ? this.keepFreeOutput(srcOutputs)
-                               : outputsForSpend((descending, after, limit) => this.openFreeOutput(descending, after, limit), _.sum(_.map(dstOutputs, o => o.amount)) + outputFee.amount, config.TRANSACTION_INPUT_MAX))
+            return (srcOutputs ? this.keepNamedOutput(srcOutputs, filter)
+                               : outputsForSpend((descending, after, limit) => this.openFreeOutput(descending, after, limit, filter), _.sum(_.map(dstOutputs, o => o.amount)) + outputFee.amount, config.TRANSACTION_INPUT_MAX))
               .then((outputs) => {
                   if (!outputs || outputs.length === 0) {
                       return Promise.reject({

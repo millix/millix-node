@@ -9,6 +9,8 @@ import {selectOutputs} from '../core/wallet/output-selection';
 import {stubRepositories} from './helper';
 import {compareOutput} from '../core/wallet/free-output';
 import unspentOutputSummary from '../api/FC8ylC617zzn1Gaa/index';
+import walletTransactionConsensus from '../core/wallet/wallet-transaction-consensus';
+import console from '../core/console';
 
 // which unspent outputs pay a transaction: the fewest that pay it, of those
 // the least change, a remainder under the floor into the fee, at most
@@ -151,10 +153,11 @@ describe('the wallet\'s send', () => {
         // listFreeOutputPage over the list: in amount order, after the cursor, at most limit
         restore = stubRepositories({
             transaction: {
-                listFreeOutputPage: (key, {descending, after, limit}) => {
+                listFreeOutputPage            : (key, {descending, after, limit}) => {
                     const order = descending ? (a, b) => compareOutput(b, a) : compareOutput;
                     return Promise.resolve(free.slice().sort(order).filter(o => !after || order(o, after) > 0).slice(0, limit));
-                }
+                },
+                listCompetingTransactionInputs: async () => []
             }
         });
         return wallet.addTransaction([
@@ -265,7 +268,12 @@ describe('the wallet\'s send', () => {
     };
     const sendMany = (free, amount) => {
         const read = {count: 0};
-        restore    = stubRepositories({transaction: {listFreeOutputPage: pager(free, read)}});
+        restore    = stubRepositories({
+            transaction: {
+                listFreeOutputPage            : pager(free, read),
+                listCompetingTransactionInputs: async () => []
+            }
+        });
         return wallet.addTransaction([
             {
                 address_base          : '1Payee',
@@ -332,11 +340,15 @@ describe('the wallet\'s send', () => {
 
     // get_unspent_output_summary: what the wallet page shows as the largest
     // single payment
-    const summary = free => {
+    // spenders: the ids of the stored spends of an output, by
+    // "transaction_id:output_position"
+    const summary = (free, spenders = {}) => {
         restore = stubRepositories({
             transaction: {
-                countWalletFreeOutput: () => Promise.resolve(free.length),
-                listFreeOutputPage   : pager(free)
+                countWalletFreeOutput         : () => Promise.resolve(free.length),
+                listFreeOutputPage            : pager(free),
+                listCompetingTransactionInputs: async (excludeID, inputs) => inputs.flatMap(input => (spenders[`${input.output_transaction_id}:${input.output_position}`] || [])
+                    .map(id => ({transaction_id: id, ...input})))
             }
         });
         return new Promise(resolve => unspentOutputSummary.handler(null, null, {send: resolve}));
@@ -366,6 +378,16 @@ describe('the wallet\'s send', () => {
         assert.deepEqual(await summary([]), {
             transaction_output_count: 0,
             transaction_max_amount  : 0
+        });
+    });
+
+    test('the unspent output summary leaves out an output a stored spend still holds, as a payment does', async t => {
+        t.mock.method(walletTransactionConsensus, '_validateTransaction', async () => {});
+        t.mock.method(console, 'log', () => {});
+        const free = [3000, 50300, 2000].map(freeOutput);
+        assert.deepEqual(await summary(free, {[`${free[1].transaction_id}:${free[1].output_position}`]: ['valid-spend']}), {
+            transaction_output_count: 3,
+            transaction_max_amount  : 5000
         });
     });
 

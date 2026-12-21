@@ -2,20 +2,25 @@ import {describe, test} from 'node:test';
 import assert from 'node:assert/strict';
 import _ from 'lodash';
 import {setup} from './consensus-fixture';
+import {stubRepositories} from './helper';
 import config from '../core/config/config';
 import console from '../core/console';
+import database from '../database/database';
 import wallet, {sourceToRecheck} from '../core/wallet/wallet';
-import {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
+import walletTransactionConsensus, {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import network from '../net/network';
 import peer from '../net/peer';
 import aggregation from '../api/kC5N9Tz06b2rA4Pg/index';
+import sendWithData from '../api/XQmpDjEVF691r2gX/index';
 import {walletErrorMessage} from '../api/api-error';
 
 // an aggregation that a proxy rejects as a double spend reopened every one
 // of its sources, up to 120 validated outputs, and the next aggregation chose
 // the same outputs again: a spend this node had marked invalid still won at
 // the proxy. the wallet now leaves out an output that a stored spend still
-// holds, and a rejection reopens at most the one source it names.
+// holds, and a rejection reopens at most the one source it names. a
+// payment leaves such an output out the same way (free-output.test.js), and
+// one of an nft picks its fee outputs past it.
 
 const output = (transaction, position = 0) => ({
     transaction_id : transaction.transaction_id,
@@ -186,5 +191,47 @@ describe('the aggregation api', () => {
         assert.equal((await answer(t, new TypeError('x is not a function'))).api_message, 'unexpected generic api error: (TypeError: x is not a function)');
         assert.equal(walletErrorMessage({error: new Error('could not sign')}), 'unexpected generic api error: (could not sign)');
         assert.equal(walletErrorMessage(undefined), 'unexpected generic api error: (no reason given)');
+    });
+});
+
+describe('a payment of an nft', () => {
+    test('pays its fee with the smallest outputs no stored spend still holds', async t => {
+        const KEY     = '1WalletKeyAAAAAAAAAAAAAAAAAAAAAAAA';
+        const nft     = {transaction_id: 'nft-parent', output_position: 0, amount: 1};
+        const free    = ['held', 'clear', 'contested', 'large'].map((id, i) => ({
+            transaction_id : id,
+            output_position: 0,
+            amount         : id === 'large' ? 5000 : 1000 + i
+        }));
+        const spenders = {'held:0': ['valid-spend'], 'contested:0': ['losing-spend']};
+        const restore  = stubRepositories({
+            transaction: {
+                listTransactionOutput         : async () => [nft],
+                getFreeOutput                 : async () => free,
+                listCompetingTransactionInputs: async (excludeID, inputs) => inputs.flatMap(input => (spenders[`${input.output_transaction_id}:${input.output_position}`] || [])
+                    .map(id => ({transaction_id: id, ...input})))
+            }
+        });
+        t.after(restore);
+        t.mock.method(database, 'applyShards', func => Promise.all([func('shard')]).then(lists => [].concat(...lists)));
+        t.mock.method(wallet, 'updateTransactionOutputWithAddressInformation', async list => list);
+        t.mock.method(console, 'log', () => {});
+        const key = wallet.defaultKeyIdentifier;
+        wallet.defaultKeyIdentifier = KEY;
+        t.after(() => wallet.defaultKeyIdentifier = key);
+        const validate = t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
+            if (id === 'losing-spend') {
+                throw {cause: 'transaction_double_spend', transaction_id_fail: id};
+            }
+        });
+
+        const used = await sendWithData.getTransactionOutputToSpend({
+            transaction_data_type       : 'tangled_nft',
+            transaction_output_attribute: {parent_transaction_id: nft.transaction_id},
+            transaction_output_fee      : {amount: 1500},
+            transaction_output_list     : [{amount: 1}]
+        });
+        assert.deepEqual(used.map(o => o.transaction_id), ['nft-parent', 'clear', 'contested']);
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'losing-spend']);
     });
 });

@@ -309,6 +309,77 @@ describe('the wallet\'s aggregation and send read by page', () => {
         assert.deepEqual(after, whole);
     });
 
+    const payee = amount => [
+        {
+            address_base          : '1Payee',
+            address_version       : '0a0',
+            address_key_identifier: '1Payee',
+            amount
+        }
+    ];
+    const fee   = () => ({
+        fee_type: 'transaction_fee_default',
+        amount  : 1000
+    });
+    // the node marked both spends invalid; one validates, one is a double
+    // spend
+    const spends = t => {
+        t.mock.method(console, 'log', () => {});
+        return t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
+            if (id === 'losing-spend') {
+                throw {
+                    cause              : 'transaction_double_spend',
+                    transaction_id_fail: id
+                };
+            }
+        });
+    };
+
+    test('a send leaves out an output a stored spend still holds', async t => {
+        const list   = WALLETS['dust and a few large'];
+        const all    = list.filter(o => !spending(o)).sort(compareOutput);
+        const key    = o => `${o.output_transaction_id}:${o.output_position}`;
+        // more than the largest output: two or more inputs
+        const amount = _.last(all).amount + 1;
+        serve(list);
+        const before = await run(() => wallet.addTransaction(payee(amount), fee()));
+        restore();
+        assert.ok(before.srcInputs.length >= 2);
+        const [held, freed] = before.srcInputs.slice(0, 2).map(key);
+        const validate      = spends(t);
+        serve(list, {
+            [held] : ['valid-spend'],
+            [freed]: ['losing-spend']
+        });
+        const after = await run(() => wallet.addTransaction(payee(amount), fee()));
+        restore();
+        assert.ok(validate.mock.calls.some(call => call.arguments[0] === 'valid-spend'));
+        assert.ok(!after.srcInputs.map(key).includes(held));
+        // the same choice as from every free output but the one held
+        const expected = choose(all.filter(o => `${o.transaction_id}:${o.output_position}` !== held), amount + 1000);
+        assert.deepEqual(after.srcInputs.map(key), expected.output_list);
+        assert.equal(after.outputFee.amount, 1000 + expected.fee_extra);
+    });
+
+    test('a payment of named outputs is refused before it is signed when a stored spend still holds one', async t => {
+        const named = WALLETS['dust and a few large'].filter(o => !spending(o)).slice(0, 3);
+        const key   = o => `${o.transaction_id}:${o.output_position}`;
+        spends(t);
+        serve([], {
+            [key(named[0])]: ['valid-spend'],
+            [key(named[1])]: ['losing-spend']
+        });
+        const small = {...fee(), amount: 1};
+        await assert.rejects(wallet.addTransaction(payee(1), small, named), {
+            error: 'transaction_output_held',
+            data : {output_list: [key(named[0])]}
+        });
+        assert.equal(signed, null);
+        // a spend proven invalid holds nothing
+        await wallet.addTransaction(payee(1), small, named.slice(1));
+        assert.ok(signed.srcInputs.length > 0);
+    });
+
     test('a send signs what it signs from every free output', async() => {
         const list = WALLETS['dust and a few large'];
         const all  = list.filter(o => !spending(o)).sort(compareOutput);

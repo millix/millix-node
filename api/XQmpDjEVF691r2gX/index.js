@@ -8,6 +8,7 @@ import config from '../../core/config/config';
 import base58 from 'bs58';
 import busboy from 'busboy';
 import wallet from '../../core/wallet/wallet';
+import walletTransactionConsensus from '../../core/wallet/wallet-transaction-consensus';
 import cache from '../../core/cache';
 
 
@@ -301,7 +302,7 @@ class _XQmpDjEVF691r2gX extends Endpoint {
                     return transactionRepository.getFreeOutput(wallet.defaultKeyIdentifier);
                 }).then((outputs) => {
                     return wallet.updateTransactionOutputWithAddressInformation(_.filter(outputs, output => !cache.getCacheItem('wallet', `is_spend_${output.transaction_id}_${output.output_position}`)));
-                }).then((outputs) => {
+                }).then(async(outputs) => {
                     if (!outputs || (transactionPartialPayload.transaction_data_type === 'tangled_nft' && outputs.length === 0)) {
                         return Promise.reject({
                             error: 'insufficient_balance',
@@ -319,9 +320,13 @@ class _XQmpDjEVF691r2gX extends Endpoint {
                         remainingAmount -= nftOutputList[0].amount;
                     }
 
+                    // an output a stored spend still holds would get the
+                    // payment rejected as a double spend: pass it by. each
+                    // output is checked only when its turn comes
+                    const free = walletTransactionConsensus.createFreeOutputFilter();
                     for (let i = 0; i < outputs.length && remainingAmount > 0; i++) {
 
-                        if (i + 1 === config.TRANSACTION_INPUT_MAX) { /* we cannot add more inputs and still we did not aggregate the required amount for the transaction */
+                        if (outputsToUse.length === config.TRANSACTION_INPUT_MAX) { /* we cannot add more inputs and still we did not aggregate the required amount for the transaction */
                             return Promise.reject({
                                 error: 'transaction_input_max_error',
                                 data : {amount_max: transactionAmount - remainingAmount}
@@ -329,6 +334,9 @@ class _XQmpDjEVF691r2gX extends Endpoint {
                         }
 
                         let output = outputs[i];
+                        if ((await free([output])).length === 0) {
+                            continue;
+                        }
                         remainingAmount -= output.amount;
                         outputsToUse.push(output);
                     }
