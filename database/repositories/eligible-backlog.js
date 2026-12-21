@@ -4,6 +4,19 @@ import {marks} from '../../core/wallet/ledger-read';
 import {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import {settleDelay} from '../../core/wallet/spend-rules';
 
+// Scheduling hint for an additional slot only. The first slot and the
+// fallback still consider every eligible transaction, including payments
+// funded on another shard. The signed inputs are verified as usual.
+export const settledInputsSQL = `
+    AND EXISTS (SELECT 1 FROM transaction_input i WHERE i.transaction_id = t.transaction_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM transaction_input i
+        LEFT JOIN transaction_output src ON src.transaction_id = i.output_transaction_id
+                                       AND src.output_position = i.output_position
+        WHERE i.transaction_id = t.transaction_id
+          AND (src.transaction_id IS NULL OR src.is_stable = 0 OR src.is_double_spend = 1 OR src.status = 3)
+    )`;
+
 // Count the union of getWalletUnstableTransactions and findUnstableTransaction
 // on this shard, regardless of which key gets first pick. Use two indexed
 // counts so only the extra wallet rows need deduplication, even on a large

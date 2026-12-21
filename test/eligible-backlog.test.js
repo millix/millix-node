@@ -56,6 +56,24 @@ test('eligible backlog matches selection across wallet keys and the global fallb
 
     assert.equal((await countBacklog(repository, [undefined], [], false)).eligible, 3);
     assert.equal((await countBacklog(repository, [undefined, 'external'], excluded, false)).eligible, 2);
+
+    // The preference applies to wallet and general selection. A missing
+    // output, even on just one input, leaves the candidate in the ordinary queue.
+    const link = (id, index, position) => write('INSERT INTO transaction_input ' +
+        '(transaction_id, shard_id, input_position, output_transaction_id, output_position) ' +
+        "VALUES (?, 's', ?, 'stable', ?)", [id, index, position]);
+    await link('both', 0, 0);
+    await link('both', 1, 1);
+    await link('general', 0, 0);
+    await link('new-wallet', 0, 0);
+    assert.equal((await repository.getWalletUnstableTransactions('local', [], true))[0].transaction_id, 'new-wallet');
+    assert.equal((await repository.findUnstableTransaction([], true, true))[0].transaction_id, 'general');
+    assert.deepEqual(await repository.findUnstableTransaction(['general'], true, true), []);
+    await write("UPDATE transaction_output SET is_double_spend = 1 WHERE transaction_id = 'stable'");
+    assert.deepEqual(await repository.getWalletUnstableTransactions('local', [], true), []);
+    assert.deepEqual(await repository.findUnstableTransaction([], true, true), []);
+    assert.equal((await countBacklog(repository, keys, [], true)).eligible, 7);
+
     await write("UPDATE \`transaction\` SET is_stable = 1 WHERE transaction_id = 'unbound'");
     assert.deepEqual(await countBacklog(repository, [], [], false), {eligible: 2, unstable: 8});
 });

@@ -1232,6 +1232,58 @@ async function partialRound(t, count) {
     return {...fixture, vote};
 }
 
+test('a stalled 8/12 round yields to fresh work while the 10/12 round keeps voting', async t => {
+    const {consensus, round, reads, requests, advance, addValidator} = await fullWallet(t);
+    const near = consensus._consensusRoundState.second;
+    const vote = (transaction_id, nodeID) => consensus.processTransactionValidationResponse({
+        transaction_id, valid: false, cause: 'transaction_double_spend', transaction_id_fail: 'ancestor'
+    }, {nodeID});
+    for (let i = 0; i < 10; i++) {
+        if (i < 8) {
+            vote('first', i ? 'a-' + i : requests[0].ws.nodeID);
+        }
+        vote('second', i ? 'b-' + i : requests[1].ws.nodeID);
+    }
+    await consensus.doConsensusTransactionValidationWatchDog();
+    const deadline = consensus._validationWatchDogState.first.timestamp;
+    addValidator('slow');
+    round.requestPeerValidation();
+    requests.at(-1).resolve({type: 'validation_start'});
+    await flush();
+    advance(2 * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX);
+    // Admission traffic alone cannot displace either round.
+    assert.equal(consensus._isStalledFirstRound(round, Date.now()), false);
+    await consensus.doConsensusTransactionValidationWatchDog();
+    assert.ok(round.validatorExpired);
+    near.validatorExpired = true;
+    assert.equal(consensus._isStalledFirstRound(near, Date.now()), false);
+    const probe = consensus.doValidateTransaction();
+    assert.equal(reads.length, 3);
+    await select(reads[2], 'independent');
+    await probe;
+    assert.equal(round.paused, true);
+    assert.equal(near.active, true);
+    assert.equal(consensus._roundStatus(round).votes, 8);
+    assert.equal(consensus._roundStatus(near).votes, 10);
+    assert.equal(round.consensus_round_double_spend_count, 0);
+    const fresh = consensus.doValidateTransaction();
+    await select(reads[3], 'independent');
+    assertSlots(consensus, 2, 0);
+    consensus._consensusRoundState.independent.resolve();
+    await fresh;
+    await consensus.doValidateTransaction();
+    assert.equal(round.active, true);
+    assert.equal(consensus._validationWatchDogState.first.timestamp, deadline);
+    vote('first', 'a-1');
+    assert.equal(consensus._roundStatus(round).votes, 8);
+    for (let i = 8; i < 12; i++) {
+        assert.equal(round.consensus_round_count, 0);
+        vote('first', 'a-' + i);
+    }
+    assert.equal(round.consensus_round_double_spend_count, 1);
+    assert.equal(round.consensus_round_count, 1);
+});
+
 for (const count of [1, 2]) {
     test(`a stalled first round retains ${count} vote(s) across one fresh payment and resumes with its original deadline`, async t => {
         const {consensus, round, reads, requests, vote, addValidator} = await partialRound(t, count);

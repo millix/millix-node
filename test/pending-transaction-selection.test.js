@@ -63,6 +63,49 @@ async function addTransaction(repository, id, transactionDate, createDate, key =
                               VALUES (?, ?, 0, 'address', ?, 1)`, [id, connection.shardID, key]);
 }
 
+test('one slot prefers settled funding while the other keeps taking the oldest work', async t => {
+    const {main, consensus, now} = await setup(t);
+    const select = () => consensus._selectPendingTransaction(consensus._validationReservations);
+    const link = (id, source, position = 0) => runSQL(main.database, `INSERT INTO transaction_input
+        (transaction_id, shard_id, input_position, output_transaction_id, output_position)
+        VALUES (?, ?, ?, ?, 0)`, [id, SHARD_ZERO_NAME, position, source]);
+    await addTransaction(main, 'funding', now - 900, now - 900, walletKey);
+    await runSQL(main.database, "UPDATE `transaction` SET is_stable = 1 WHERE transaction_id = 'funding'");
+    await runSQL(main.database, "UPDATE transaction_output SET is_stable = 1 WHERE transaction_id = 'funding'");
+    await addTransaction(main, 'parent', now - 600, now - 600, walletKey);
+    await addTransaction(main, 'child', now - 500, now - 500, walletKey);
+    await link('child', 'parent');
+    await addTransaction(main, 'grandchild', now - 400, now - 400, walletKey);
+    await link('grandchild', 'funding');
+    await link('grandchild', 'child', 1);
+    await addTransaction(main, 'independent', now - 300, now - 300, walletKey);
+    await link('independent', 'funding');
+    assert.equal((await select())[0].transaction_id, 'parent');
+    consensus._consensusRoundState.parent = {active: true, requestPeerValidation() {}};
+    const [ready, , selectedForSettledInputs] = await select();
+    assert.equal(ready.transaction_id, 'independent');
+    assert.equal(selectedForSettledInputs, true);
+    // The ordinary slot becomes free first. Another ready payment should
+    // still wait behind the oldest work in this slot.
+    delete consensus._consensusRoundState.parent;
+    consensus._consensusRoundState.independent = {active: true, selectedForSettledInputs};
+    await addTransaction(main, 'newest', now - 60, now - 60, walletKey);
+    await link('newest', 'funding');
+    assert.equal((await select())[0].transaction_id, 'parent');
+    delete consensus._consensusRoundState.independent;
+    consensus._consensusRoundState.parent = {active: true};
+
+    // With only retries and descendants left, a spare slot can take the
+    // child, but a stalled round with eight votes keeps its slot.
+    consensus._setAside('newest', 0);
+    consensus._setAside('independent', 0);
+    assert.equal((await select())[0].transaction_id, 'child');
+    const replies = Array.from({length: 8}, () => ({response: {valid: false}}));
+    const [handoff] = await consensus._findHandoffTransaction(consensus._validationReservations, {consensus_round_response: [replies]});
+    assert.equal(handoff, undefined);
+    assert.deepEqual(consensus._getPendingTransactionExclusions(), ['parent']);
+});
+
 test('with local wallet priority disabled, picks the oldest wallet candidate across shards and keys', async t => {
     const {main, other, consensus, now} = await setup(t);
     const previousPriority = config.CONSENSUS_VALIDATION_PRIORITIZE_LOCAL_WALLET;

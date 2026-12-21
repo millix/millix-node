@@ -13,6 +13,7 @@ import cache from '../../core/cache';
 import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import {settleDelay} from '../../core/wallet/spend-rules';
+import {settledInputsSQL} from './eligible-backlog';
 import runTransaction from '../pool/run-transaction.cjs';
 import competingInputs from './sqlite-competing-inputs.cjs';
 import ledgerAuditSQL from './ledger-audit-sql.cjs';
@@ -269,13 +270,14 @@ export default class Transaction {
         });
     }
 
-    getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList) {
+    getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList, settledInputsOnly = false) {
         return new Promise((resolve, reject) => {
             this.database.all(`SELECT DISTINCT t.*
                                FROM \`transaction\` t
                                INNER JOIN transaction_output o ON o.transaction_id = t.transaction_id
                                WHERE o.address_key_identifier = ? AND o.is_stable = 0
                                  AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
+                                 ${settledInputsOnly ? settledInputsSQL : ''}
                                ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC
                                LIMIT 1`, [addressKeyIdentifier, JSON.stringify(excludeTransactionIDList || [])], (err, rows) => {
                 if (err) {
@@ -2619,7 +2621,7 @@ export default class Transaction {
         });
     }
 
-    findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
+    findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false, settledInputsOnly = false) {
         // a spend broadcast with it has time to arrive first
         const insertDate = Math.floor(Date.now() / 1000) - settleDelay();
         const params = [insertDate, JSON.stringify(excludeTransactionIDList || [])];
@@ -2637,6 +2639,7 @@ export default class Transaction {
                                  AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)
                                  AND t.transaction_id NOT IN (SELECT value FROM json_each(?))
                                  ${expirationFilter}
+                                 ${settledInputsOnly ? settledInputsSQL : ''}
                                ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC
                                LIMIT 1`, params, (err, rows) => {
                 if (err) {

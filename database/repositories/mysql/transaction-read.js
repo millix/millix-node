@@ -8,6 +8,7 @@ import ntp from '../../../core/ntp';
 import cache from '../../../core/cache';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 import {settleDelay} from '../../../core/wallet/spend-rules';
+import {settledInputsSQL} from '../eligible-backlog';
 import {singleValidationQuery} from '../validation-metadata';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
@@ -171,12 +172,13 @@ export default Base => class TransactionReadMysql extends Base {
     // the wallet, leaving out excludeTransactionIDList: the wallet's unstable
     // outputs are read first, by index transaction_output_wallet_balance
     // (address_key_identifier, is_stable, ...), and each transaction by its key
-    getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList) {
+    getWalletUnstableTransactions(addressKeyIdentifier, excludeTransactionIDList, settledInputsOnly = false) {
         const excluded = excludeTransactionIDList || [];
         return this.database.query(
             `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM (SELECT DISTINCT transaction_id` + ' FROM transaction_output WHERE address_key_identifier = ? AND is_stable = 0) AS o ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id' +
-            (excluded.length ? ` WHERE t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
+            (excluded.length ? ` WHERE t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : ' WHERE 1 = 1') +
+            (settledInputsOnly ? settledInputsSQL : '') +
             ' ORDER BY t.create_date ASC, t.transaction_date ASC, t.transaction_id ASC LIMIT 1',
             [addressKeyIdentifier, ...excluded]
         );
@@ -766,7 +768,7 @@ export default Base => class TransactionReadMysql extends Base {
     // the oldest unstable, not invalid transaction with outputs, made over 30
     // seconds ago, not in the list given; unless hibernated ones are asked
     // for, only those not yet expired or with an unbound signer
-    findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false) {
+    findUnstableTransaction(excludeTransactionIDList, returnHibernatedTransactions = false, settledInputsOnly = false) {
         const excluded   = excludeTransactionIDList || [];
         const parameters = [Math.floor(Date.now() / 1000) - settleDelay(), ...excluded];
         let expiration   = '';
@@ -778,7 +780,8 @@ export default Base => class TransactionReadMysql extends Base {
             `SELECT ${columnsOf('t', TRANSACTION_COLUMNS)} FROM \`transaction\` t WHERE t.create_date < ?` + ' AND t.is_stable = 0 AND t.status <> 3 ' +
             'AND EXISTS (SELECT 1 FROM transaction_output o WHERE o.transaction_id = t.transaction_id)' +
             (excluded.length ? ` AND t.transaction_id NOT IN (${excluded.map(() => '?').join(', ')})` : '') +
-            expiration + ' ORDER BY t.create_date, t.transaction_date, t.transaction_id LIMIT 1',
+            expiration + (settledInputsOnly ? settledInputsSQL : '') +
+            ' ORDER BY t.create_date, t.transaction_date, t.transaction_id LIMIT 1',
             parameters
         );
     }

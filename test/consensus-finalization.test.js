@@ -8,6 +8,7 @@ import wallet from '../core/wallet/wallet';
 import walletSync from '../core/wallet/wallet-sync';
 import {execEngine} from './database';
 import {openLedger} from './transaction-ledger';
+import {setup as setupLedger} from './consensus-fixture';
 import {buildTransaction, escrowInput, newKey, now, walletAddress} from './helper';
 
 async function setup(t) {
@@ -63,6 +64,61 @@ async function setup(t) {
     const successes = () => log.mock.calls.filter(call => call.arguments[2] === 'validated during consensus round number');
     return {main, openShard, id, payment, owner, consensus, start, vote, successes, errors, notify, sync, advance: delay => ms += delay};
 }
+
+test('a signed payment settles while a disputed parent is still waiting for votes', {timeout: 30000}, async t => {
+    const {consensus, main, address, funding, input, payment, refresh} = await setupLedger(t, {extraPayments: 2});
+    const parent = await payment();
+    const child = await payment(parent);
+    const independent = await refresh([input(funding, 1)]);
+    const previousKey = wallet.defaultKeyIdentifier;
+    wallet.defaultKeyIdentifier = address.address_key_identifier;
+    t.after(() => {
+        consensus.clearState();
+        wallet.defaultKeyIdentifier = previousKey;
+    });
+    t.mock.method(wallet, '_checkIfWalletUpdate', () => {});
+    t.mock.method(wallet, 'notifyTransactionChanged', () => {});
+    t.mock.method(walletSync, 'syncTransactionSpendingOutputs', () => {});
+    t.mock.method(consensus, '_scheduleValidation', () => {});
+    // Let selection, verification and the stable write run. Supply the
+    // replies locally once each round is ready to request peers.
+    let collecting;
+    t.mock.method(consensus, '_isNeedNodesInConsensusRound', round => {
+        collecting(round);
+        return false;
+    });
+    const start = async expected => {
+        const ready = new Promise(resolve => collecting = resolve);
+        const done = consensus.doValidateTransaction();
+        const round = await Promise.race([ready, done]);
+        assert.equal(round?.transaction.transaction_id, expected.transaction_id);
+        return {round, done};
+    };
+    const first = await start(parent);
+    for (let i = 0; i < 8; i++) {
+        consensus.processTransactionValidationResponse({
+            transaction_id: parent.transaction_id, valid: false, cause: 'transaction_double_spend'
+        }, {nodeID: 'voter-' + i});
+    }
+    const second = await start(independent);
+    assert.equal(second.round.selectedForSettledInputs, true);
+    const required = config.CONSENSUS_ROUND_NODE_COUNT * config.CONSENSUS_ROUND_VALIDATION_REQUIRED;
+    for (let i = 0; i < required; i++) {
+        if (i === required - 1) {
+            assert.equal((await main.getTransaction(independent.transaction_id)).is_stable, 0);
+        }
+        await consensus.processTransactionValidationResponse({transaction_id: independent.transaction_id, valid: true}, {nodeID: 'voter-' + i});
+    }
+    await second.done;
+    await consensus._sampleBacklog();
+    assert.equal(consensus.getBacklogStats().unstable, 2);
+    assert.equal((await main.getTransaction(independent.transaction_id)).is_stable, 1);
+    assert.equal((await main.getTransaction(child.transaction_id)).is_stable, 0);
+    assert.equal((await main.getTransaction(parent.transaction_id)).is_stable, 0);
+    assert.equal(consensus._roundStatus(first.round).votes, 8);
+    consensus.clearState();
+    await first.done;
+});
 
 test('a local success is published only after two valid rounds and verified storage', async t => {
     const {main, id, consensus, start, vote, successes, notify, sync, advance} = await setup(t);
