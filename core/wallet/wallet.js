@@ -519,16 +519,45 @@ class Wallet {
      * order (walletTransactionConsensus.createFreeOutputFilter)
      */
     openFreeOutput(descending, after = null, limit = undefined, filter = null) {
-        return new FreeOutputCursor((descending, after, limit) => database.applyShards(shardID => database.getRepository('transaction', shardID)
-                                                                                                          .listFreeOutputPage(this.defaultKeyIdentifier, {
-                                                                                                              descending,
-                                                                                                              after,
-                                                                                                              limit
-                                                                                                          })),
+        return new FreeOutputCursor((descending, after, limit) => this._readFreeOutputPage(descending, after, limit),
             async outputs => {
                 const kept = await this.keepFreeOutput(outputs);
                 return filter ? filter(kept) : kept;
             }, descending, after, limit);
+    }
+
+    // every shard's page of the wallet's free outputs, together
+    _readFreeOutputPage(descending, after, limit) {
+        return database.applyShards(shardID => database.getRepository('transaction', shardID)
+                                                       .listFreeOutputPage(this.defaultKeyIdentifier, {
+                                                           descending,
+                                                           after,
+                                                           limit
+                                                       }));
+    }
+
+    /**
+     * every free output of the wallet, checked as a payment checks the
+     * outputs it reads (walletTransactionConsensus.createFreeOutputFilter). a
+     * spend this node stored as rejected that still validates goes back to
+     * the consensus, and once the network confirms it, the balance and the
+     * free output count leave out what it spends. a payment only checks the
+     * outputs it reads; this reaches the rest, every
+     * WALLET_HELD_OUTPUT_CHECK_INTERVAL
+     */
+    async _doHeldOutputCheck() {
+        if (!this.defaultKeyIdentifier) {
+            return;
+        }
+        try {
+            const filter = walletTransactionConsensus.createFreeOutputFilter();
+            const cursor = new FreeOutputCursor((descending, after, limit) => this._readFreeOutputPage(descending, after, limit), filter, false);
+            while (await cursor.next()) {
+            }
+        }
+        catch (e) {
+            console.log('[wallet] could not check the free outputs a stored spend may hold', e);
+        }
     }
 
     /**
@@ -2394,6 +2423,8 @@ class Wallet {
         task.scheduleTask('transaction_propagate', this._propagateTransactions.bind(this), 10000);
         task.scheduleTask('auto_aggregate_transaction', this._doAutoAggregateTransaction.bind(this), config.WALLET_AGGREGATION_AUTO_INTERVAL);
         this.autoAggregateStartupTimer = setTimeout(() => this._doAutoAggregateTransaction(), 150000 /*2.5 min*/);
+        task.scheduleTask('held_output_check', this._doHeldOutputCheck.bind(this), config.WALLET_HELD_OUTPUT_CHECK_INTERVAL, true);
+        this.heldOutputCheckStartupTimer = setTimeout(() => this._doHeldOutputCheck(), 120000 /*2 min*/);
 
         eventBus.on('transaction_list_propagate', this.onPropagateTransactionList.bind(this));
         eventBus.on('peer_connection_new', this._onNewPeerConnection.bind(this));
@@ -2491,8 +2522,10 @@ class Wallet {
         walletSync.close().then(_ => _).catch(_ => _);
         const stopped = walletTransactionConsensus.stop();
         clearTimeout(this.autoAggregateStartupTimer);
+        clearTimeout(this.heldOutputCheckStartupTimer);
         task.removeTask('transaction_propagate');
         task.removeTask('auto_aggregate_transaction');
+        task.removeTask('held_output_check');
         eventBus.removeAllListeners('peer_connection_new');
         eventBus.removeAllListeners('peer_connection_closed');
         eventBus.removeAllListeners('transaction_new_request_proxy');

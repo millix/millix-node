@@ -1021,6 +1021,35 @@ export class WalletTransactionConsensus {
         return this._lookupSpenders(inputs, transaction.transaction_id, work);
     }
 
+    // A spend this node stored as rejected (invalid, or double spent) that
+    // still validates holds the outputs it spends, yet the balance, the free
+    // output count and the free outputs count them as the wallet's. Send it
+    // back to the consensus, once per node run, and let the network decide
+    // again: confirmed valid, its stable write marks what it spends spent and
+    // its own outputs count. A hand invalidation of a spend that still
+    // validates is undone the same way. Answers whether it was sent back.
+    async _recheckStoredRejection(transactionID) {
+        this._recheckedRejections ??= new Set();
+        if (this._recheckedRejections.has(transactionID)) {
+            return false;
+        }
+        try {
+            const {stored} = await wallet.readVerifiedTransaction(transactionID);
+            const rejected = stored?.status === 3 || stored?.transaction_output_list.some(output => output.status === 3 || output.is_double_spend);
+            if (!rejected) {
+                return false;
+            }
+            this._recheckedRejections.add(transactionID);
+            console.log('[wallet-transaction-consensus] a spend stored as rejected validates, back to the consensus:', transactionID);
+            await wallet.resetTransactionValidationByTransactionId(transactionID);
+            return true;
+        }
+        catch (error) {
+            console.log('[wallet-transaction-consensus] could not send a spend stored as rejected back to the consensus', transactionID, error);
+            return false;
+        }
+    }
+
     // The wallet's free outputs that no stored spend still holds, for one
     // payment the wallet builds. A proxy compares every spender of an input
     // and ignores the local status flags. A spender this node marked invalid
@@ -1028,7 +1057,9 @@ export class WalletTransactionConsensus {
     // as a double spend. Each spender is validated as a proxy would, once per
     // filter, with one TRANSACTION_TIME_LIMIT_PROXY for all of them. An
     // output stays out unless every spender is proven invalid in time. A
-    // failed lookup keeps every output, as before this check.
+    // failed lookup keeps every output, as before this check. A spender
+    // stored as rejected that validates goes back to the consensus
+    // (_recheckStoredRejection).
     createFreeOutputFilter() {
         const verdicts = new Map();
         const proxyTimeLimit = config.TRANSACTION_TIME_LIMIT_PROXY;
@@ -1042,6 +1073,7 @@ export class WalletTransactionConsensus {
                 try {
                     await this._validateTransaction(transactionID, undefined, {proxyTimeStart, proxyTimeLimit});
                     verdicts.set(transactionID, false);
+                    await this._recheckStoredRejection(transactionID);
                 }
                 catch (error) {
                     // A future date is no proof: the spend becomes valid in time.

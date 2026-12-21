@@ -294,6 +294,7 @@ describe('the wallet\'s aggregation and send read by page', () => {
             }
         });
         t.mock.method(console, 'log', () => {});
+        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
         serve(list, {
             [held] : ['valid-spend'],
             [freed]: ['losing-spend']
@@ -325,6 +326,7 @@ describe('the wallet\'s aggregation and send read by page', () => {
     // spend
     const spends = t => {
         t.mock.method(console, 'log', () => {});
+        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
         return t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
             if (id === 'losing-spend') {
                 throw {

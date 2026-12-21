@@ -13,6 +13,7 @@ import peer from '../net/peer';
 import aggregation from '../api/kC5N9Tz06b2rA4Pg/index';
 import sendWithData from '../api/XQmpDjEVF691r2gX/index';
 import {walletErrorMessage} from '../api/api-error';
+import {compareOutput} from '../core/wallet/free-output';
 
 // an aggregation that a proxy rejects as a double spend reopened every one
 // of its sources, up to 120 validated outputs, and the next aggregation chose
@@ -224,6 +225,7 @@ describe('a payment of an nft', () => {
                 throw {cause: 'transaction_double_spend', transaction_id_fail: id};
             }
         });
+        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
 
         const used = await sendWithData.getTransactionOutputToSpend({
             transaction_data_type       : 'tangled_nft',
@@ -233,5 +235,87 @@ describe('a payment of an nft', () => {
         });
         assert.deepEqual(used.map(o => o.transaction_id), ['nft-parent', 'clear', 'contested']);
         assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'losing-spend']);
+    });
+});
+
+describe('a spend stored as rejected that still validates', () => {
+    const keyOf = o => `${o.transaction_id}:${o.output_position}`;
+
+    test('goes back to the consensus once a run, and once confirmed the balance and the free outputs leave out what it spends', {timeout: 30000}, async t => {
+        const {main, address, funding, input, refresh, consensus} = await setup(t);
+        t.mock.method(console, 'log', () => {});
+        // the wallet resets through the node's consensus, started as the
+        // node starts it
+        walletTransactionConsensus.clearState();
+        const winner = await refresh([input(funding)]);
+        // invalidated as the invalidate_transaction api does: the outputs it
+        // spent are free again
+        await consensus.invalidateTransaction(winner.transaction_id);
+        const owner   = address.address_key_identifier;
+        const free    = async () => (await main.listFreeOutputPage(owner, {limit: 10})).map(keyOf).sort();
+        const balance = () => main.getWalletBalance(owner, true);
+        const spent   = keyOf(output(funding));
+        const before  = await free();
+        const counted = await balance();
+        // the node counts the output its stored rejection spends
+        assert.ok(before.includes(spent));
+
+        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId');
+        assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding)]), []);
+        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), [winner.transaction_id]);
+
+        // the network confirms it: the consensus writes it stable
+        await consensus._persistValid(winner.transaction_id, winner);
+        const received = winner.transaction_output_list.filter(item => item.address_key_identifier === owner);
+        assert.deepEqual(await free(), before.filter(key => key !== spent).concat(received.map(item => keyOf({...item, transaction_id: winner.transaction_id}))).sort());
+        assert.equal(await balance(), counted - input(funding).amount + _.sumBy(received, 'amount'));
+
+        // rejected again: not sent back a second time this run
+        await consensus.invalidateTransaction(winner.transaction_id);
+        assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding)]), []);
+        assert.equal(reset.mock.callCount(), 1);
+    });
+
+    test('a spend proven invalid, or one not stored as rejected, is not sent back', {timeout: 30000}, async t => {
+        const {funding, input, refresh, markInvalid, consensus} = await setup(t);
+        t.mock.method(console, 'log', () => {});
+        const overspend = await refresh([input(funding)], 1);
+        await markInvalid(overspend);
+        // pending: the consensus decides it anyway
+        await refresh([input(funding, 1)]);
+        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId', async () => {});
+        assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding), output(funding, 1)]), [output(funding)]);
+        assert.equal(reset.mock.callCount(), 0);
+    });
+});
+
+describe('the held output check', () => {
+    test('reads every page of free outputs and sends back a spend stored as rejected that validates', async t => {
+        const KEY      = '1WalletKeyAAAAAAAAAAAAAAAAAAAAAAAA';
+        const list     = _.times(300, i => ({transaction_id: `free${String(i).padStart(4, '0')}`, output_position: 0, amount: 1000 + i}));
+        const spenders = {'free0299:0': ['stale-spend'], 'free0005:0': ['pending-spend']};
+        const restore  = stubRepositories({
+            transaction: {
+                listFreeOutputPage            : async (key, {descending, after, limit}) => {
+                    const order = descending ? (a, b) => compareOutput(b, a) : compareOutput;
+                    return list.slice().sort(order).filter(o => !after || order(o, after) > 0).slice(0, limit);
+                },
+                listCompetingTransactionInputs: async (excludeID, inputs) => inputs.flatMap(input => (spenders[`${input.output_transaction_id}:${input.output_position}`] || [])
+                    .map(id => ({transaction_id: id, ...input})))
+            }
+        });
+        t.after(restore);
+        t.mock.method(database, 'applyShards', func => Promise.all([func('shard')]).then(lists => [].concat(...lists)));
+        t.mock.method(console, 'log', () => {});
+        const key = wallet.defaultKeyIdentifier;
+        wallet.defaultKeyIdentifier = KEY;
+        t.after(() => wallet.defaultKeyIdentifier = key);
+        t.mock.method(walletTransactionConsensus, '_validateTransaction', async () => {});
+        t.mock.method(wallet, 'readVerifiedTransaction', async id => ({
+            stored: {status: id === 'stale-spend' ? 3 : 1, transaction_output_list: []}
+        }));
+        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId', async () => {});
+        await wallet._doHeldOutputCheck();
+        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), ['stale-spend']);
     });
 });

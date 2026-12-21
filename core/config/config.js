@@ -1093,6 +1093,9 @@ export const WALLET_AGGREGATION_CONSUME_SMALLER_FIRST          = true;
 export const WALLET_AGGREGATION_AUTO_ENABLED                   = true;
 export const WALLET_AGGREGATION_AUTO_INTERVAL                  = 600000 /*10 min*/;
 export const WALLET_AGGREGATION_AUTO_OUTPUT_MIN                = 50;
+// how often the wallet checks every free output for a spend this node stored
+// as rejected that still validates (wallet._doHeldOutputCheck)
+export const WALLET_HELD_OUTPUT_CHECK_INTERVAL                 = 600000 /*10 min*/;
 export const NETWORK_LONG_TIME_WAIT_MAX                        = 3000;
 export const NETWORK_SHORT_TIME_WAIT_MAX                       = 1500;
 // the database the node keeps its ledger in. 'sqlite' is the normal version:
@@ -1385,6 +1388,7 @@ export default {
     WALLET_AGGREGATION_AUTO_ENABLED,
     WALLET_AGGREGATION_AUTO_INTERVAL,
     WALLET_AGGREGATION_AUTO_OUTPUT_MIN,
+    WALLET_HELD_OUTPUT_CHECK_INTERVAL,
     WALLET_TRANSACTION_QUEUE_SIZE_MAX,
     WALLET_AGGREGATION_TRANSACTION_MAX,
     WALLET_AGGREGATION_TRANSACTION_OUTPUT_COUNT,
