@@ -3994,7 +3994,9 @@ export default class Transaction {
      * a page of the ledger audit (core/wallet/ledger-audit.js): the inputs
      * that spend outputs of the source transactions after the cursor ('' to
      * start), read in background. withShardZero adds the spends in shard
-     * zero, for a shard that reaches it. Changes nothing.
+     * zero, for a shard that reaches it. Changes nothing. A conflict lists
+     * the output's final spends (transaction_id_list) and its other spends
+     * (contender_id_list).
      * @return {Promise<{next: string|null, conflicts: Array, misdated: Array}>}
      * next is the cursor of the next page, null after the last one
      */
@@ -4014,7 +4016,8 @@ export default class Transaction {
             conflicts: conflicts.map(row => ({
                 output_transaction_id: row.output_transaction_id,
                 output_position      : Number(row.output_position),
-                transaction_id_list  : String(row.spender_list).split(',').sort()
+                transaction_id_list  : String(row.spender_list).split(',').sort(),
+                contender_id_list    : row.contender_list ? String(row.contender_list).split(',').sort() : []
             })),
             misdated: misdated.map(row => ({
                 ...row,

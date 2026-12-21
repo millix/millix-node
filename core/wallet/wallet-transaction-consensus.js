@@ -40,6 +40,11 @@ const ROUND_PROGRESS_INTERVAL = 30 * 1000;
 const BACKLOG_INTERVAL = 60 * 1000;
 const BACKLOG_TASK = 'wallet_transaction_consensus_backlog';
 const MAX_CONSENSUS_REJECTIONS = 4096;
+// a peer vote on a spend rules winner (redecideSpend) no longer counts as
+// under way after this long
+const REDECISION_TIMEOUT = 30 * 60 * 1000;
+// the most final spends one winner can make give way in its stable write
+const REDECISION_DEMOTE_MAX = 64;
 
 function outputKey(input) {
     return input.output_transaction_id + ':' + input.output_position;
@@ -98,6 +103,9 @@ export class WalletTransactionConsensus {
              }*/
         };
         this._transactionValidationRejected         = new Set();
+        // Spend rules winners sent to a peer vote this run (redecideSpend),
+        // each at most once.
+        this._redecisions                           = new Map();
         // Rejections this node finalized in its own rounds. Each marks the
         // local proof of that verdict but never substitutes for one.
         this._consensusRejections                   = new Map();
@@ -647,7 +655,10 @@ export class WalletTransactionConsensus {
             if ([...standing.values()].some(({firstSeen}) => firstSeen == null)) {
                 context.work.uncacheable = true;
             }
-            order = rankSpends(candidates.map(candidate => ({...candidate, ...standing.get(candidate.transactionID)})));
+            order = rankSpends(candidates.map(candidate => ({
+                ...candidate, ...standing.get(candidate.transactionID),
+                ...(context.finalityBlind && {final: false})
+            })));
             if (!order) {
                 // Every spend is late and none is final here. Nodes that saw
                 // them in time decide; this one abstains.
@@ -847,10 +858,13 @@ export class WalletTransactionConsensus {
         }
     }
 
-    _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit, validationJob} = {}) {
+    // finalityBlind: rank competing spends as if none were final here, as a
+    // node that finalized another of them, or none, ranks them. Only a
+    // prediction: such a walk never makes a local proof.
+    _createValidationContext(nodeID, {proxyTimeStart, proxyTimeLimit, validationJob, finalityBlind = false} = {}) {
         const validationSlot = nodeID ? this._transactionValidationState[nodeID] : validationJob && {job: validationJob};
         return {
-            nodeID, proxyTimeStart, proxyTimeLimit,
+            nodeID, proxyTimeStart, proxyTimeLimit, finalityBlind,
             validationSlot,
             work: validationSlot?.job.work || new ValidationWork(null, {shareReads: false}),
             prefetched: new Map(),
@@ -1021,66 +1035,261 @@ export class WalletTransactionConsensus {
         return this._lookupSpenders(inputs, transaction.transaction_id, work);
     }
 
-    // A spend this node stored as rejected (invalid, or double spent) that
-    // still validates holds the outputs it spends, yet the balance, the free
-    // output count and the free outputs count them as the wallet's. Send it
-    // back to the consensus, once per node run, and let the network decide
-    // again: confirmed valid, its stable write marks what it spends spent and
-    // its own outputs count. A hand invalidation of a spend that still
-    // validates is undone the same way. Answers whether it was sent back.
-    async _recheckStoredRejection(transactionID) {
-        this._recheckedRejections ??= new Set();
-        if (this._recheckedRejections.has(transactionID)) {
-            return false;
-        }
-        try {
-            const {stored} = await wallet.readVerifiedTransaction(transactionID);
-            const rejected = stored?.status === 3 || stored?.transaction_output_list.some(output => output.status === 3 || output.is_double_spend);
-            if (!rejected) {
-                return false;
+    // Whether a spend validates when finality on this node counts for
+    // nothing, as a node that finalized another spend of its outputs, or
+    // none, ranks the spends: 'valid', 'invalid' (proven) or 'unknown' (not
+    // in time, or not provable here). verdicts keeps one caller's answers;
+    // proxyTimeStart and proxyTimeLimit are that caller's budget.
+    async _blindVerdict(transactionID, verdicts, {proxyTimeStart, proxyTimeLimit}) {
+        if (!verdicts.has(transactionID)) {
+            if (Date.now() - proxyTimeStart >= proxyTimeLimit) {
+                return 'unknown';
             }
-            this._recheckedRejections.add(transactionID);
-            console.log('[wallet-transaction-consensus] a spend stored as rejected validates, back to the consensus:', transactionID);
-            await wallet.resetTransactionValidationByTransactionId(transactionID);
-            return true;
+            let verdict;
+            try {
+                await this._validateTransaction(transactionID, undefined, {proxyTimeStart, proxyTimeLimit, finalityBlind: true});
+                verdict = 'valid';
+            }
+            catch (error) {
+                // A future date is no proof: the spend becomes valid in time.
+                verdict = provesInvalidSpend(error) && error.message !== 'transaction_date_invalid' ? 'invalid' : 'unknown';
+            }
+            verdicts.set(transactionID, verdict);
         }
-        catch (error) {
-            console.log('[wallet-transaction-consensus] could not send a spend stored as rejected back to the consensus', transactionID, error);
-            return false;
+        return verdicts.get(transactionID);
+    }
+
+    // How the spend rules settle an output among its stored spends when
+    // finality on this node counts for nothing, as on a node that finalized
+    // another of them, or none: the first spend in their order (seen in
+    // time, then the earliest date) that validates (_blindVerdict).
+    //   winner   : that spend, or null when no spend seen in time validates.
+    //              A late spend never wins here: a node that saw none of
+    //              them in time leaves the choice to the nodes that did.
+    //   needed   : this node's ledger disagrees with the winner: it stored
+    //              the winner as rejected, or holds another spend final.
+    //   undecided: a spend ranked before any winner could not be checked.
+    // ids and standing (_readSpendStanding): the spenders, when the caller
+    // has them.
+    async settleOutput(output, {verdicts = new Map(), timing, ids, standing} = {}) {
+        timing ??= {proxyTimeStart: Date.now(), proxyTimeLimit: config.CONSENSUS_VALIDATION_WAIT_TIME_MAX};
+        if (!ids) {
+            const byOutput = await this._lookupSpenders([output], null);
+            ids = _.uniq((byOutput[outputKey(output)] || []).map(row => row.transaction_id));
         }
+        const settlement = {winner: null, needed: false, undecided: false, spender_list: ids};
+        // Before the spend rules, the signed date alone decides.
+        if (!spendRulesActive()) {
+            return settlement;
+        }
+        standing ??= await this._readSpendStanding(ids);
+        const order = rankSpends(ids.map(id => {
+            const {date, firstSeen} = standing.get(id);
+            return {transactionID: id, time: date === null ? NaN : date * 1000, firstSeen, final: false};
+        }));
+        for (const {transactionID, rank} of order || []) {
+            if (rank !== 1) {
+                break;
+            }
+            const verdict = await this._blindVerdict(transactionID, verdicts, timing);
+            if (verdict === 'unknown') {
+                settlement.undecided = true;
+                break;
+            }
+            if (verdict === 'valid') {
+                settlement.winner = transactionID;
+                settlement.needed = standing.get(transactionID).rejected ||
+                                    ids.some(id => id !== transactionID && standing.get(id).final);
+                break;
+            }
+        }
+        return settlement;
+    }
+
+    // Settles an output (settleOutput) and, when this node's ledger disagrees
+    // with the winner, sends the winner to a peer vote (redecideSpend). The
+    // settlement, with outcome: what redecideSpend answered, when asked.
+    async resolveOutput(output, {reason, ...options} = {}) {
+        const settlement = await this.settleOutput(output, options);
+        if (settlement.needed) {
+            settlement.outcome = await this.redecideSpend(settlement.winner, {output, reason});
+        }
+        return settlement;
+    }
+
+    // Sends the spend the rules make an output's winner (settleOutput) to a
+    // peer vote: it goes back to pending, and its round asks the peers even
+    // when a final spend here disproves it (_redecisionCheck). On a valid
+    // vote the final spends here it beats give way (_finalizeValid); on
+    // another vote they stay. At most once a run per spend, and at most
+    // LEDGER_AUDIT_RESOLVE_MAX under way at once. Answers started, tried
+    // (already this run), busy, in_round (a round of it is under way: try
+    // again later), disabled (LEDGER_AUDIT_RESOLVE off, or the spend rules
+    // not active yet) or not_ready (the consensus has not started).
+    async redecideSpend(transactionID, {output, reason} = {}) {
+        if (!config.LEDGER_AUDIT_RESOLVE || !spendRulesActive()) {
+            return 'disabled';
+        }
+        if (!this._consensusRoundState || !this._redecisions) {
+            return 'not_ready';
+        }
+        if (this._redecisions.has(transactionID)) {
+            return 'tried';
+        }
+        if (this._consensusRoundState[transactionID]) {
+            return 'in_round';
+        }
+        if (this._redecisionsInFlight() >= config.LEDGER_AUDIT_RESOLVE_MAX) {
+            return 'busy';
+        }
+        const entry = {
+            transaction_id: transactionID,
+            output        : output ? _.pick(output, ['output_transaction_id', 'output_position']) : null,
+            reason        : reason ?? null,
+            state         : 'pending',
+            demoted       : [],
+            started_at    : Date.now(),
+            finished_at   : null
+        };
+        this._redecisions.set(transactionID, entry);
+        console.log('[wallet-transaction-consensus-status] the spend rules winner goes to a peer vote', transactionID,
+            JSON.stringify(_.pick(entry, ['output', 'reason'])));
+        await this._reopen([transactionID], 'the spend rules winner goes to a peer vote');
+        return 'started';
+    }
+
+    // Back to pending in every shard, with no retry wait, cached body or
+    // verdict: the consensus decides them again.
+    async _reopen(transactionIDs, cause) {
+        for (const transactionID of transactionIDs) {
+            this.removeFromRetryTransactions(transactionID);
+            this.removeFromRejectedTransactions(transactionID);
+            this._consensusRejections?.delete(transactionID);
+            this.invalidateValidationResult(transactionID);
+            this.deleteTransactionFromCache(transactionID);
+            await database.applyShards(async shardID => {
+                const repository = database.getRepository('transaction', shardID);
+                await repository.resetTransaction(transactionID, cause);
+                repository.clearTransactionObjectCache(transactionID);
+                return [];
+            });
+        }
+    }
+
+    // A vote under way, for at most REDECISION_TIMEOUT.
+    _isUnderRedecision(entry, now = Date.now()) {
+        return entry?.state === 'pending' && now - entry.started_at < REDECISION_TIMEOUT;
+    }
+
+    _redecisionsInFlight(now = Date.now()) {
+        let count = 0;
+        for (const entry of this._redecisions.values()) {
+            if (this._isUnderRedecision(entry, now)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    // outcome: valid; rejected (the peers voted it a double spend or
+    // invalid); lost_locally (proven invalid here with finality set aside);
+    // refused (a final spend here that it does not beat).
+    _settleRedecision(transactionID, outcome) {
+        const entry = this._redecisions?.get(transactionID);
+        if (entry?.state === 'pending') {
+            entry.state       = outcome;
+            entry.finished_at = Date.now();
+            console.log('[wallet-transaction-consensus-status] peer vote on the spend rules winner', transactionID, outcome,
+                JSON.stringify({demoted: entry.demoted}));
+        }
+    }
+
+    // the spend rules winners sent to a peer vote this run, newest first
+    getRedecisionList() {
+        return [...(this._redecisions?.values() || [])].reverse().map(entry => ({...entry, demoted: [...entry.demoted]}));
     }
 
     // The wallet's free outputs that no stored spend still holds, for one
     // payment the wallet builds. A proxy compares every spender of an input
-    // and ignores the local status flags. A spender this node marked invalid
-    // can still validate, and an output it spends gets the payment rejected
-    // as a double spend. Each spender is validated as a proxy would, once per
-    // filter, with one TRANSACTION_TIME_LIMIT_PROXY for all of them. An
-    // output stays out unless every spender is proven invalid in time. A
-    // failed lookup keeps every output, as before this check. A spender
-    // stored as rejected that validates goes back to the consensus
-    // (_recheckStoredRejection).
+    // and ignores the local status flags, and it may hold final another spend
+    // than this node does. Each spender is validated as a proxy would, once
+    // per filter; when every one is disproved, or the one that validates is
+    // stored here as rejected, the output is settled again with finality
+    // here set aside (settleOutput), as a node that finalized another spend
+    // ranks its spenders. One TRANSACTION_TIME_LIMIT_PROXY covers all of it.
+    // An output stays out unless every spender is proven invalid in time
+    // both ways, and when a proxy rejected a payment of it this run
+    // (wallet.isProxyHeldOutput). A failed lookup keeps every output, as
+    // before this check. When this node's ledger disagrees with an output's
+    // winner, the winner goes to a peer vote (redecideSpend).
     createFreeOutputFilter() {
-        const verdicts = new Map();
+        // finality counted: the proof each spender is invalid, or null
+        const disproofs = new Map();
+        // finality set aside (_blindVerdict)
+        const blind = new Map();
+        const standingCache = new Map();
         const proxyTimeLimit = config.TRANSACTION_TIME_LIMIT_PROXY;
         let proxyTimeStart;
-        const disproved = async transactionID => {
-            if (!verdicts.has(transactionID)) {
-                proxyTimeStart ??= Date.now();
-                if (Date.now() - proxyTimeStart >= proxyTimeLimit) {
-                    return false;
+        const timing = () => ({proxyTimeStart: proxyTimeStart ??= Date.now(), proxyTimeLimit});
+        const disproof = async transactionID => {
+            if (!disproofs.has(transactionID)) {
+                const budget = timing();
+                if (Date.now() - budget.proxyTimeStart >= proxyTimeLimit) {
+                    return null;
                 }
                 try {
-                    await this._validateTransaction(transactionID, undefined, {proxyTimeStart, proxyTimeLimit});
-                    verdicts.set(transactionID, false);
-                    await this._recheckStoredRejection(transactionID);
+                    await this._validateTransaction(transactionID, undefined, budget);
+                    disproofs.set(transactionID, null);
                 }
                 catch (error) {
                     // A future date is no proof: the spend becomes valid in time.
-                    verdicts.set(transactionID, provesInvalidSpend(error) && error.message !== 'transaction_date_invalid');
+                    disproofs.set(transactionID, provesInvalidSpend(error) && error.message !== 'transaction_date_invalid' ? error : null);
                 }
             }
-            return verdicts.get(transactionID);
+            return disproofs.get(transactionID);
+        };
+        const standingOf = async ids => {
+            const missing = ids.filter(id => !standingCache.has(id));
+            if (missing.length) {
+                for (const [id, known] of await this._readSpendStanding(missing)) {
+                    standingCache.set(id, known);
+                }
+            }
+            return new Map(ids.map(id => [id, standingCache.get(id)]));
+        };
+        // the spend that holds the output, or null
+        const holderOf = async (input, ids) => {
+            let holder = null;
+            for (const id of ids) {
+                if (!await disproof(id)) {
+                    holder = id;
+                    break;
+                }
+            }
+            try {
+                const standing = await standingOf(ids);
+                // Only a holder stored as rejected, or none, can be a ledger
+                // here that disagrees with the rules.
+                if (holder && !standing.get(holder).rejected) {
+                    return holder;
+                }
+                // A proof other than a double spend holds whatever the ranking.
+                for (const id of ids) {
+                    const proof = disproofs.get(id);
+                    if (proof && proof.cause !== 'transaction_double_spend' && !blind.has(id)) {
+                        blind.set(id, 'invalid');
+                    }
+                }
+                const settlement = await this.settleOutput(input, {verdicts: blind, timing: timing(), ids, standing});
+                if (settlement.needed) {
+                    await this.redecideSpend(settlement.winner, {output: input, reason: 'wallet'});
+                }
+                return holder ?? settlement.winner ?? (settlement.undecided ? 'a spend not yet checked' : null);
+            }
+            catch (error) {
+                console.log('[wallet-transaction-consensus] could not settle the spenders of a free output', outputKey(input), error);
+                return holder;
+            }
         };
 
         return async outputs => {
@@ -1102,15 +1311,10 @@ export class WalletTransactionConsensus {
             const free = [];
             const held = [];
             for (const [index, input] of inputs.entries()) {
-                let spender = null;
-                for (const row of byOutput[outputKey(input)] || []) {
-                    if (!await disproved(row.transaction_id)) {
-                        spender = row.transaction_id;
-                        break;
-                    }
-                }
-                if (spender) {
-                    held.push(`${outputKey(input)} by ${spender}`);
+                const ids = _.uniq((byOutput[outputKey(input)] || []).map(row => row.transaction_id));
+                const holder = wallet.isProxyHeldOutput(input) ? 'a proxy' : ids.length ? await holderOf(input, ids) : null;
+                if (holder) {
+                    held.push(`${outputKey(input)} by ${holder}`);
                 }
                 else {
                     free.push(outputs[index]);
@@ -2029,6 +2233,31 @@ export class WalletTransactionConsensus {
         }
     }
 
+    // For a spend rules winner under a peer vote (redecideSpend): true when
+    // it validates with finality here set aside, or when that cannot be told
+    // now; then no local proof stops its round. Proven invalid even so, the
+    // vote is over (lost_locally) and the usual local check runs.
+    async _redecisionCheck(transactionID, pair) {
+        if (!this._isUnderRedecision(this._redecisions?.get(transactionID))) {
+            return false;
+        }
+        const context = this._createValidationContext(null, {
+            proxyTimeStart: Date.now(), proxyTimeLimit: config.CONSENSUS_VALIDATION_WAIT_TIME_MAX, finalityBlind: true
+        });
+        this._rememberForValidation(pair, context);
+        context.verifiedPayloads.add(transactionID);
+        try {
+            await this._validateSpend(transactionID, context, 0);
+        }
+        catch (error) {
+            if (provesInvalidSpend(error) && error.message !== 'transaction_date_invalid') {
+                this._settleRedecision(transactionID, 'lost_locally');
+                return false;
+            }
+        }
+        return true;
+    }
+
     _clearLocalRetries() {
         clearTimeout(this._localRetryTimer);
         this._localRetryTimer = null;
@@ -2136,6 +2365,11 @@ export class WalletTransactionConsensus {
             if (this._consensusRoundState !== rounds) {
                 return;
             }
+            // A spend rules winner under a peer vote (redecideSpend): the
+            // peers decide it, not a proof that counts finality here.
+            if (this._isUnderRedecision(this._redecisions?.get(id))) {
+                continue;
+            }
             let incompleteWrite = entry.incompleteWrite || this._localRetries?.get(id);
             try {
                 const pair = entry.pair || await this._loadVerifiedTransaction(id, false);
@@ -2236,7 +2470,10 @@ export class WalletTransactionConsensus {
 
             const unchanged = this._captureValidationRevisions();
             const policy = validationPolicy();
-            const failure = await this._localSpendFailure(pair, null, true).catch(() => undefined);
+            // A spend rules winner under a peer vote (redecideSpend) asks
+            // the peers even when a final spend here disproves it.
+            const failure = await this._redecisionCheck(transactionID, pair) ? undefined :
+                            await this._localSpendFailure(pair, null, true).catch(() => undefined);
             if (failure && isCurrentRound() && consensusData.active) {
                 await this._commitVerdict(() => {
                     if (isCurrentRound() && consensusData.active) {
@@ -2812,6 +3049,7 @@ export class WalletTransactionConsensus {
                             try {
                                 await this._persistInvalidation(transactionID);
                                 persisted = true;
+                                this._settleRedecision(transactionID, 'rejected');
                                 const payment = transaction || (await this._loadVerifiedTransaction(transactionID, false)).transaction;
                                 await this.resetInputsSpentByTransaction(payment);
                                 await this.resetValidTransactionSpendingFromInvalidTransaction(payment);
@@ -2848,14 +3086,28 @@ export class WalletTransactionConsensus {
     async _finalizeValid(transactionID, round) {
         let transaction = round.transaction;
         let shards;
+        const redecision = this._redecisions?.get(transactionID);
         try {
             transaction ??= (await this._loadVerifiedTransaction(transactionID, false)).transaction;
-            const competitor = await this._findFinalCompetitor(transaction);
+            let competitor = await this._findFinalCompetitor(transaction);
+            // The peers confirmed a spend rules winner (redecideSpend): a
+            // final spend here that the rules rank below it, finality set
+            // aside, gives way.
+            const verdicts = new Map();
+            for (let demoted = 0; competitor && redecision?.state === 'pending' && demoted < REDECISION_DEMOTE_MAX; demoted++) {
+                if (!await this._ranksAbove(competitor.transaction_id, competitor.competitor_id, competitor, verdicts)) {
+                    break;
+                }
+                await this._demoteSpend(competitor.competitor_id, competitor);
+                redecision.demoted.push(competitor.competitor_id);
+                competitor = await this._findFinalCompetitor(transaction);
+            }
             if (competitor) {
                 // Peers on the old rules can vote for a late spend. This node
                 // never makes an output spent twice; the payment is asked again.
                 console.log('[wallet-transaction-consensus-status] not finalized: a competing spend is already final', transactionID,
                     JSON.stringify(competitor));
+                this._settleRedecision(transactionID, 'refused');
                 if (this._consensusRoundState[transactionID] === round) {
                     this._setAside(transactionID, 5 * 60 * 1000);
                 }
@@ -2871,6 +3123,7 @@ export class WalletTransactionConsensus {
             return;
         }
 
+        this._settleRedecision(transactionID, 'valid');
         // A restart may have replaced this round while a shard was committing.
         if (this._consensusRoundState[transactionID] !== round) {
             return;
@@ -2884,6 +3137,10 @@ export class WalletTransactionConsensus {
 
         // Persistence is complete. A failed side effect must not trigger more votes.
         try {
+            if (redecision) {
+                // what this node rejected for spending it is decided again
+                await this.resetRejectedTransactionSpendingFrom(transaction);
+            }
             walletSync.syncTransactionSpendingOutputs(transaction, config.MODE_NODE_SYNC_FULL);
             await this._checkValidInputs(transaction);
             await wallet._checkIfWalletUpdate(new Set(transaction.transaction_output_list.map(output => output.address_key_identifier)));
@@ -2934,19 +3191,21 @@ export class WalletTransactionConsensus {
             .filter(Boolean);
     }
 
-    // For each spend: final, if some stored copy here is final; firstSeen,
-    // the earliest create_date of its copies, or null when this node has not
-    // stored it; date, its signed date in seconds as stored, or null. A read
-    // error rejects.
+    // For each spend: final, if some stored copy here is final; rejected, if
+    // some stored copy is invalid or a double spend; firstSeen, the earliest
+    // create_date of its copies, or null when this node has not stored it;
+    // date, its signed date in seconds as stored, or null. A read error
+    // rejects.
     async _readSpendStanding(transactionIDs) {
         const repositories = this._transactionRepositories();
         const standing = new Map();
         for (const id of transactionIDs) {
-            const known = {final: false, firstSeen: null, date: null};
+            const known = {final: false, rejected: false, firstSeen: null, date: null};
             for (const repository of repositories) {
                 const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
                 if (stored) {
                     known.final ||= isFinalRecord(stored, outputs);
+                    known.rejected ||= stored.status === 3 || outputs.some(output => output.is_double_spend === 1);
                     if (Number.isFinite(stored.create_date)) {
                         known.firstSeen = Math.min(known.firstSeen ?? Infinity, stored.create_date);
                     }
@@ -3050,7 +3309,21 @@ export class WalletTransactionConsensus {
                         : '[wallet-transaction-consensus-status] double spend written, output flags unavailable';
         console.log(message, transactionID, JSON.stringify({shards}));
 
-        // A failure here cannot undo a committed verdict or justify another vote.
+        this._settleRedecision(transactionID, 'rejected');
+        await this._afterDoubleSpend(transactionID, transaction);
+        if (this._consensusRoundState[transactionID] === round) {
+            const input = this._reportedDoubleSpendInput(transaction, reportedInputs);
+            await this._confirmConsensusRejection(transactionID, {
+                outcome: 'double_spend',
+                ...(input && {transaction_input_double_spend: _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id'])})
+            }, captured);
+        }
+    }
+
+    // What a double-spend verdict leaves to do once written: free the inputs
+    // nothing else spends, decide its valid children again, tell the wallet.
+    // A failure here cannot undo a committed verdict or justify another vote.
+    async _afterDoubleSpend(transactionID, transaction) {
         try {
             await this.resetInputsSpentByTransaction(transaction);
             await this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction);
@@ -3060,13 +3333,75 @@ export class WalletTransactionConsensus {
         catch (error) {
             console.error('[wallet-transaction-consensus-status] double-spend cleanup failed after persistence', transactionID, error);
         }
-        if (this._consensusRoundState[transactionID] === round) {
-            const input = this._reportedDoubleSpendInput(transaction, reportedInputs);
-            await this._confirmConsensusRejection(transactionID, {
-                outcome: 'double_spend',
-                ...(input && {transaction_input_double_spend: _.pick(input, ['output_transaction_id', 'output_position', 'output_shard_id'])})
-            }, captured);
+    }
+
+    // Whether the spend rules, finality set aside, put winnerID before
+    // loserID among the stored spends of an output: winnerID seen in time,
+    // and each spend ranked before it proven invalid that way (_blindVerdict).
+    async _ranksAbove(winnerID, loserID, output, verdicts = new Map()) {
+        if (!spendRulesActive()) {
+            return false;
         }
+        const byOutput = await this._lookupSpenders([output], null);
+        const ids = _.uniq([winnerID, loserID, ...(byOutput[outputKey(output)] || []).map(row => row.transaction_id)]);
+        const standing = await this._readSpendStanding(ids);
+        const order = rankSpends(ids.map(id => {
+            const {date, firstSeen} = standing.get(id);
+            return {transactionID: id, time: date === null ? NaN : date * 1000, firstSeen, final: false};
+        }));
+        const timing = {proxyTimeStart: Date.now(), proxyTimeLimit: config.CONSENSUS_VALIDATION_WAIT_TIME_MAX};
+        for (const {transactionID, rank} of order || []) {
+            if (rank !== 1 || transactionID === loserID) {
+                return false;
+            }
+            if (transactionID === winnerID) {
+                return true;
+            }
+            if (await this._blindVerdict(transactionID, verdicts, timing) !== 'invalid') {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // A final spend here that the rules rank below a winner its peers
+    // confirmed (_finalizeValid) gives way: a double spend on the contested
+    // input, as a double-spend verdict records it, its other inputs freed and
+    // its valid children decided again (_afterDoubleSpend).
+    async _demoteSpend(loserID, competitor) {
+        const loser = await database.firstShards(shardID => database.getRepository('transaction', shardID).getTransactionObject(loserID));
+        if (!loser) {
+            throw new Error(`could not load the final spend to demote ${loserID}`);
+        }
+        const input = loser.transaction_input_list.find(item => item.output_transaction_id === competitor.output_transaction_id &&
+                                                                item.output_position === competitor.output_position);
+        this._consensusRejections?.delete(loserID);
+        this.invalidateValidationResult(loserID);
+        this.deleteTransactionFromCache(loserID);
+        const shards = await this._persistDoubleSpend(loserID, loser, input ? [input] : []);
+        console.log('[wallet-transaction-consensus-status] a final spend gives way to the spend rules winner its peers confirmed', loserID,
+            JSON.stringify({winner: competitor.transaction_id, output: _.pick(competitor, ['output_transaction_id', 'output_position']), shards}));
+        await this._afterDoubleSpend(loserID, loser);
+    }
+
+    // A spend now valid that this node had rejected: the transactions
+    // spending its outputs that it rejected too are decided again, the
+    // mirror of resetValidTransactionSpendingFromInvalidTransaction.
+    // Answers their ids.
+    async resetRejectedTransactionSpendingFrom(transaction) {
+        const children = new Set();
+        for (const repository of this._transactionRepositories()) {
+            for (const input of await repository.listTransactionInput({output_transaction_id: transaction.transaction_id})) {
+                children.add(input.transaction_id);
+            }
+        }
+        if (!children.size) {
+            return [];
+        }
+        const standing = await this._readSpendStanding([...children]);
+        const rejected = [...children].filter(id => standing.get(id).rejected);
+        await this._reopen(rejected, 'reset rejected transaction spending from a transaction now valid');
+        return rejected;
     }
 
     // The contested output, when the votes name exactly one signed input.

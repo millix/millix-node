@@ -14,14 +14,17 @@ function range(bounded) {
     return bounded ? 'i.output_transaction_id > ? AND i.output_transaction_id <= ?' : 'i.output_transaction_id > ?';
 }
 
-// a spend still final on this node: stable, not invalid, not a double spend
-function finalSpends(schema, bounded) {
-    return `SELECT i.output_transaction_id, i.output_position, i.transaction_id
+// every spend of the page's outputs, final when still final on this node:
+// stable, not invalid, not a double spend
+function spends(schema, bounded) {
+    return `SELECT i.output_transaction_id, i.output_position, i.transaction_id, t.transaction_date,
+                   CASE WHEN t.is_stable = 1 AND t.status <> 3
+                             AND NOT EXISTS (SELECT 1 FROM ${schema}transaction_output o
+                                             WHERE o.transaction_id = t.transaction_id AND o.is_double_spend = 1)
+                        THEN 1 ELSE 0 END AS is_final
             FROM ${schema}transaction_input i
             JOIN ${schema}\`transaction\` t ON t.transaction_id = i.transaction_id
-            WHERE ${range(bounded)} AND t.is_stable = 1 AND t.status <> 3
-              AND NOT EXISTS (SELECT 1 FROM ${schema}transaction_output o
-                              WHERE o.transaction_id = t.transaction_id AND o.is_double_spend = 1)`;
+            WHERE ${range(bounded)}`;
 }
 
 module.exports = function ledgerAuditSQL({own, zero}, pageSize) {
@@ -31,13 +34,19 @@ module.exports = function ledgerAuditSQL({own, zero}, pageSize) {
         boundary: `SELECT output_transaction_id FROM ${own}transaction_input
                    WHERE output_transaction_id > ? ORDER BY output_transaction_id
                    LIMIT 1 OFFSET ${Math.max(0, Number(pageSize) - 1)}`,
-        // outputs that more than one final transaction spends
+        // outputs that more than one final transaction spends, and outputs
+        // with one final spend and a spend not final dated before it: the
+        // spend rules, finality set aside, may rank that one first.
+        // spender_list: the final spends; contender_list: the others
         conflicts: bounded => ({
             sql: `SELECT output_transaction_id, output_position, COUNT(DISTINCT transaction_id) AS spender_count,
-                         GROUP_CONCAT(DISTINCT transaction_id) AS spender_list
-                  FROM (${schemas.map(schema => finalSpends(schema, bounded)).join(' UNION ALL ')}) audit_spend
+                         GROUP_CONCAT(DISTINCT CASE WHEN is_final = 1 THEN transaction_id END) AS spender_list,
+                         GROUP_CONCAT(DISTINCT CASE WHEN is_final = 0 THEN transaction_id END) AS contender_list
+                  FROM (${schemas.map(schema => spends(schema, bounded)).join(' UNION ALL ')}) audit_spend
                   GROUP BY output_transaction_id, output_position
-                  HAVING COUNT(DISTINCT transaction_id) > 1
+                  HAVING COUNT(DISTINCT CASE WHEN is_final = 1 THEN transaction_id END) > 1
+                      OR (COUNT(DISTINCT CASE WHEN is_final = 1 THEN transaction_id END) = 1
+                          AND MIN(CASE WHEN is_final = 0 THEN transaction_date END) < MAX(CASE WHEN is_final = 1 THEN transaction_date END))
                   ORDER BY output_transaction_id, output_position`,
             repeat: schemas.length
         }),

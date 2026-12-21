@@ -7,16 +7,18 @@ import {promisify} from 'node:util';
 import _ from 'lodash';
 import {isMysql} from './database';
 import {setup} from './consensus-fixture';
-import {SHARD_ID, VERSION} from './helper';
+import {SHARD_ID, spendRules, VERSION} from './helper';
 import config from '../core/config/config';
 import console from '../core/console';
 import ledgerAudit, {LedgerAudit} from '../core/wallet/ledger-audit';
+import walletTransactionConsensus from '../core/wallet/wallet-transaction-consensus';
 import auditReportAPI from '../api/BNb06JCMW8nAfcHU/index';
 
 // Two spends of the first output of the fixture's funding, both final: the
 // trace a late double spend leaves. A third and a fourth spend of it are no
 // longer final (a double spend, an invalid one), and the second output has
-// a single final spend.
+// a single final spend. conflict: the output as a page lists it; planned: as
+// a plan lists it, without the spends not final dated after the final ones.
 async function doubleFinalized(t) {
     const fixture = await setup(t);
     const {main, funding, input, payment, refresh, store, markInvalid, consensus} = fixture;
@@ -33,9 +35,10 @@ async function doubleFinalized(t) {
     const conflict = {
         output_transaction_id: funding.transaction_id,
         output_position      : 0,
-        transaction_id_list  : [first.transaction_id, second.transaction_id].sort()
+        transaction_id_list  : [first.transaction_id, second.transaction_id].sort(),
+        contender_id_list    : [loser.transaction_id, invalid.transaction_id].sort()
     };
-    return {...fixture, first, second, conflict};
+    return {...fixture, first, second, conflict, planned: {...conflict, contender_id_list: []}};
 }
 
 async function allPages(repository, pageSize, withShardZero) {
@@ -51,7 +54,7 @@ async function allPages(repository, pageSize, withShardZero) {
     return pages;
 }
 
-test('an output that two final transactions spend is reported, spends no longer final are not', async t => {
+test('an output that two final transactions spend is reported, with the spends no longer final listed apart', async t => {
     const {main, conflict} = await doubleFinalized(t);
     assert.deepEqual(await main.auditSpendPage('', 100), {next: null, conflicts: [conflict], misdated: []});
 });
@@ -122,7 +125,8 @@ test('a shard that reaches shard zero also checks the spends stored there', {tim
     const conflict = {
         output_transaction_id: funding.transaction_id,
         output_position      : 0,
-        transaction_id_list  : [first.transaction_id, second.transaction_id].sort()
+        transaction_id_list  : [first.transaction_id, second.transaction_id].sort(),
+        contender_id_list    : []
     };
     assert.deepEqual((await shard.auditSpendPage('', 100, true)).conflicts, [conflict]);
     assert.deepEqual((await shard.auditSpendPage('', 100, false)).conflicts, []);
@@ -131,7 +135,7 @@ test('a shard that reaches shard zero also checks the spends stored there', {tim
 });
 
 test('the job reads a few pages per run and logs its findings and a summary of each pass', async t => {
-    const {main, conflict, first, second} = await doubleFinalized(t);
+    const {main, planned, first, second} = await doubleFinalized(t);
     const log = t.mock.method(console, 'log', () => {});
     const audit = new LedgerAudit();
     const passes = () => log.mock.calls.filter(call => call.arguments[0] === '[ledger-audit] pass complete');
@@ -143,7 +147,7 @@ test('the job reads a few pages per run and logs its findings and a summary of e
     assert.ok(runs > 1);
     const findings = log.mock.calls.filter(call => call.arguments[0] === '[ledger-audit] output spent by more than one final transaction');
     const found = findings.map(call => JSON.parse(call.arguments[2]));
-    assert.deepEqual(found.map(({spender_list, keep, invalidate, ...rest}) => rest), [conflict]);
+    assert.deepEqual(found.map(({spender_list, keep, invalidate, ...rest}) => rest), [planned]);
     // both seen in time here: the earliest date is kept
     assert.deepEqual(found.map(({keep, invalidate}) => ({keep, invalidate})), [{keep: first.transaction_id, invalidate: [second.transaction_id]}]);
     const report = audit.getReport()[main.database.shardID];
@@ -172,7 +176,7 @@ async function completedPass(main) {
 }
 
 test('a doubly spent output comes with the spend to keep, or none when this node saw no spend of it in time', async t => {
-    const {main, update, conflict, first, second} = await doubleFinalized(t);
+    const {main, update, planned: conflict, first, second} = await doubleFinalized(t);
     t.mock.method(console, 'log', () => {});
     const W = config.CONSENSUS_SPEND_SETTLE_WINDOW;
     const seen = (transaction, after) => update(`UPDATE \`transaction\` SET create_date = ${transaction.transaction_date + after} WHERE transaction_id = ?`, transaction.transaction_id);
@@ -231,4 +235,83 @@ test('get_ledger_audit_report returns the pass under way on each shard, then the
     assert.equal(body.progress[shardID], undefined);
     assert.equal(body.report[shardID].conflicts, 1);
     assert.equal(body.report[shardID].plan_list[0].keep, first.transaction_id);
+});
+
+// One final spend of the funding's first output and an earlier spend of it
+// that this node rejected: the Dec 8 trace. On a node that finalized the
+// earlier one, the rules rank it first.
+async function rejectedEarlier(t) {
+    spendRules(t);
+    const fixture = await setup(t);
+    const {funding, input, refresh, consensus, markInvalid} = fixture;
+    const earlier = await refresh([input(funding)]);
+    const final = await refresh([input(funding)]);
+    await consensus._persistValid(final.transaction_id, final);
+    await markInvalid(earlier);
+    const output = {output_transaction_id: funding.transaction_id, output_position: 0};
+    return {...fixture, earlier, final, output};
+}
+
+// the singleton consensus, started as the node starts it, for one test
+function startConsensus(t) {
+    walletTransactionConsensus.clearState();
+    t.after(() => walletTransactionConsensus.clearState());
+}
+
+test('a final spend with an earlier spend this node rejected is reported, and the earlier one goes to a peer vote', {timeout: 30000}, async t => {
+    const {main, earlier, final, output} = await rejectedEarlier(t);
+    t.mock.method(console, 'log', () => {});
+    assert.deepEqual((await main.auditSpendPage('', 100)).conflicts, [{
+        ...output, transaction_id_list: [final.transaction_id], contender_id_list: [earlier.transaction_id]
+    }]);
+    startConsensus(t);
+    const audit = new LedgerAudit();
+    await audit._doLedgerAudit({pages: 100, pageSize: 100});
+    const [plan] = audit.getReport()[main.database.shardID].plan_list;
+    assert.deepEqual(_.pick(plan, ['keep', 'invalidate', 'contender_id_list']), {
+        keep: earlier.transaction_id, invalidate: [final.transaction_id], contender_id_list: [earlier.transaction_id]
+    });
+    // sent to a peer vote, and back to pending
+    const {resolution_list, resolution_queue} = audit.getResolution();
+    assert.equal(resolution_queue, 0);
+    assert.deepEqual(resolution_list.map(entry => _.pick(entry, ['transaction_id', 'output', 'reason', 'state'])), [{
+        transaction_id: earlier.transaction_id, output, reason: 'ledger_audit', state: 'pending'
+    }]);
+    assert.equal((await main.getTransaction(earlier.transaction_id)).status, 1);
+    // the api lists it
+    let body;
+    auditReportAPI.handler(null, {query: {}}, {send: answer => body = answer});
+    assert.equal(body.resolution_list[0].transaction_id, earlier.transaction_id);
+});
+
+test('two final spends: the earliest goes to a peer vote', async t => {
+    const {main, first, conflict} = await doubleFinalized(t);
+    t.mock.method(console, 'log', () => {});
+    startConsensus(t);
+    const resolve = t.mock.method(walletTransactionConsensus, 'resolveOutput', async () => ({winner: first.transaction_id, needed: true, outcome: 'started'}));
+    await completedPass(main);
+    assert.deepEqual(resolve.mock.calls.map(call => [call.arguments[0], call.arguments[1].reason]), [[_.pick(conflict, ['output_transaction_id', 'output_position']), 'ledger_audit']]);
+});
+
+test('an output waits in the queue while the votes under way are at the cap, and none is queued with LEDGER_AUDIT_RESOLVE off', async t => {
+    const {main} = await rejectedEarlier(t);
+    t.mock.method(console, 'log', () => {});
+    startConsensus(t);
+    const resolve = t.mock.method(walletTransactionConsensus, 'resolveOutput', async () => ({needed: true, outcome: 'busy'}));
+    const audit = new LedgerAudit();
+    await audit._doLedgerAudit({pages: 100, pageSize: 100});
+    assert.equal(audit.getResolution().resolution_queue, 1);
+    resolve.mock.mockImplementation(async () => ({needed: true, outcome: 'started'}));
+    await audit._resolveQueued();
+    assert.equal(audit.getResolution().resolution_queue, 0);
+    assert.equal(resolve.mock.callCount(), 2);
+
+    const enabled = config.LEDGER_AUDIT_RESOLVE;
+    config.LEDGER_AUDIT_RESOLVE = false;
+    t.after(() => config.LEDGER_AUDIT_RESOLVE = enabled);
+    const reportOnly = new LedgerAudit();
+    await reportOnly._doLedgerAudit({pages: 100, pageSize: 100});
+    assert.equal(reportOnly.getReport()[main.database.shardID].conflicts, 1);
+    assert.equal(reportOnly.getResolution().resolution_queue, 0);
+    assert.equal(resolve.mock.callCount(), 2);
 });

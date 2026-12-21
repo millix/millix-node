@@ -53,6 +53,27 @@ export function sourceToRecheck(error) {
     return isSource ? failed : null;
 }
 
+/**
+ * the output a proxy refused a payment of this wallet for, as already spent
+ * on the network: the double spend names the payment itself and one of its
+ * inputs. a refused source is sourceToRecheck's
+ * @param error the rejection of processTransaction's payment
+ * @returns {{output_transaction_id: string, output_position: number}|null}
+ */
+export function proxyHeldOutput(error) {
+    if (error?.error !== 'transaction_proxy_rejected' || error.data?.cause !== 'transaction_double_spend') {
+        return null;
+    }
+    const input   = error.data.transaction_input_double_spend;
+    const payment = (error.transaction_list || []).find(transaction => transaction.transaction_id === error.data.transaction_id_fail);
+    if (!input || !payment) {
+        return null;
+    }
+    const spent = payment.transaction_input_list.some(item => item.output_transaction_id === input.output_transaction_id &&
+                                                              item.output_position === input.output_position);
+    return spent ? {output_transaction_id: input.output_transaction_id, output_position: input.output_position} : null;
+}
+
 export const WALLET_MODE = {
     CONSOLE: 'CONSOLE',
     APP    : 'APP'
@@ -79,6 +100,8 @@ class Wallet {
         this._transactionSendInterrupt       = false;
         this._activeShards                   = new Set();
         this._isSendingNewTransaction        = false;
+        // outputs a proxy refused a payment for this run (proxyHeldOutput)
+        this._proxyHeldOutputs               = new Set();
 
         this._activeShards.add(genesisConfig.genesis_shard_id);
         if (!config.MODE_TEST_NETWORK) {
@@ -492,6 +515,10 @@ class Wallet {
                             this.resetValidation([source]).then(_ => _);
                             this._doWalletUpdate();
                         }
+                        const held = proxyHeldOutput(e);
+                        if (held) {
+                            this._onProxyHeldOutput(held).then(_ => _);
+                        }
 
                         if (e?.error === 'transaction_proxy_rejected') {
                             const ws = _.sample(network.registeredClients);
@@ -500,6 +527,36 @@ class Wallet {
                     });
             });
         });
+    }
+
+    // whether a proxy refused a payment of this output this run
+    isProxyHeldOutput(output) {
+        return this._proxyHeldOutputs.has(`${output.output_transaction_id}_${output.output_position}`);
+    }
+
+    /**
+     * a proxy refused a payment of an output as already spent: the free
+     * output filter leaves it out for the rest of this run, and its stored
+     * spends are settled again (walletTransactionConsensus.resolveOutput),
+     * which sends the spend the rules make its winner to a peer vote when
+     * this node holds another. with no stored spend of it, the peers are
+     * asked for theirs, which this node then stores and settles in turn
+     * @param output {output_transaction_id, output_position}
+     */
+    async _onProxyHeldOutput(output) {
+        this._proxyHeldOutputs.add(`${output.output_transaction_id}_${output.output_position}`);
+        try {
+            const settlement = await walletTransactionConsensus.resolveOutput(output, {reason: 'proxy'});
+            console.log('[wallet] a proxy holds an output spent; it stays out of payments this run',
+                `${output.output_transaction_id}:${output.output_position}`,
+                JSON.stringify(_.pick(settlement, ['winner', 'needed', 'undecided', 'outcome', 'spender_list'])));
+            if (!settlement.spender_list.length) {
+                await peer.transactionOutputSpendRequest(output.output_transaction_id, output.output_position).catch(_ => _);
+            }
+        }
+        catch (e) {
+            console.log('[wallet] could not settle an output a proxy holds spent', `${output.output_transaction_id}:${output.output_position}`, e);
+        }
     }
 
     /**
@@ -539,8 +596,9 @@ class Wallet {
     /**
      * every free output of the wallet, checked as a payment checks the
      * outputs it reads (walletTransactionConsensus.createFreeOutputFilter). a
-     * spend this node stored as rejected that still validates goes back to
-     * the consensus, and once the network confirms it, the balance and the
+     * spend the spend rules make an output's winner, and that this node
+     * stored as rejected or beat with another final spend, goes to a peer
+     * vote (redecideSpend); once the network confirms it, the balance and the
      * free output count leave out what it spends. a payment only checks the
      * outputs it reads; this reaches the rest, every
      * WALLET_HELD_OUTPUT_CHECK_INTERVAL

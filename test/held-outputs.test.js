@@ -6,7 +6,7 @@ import {stubRepositories} from './helper';
 import config from '../core/config/config';
 import console from '../core/console';
 import database from '../database/database';
-import wallet, {sourceToRecheck} from '../core/wallet/wallet';
+import wallet, {proxyHeldOutput, sourceToRecheck} from '../core/wallet/wallet';
 import walletTransactionConsensus, {WalletTransactionConsensus} from '../core/wallet/wallet-transaction-consensus';
 import network from '../net/network';
 import peer from '../net/peer';
@@ -14,6 +14,7 @@ import aggregation from '../api/kC5N9Tz06b2rA4Pg/index';
 import sendWithData from '../api/XQmpDjEVF691r2gX/index';
 import {walletErrorMessage} from '../api/api-error';
 import {compareOutput} from '../core/wallet/free-output';
+import {spendRules} from './helper';
 
 // an aggregation that a proxy rejects as a double spend reopened every one
 // of its sources, up to 120 validated outputs, and the next aggregation chose
@@ -46,9 +47,11 @@ describe('the free output filter', () => {
         const free = output(right, 1);
         const kept = await consensus.createFreeOutputFilter()([output(left), output(right), free]);
         assert.deepEqual(kept, [output(right), free]);
+        // the one that validates goes to a peer vote, the overspend does not
+        assert.deepEqual(consensus.getRedecisionList().map(entry => [entry.transaction_id, entry.reason]), [[winner.transaction_id, 'wallet']]);
     });
 
-    test('validates each spend once across the pages of one payment', {timeout: 30000}, async t => {
+    test('validates each spend at most once each way across the pages of one payment', {timeout: 30000}, async t => {
         const {funding, input, refresh, markInvalid, consensus} = await setup(t);
         t.mock.method(console, 'log', () => {});
         const winner = await refresh([input(funding), input(funding, 1)]);
@@ -57,16 +60,29 @@ describe('the free output filter', () => {
         const filter   = consensus.createFreeOutputFilter();
         assert.deepEqual(await filter([output(funding)]), []);
         assert.deepEqual(await filter([output(funding, 1)]), []);
-        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), [winner.transaction_id]);
-        // a new payment checks again
+        // once as this node ranks spends, once with finality set aside: it
+        // is stored rejected
+        const blind = call => !!call.arguments[2]?.finalityBlind;
+        assert.deepEqual(validate.mock.calls.map(call => [call.arguments[0], blind(call)]), [[winner.transaction_id, false], [winner.transaction_id, true]]);
+        // a new payment checks again; the winner is pending now, under a
+        // peer vote, and it is checked only as this node ranks spends
         await consensus.createFreeOutputFilter()([output(funding)]);
-        assert.equal(validate.mock.callCount(), 2);
+        assert.equal(validate.mock.callCount(), 3);
+        assert.equal(blind(validate.mock.calls[2]), false);
     });
 
-    // a validator over spenders by output, with given verdicts
-    function stubbed(t, spenders, verdict) {
+    // a validator over spenders by output, with given verdicts. every spend
+    // is stored pending and was seen in time, but those named in rejected,
+    // which this node stored as rejected
+    function stubbed(t, spenders, verdict, rejected = []) {
         const consensus = new WalletTransactionConsensus();
         t.mock.method(console, 'log', () => {});
+        t.mock.method(consensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
+            final    : false,
+            rejected : rejected.includes(id),
+            firstSeen: Math.floor(Date.now() / 1000),
+            date     : Math.floor(Date.now() / 1000)
+        }])));
         t.mock.method(consensus, '_lookupSpenders', async inputs => {
             const byOutput = {};
             for (const input of inputs) {
@@ -95,15 +111,39 @@ describe('the free output filter', () => {
         assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), [outputs[2]]);
     });
 
-    test('checks spends for one TRANSACTION_TIME_LIMIT_PROXY in all, then leaves out the outputs it did not reach', async t => {
-        let clock = 1000000;
+    test('checks spends, both ways, for one TRANSACTION_TIME_LIMIT_PROXY in all, then leaves out the outputs it did not reach', async t => {
+        spendRules(t);
+        let clock = Date.now();
         t.mock.method(Date, 'now', () => clock);
         const {consensus, validate} = stubbed(t, {'a:0': ['first'], 'b:0': ['second'], 'c:0': ['third']}, async id => {
-            clock += config.TRANSACTION_TIME_LIMIT_PROXY * 0.6;
+            clock += config.TRANSACTION_TIME_LIMIT_PROXY * 0.4;
             throw {cause: 'transaction_double_spend', transaction_id_fail: id};
         });
-        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), outputs.slice(0, 2));
-        assert.equal(validate.mock.callCount(), 2);
+        // first: disproved both ways; second: as this node ranks spends
+        // only, then the time is up
+        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), outputs.slice(0, 1));
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['first', 'first', 'second']);
+    });
+
+    test('leaves out an output whose earlier spend this node rejected for a later final one, and sends that spend to a peer vote', async t => {
+        spendRules(t);
+        // the Dec 8 outputs: the spend that a final spend here beats
+        // validates once finality here is set aside
+        const {consensus} = stubbed(t, {'a:0': ['earlier'], 'b:0': ['other']}, async (id, nodeID, options) => {
+            if (id === 'other' || !options?.finalityBlind) {
+                throw {cause: 'transaction_double_spend', transaction_id_fail: id};
+            }
+        }, ['earlier', 'other']);
+        const redecide = t.mock.method(consensus, 'redecideSpend', async () => 'started');
+        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), outputs.slice(1));
+        assert.deepEqual(redecide.mock.calls.map(call => call.arguments), [['earlier', {output: {output_transaction_id: 'a', output_position: 0}, reason: 'wallet'}]]);
+    });
+
+    test('leaves out an output a proxy refused a payment of this run, though no stored spend holds it', async t => {
+        const {consensus} = stubbed(t, {}, async () => {});
+        wallet._proxyHeldOutputs.add('b_0');
+        t.after(() => wallet._proxyHeldOutputs.delete('b_0'));
+        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), [outputs[0], outputs[2]]);
     });
 
     test('keeps every output when the spenders cannot be looked up, as before the check', async t => {
@@ -144,22 +184,51 @@ describe('a rejected payment', () => {
         assert.equal(sourceToRecheck(undefined), null);
     });
 
-    for (const [name, failure, reopened, synced] of [
-        ['a double spend of the aggregation itself', rejected({cause: 'transaction_double_spend', transaction_id_fail: 'refresh', transaction_input_double_spend: {output_transaction_id: 'source6', output_position: 0}}), [], 1],
-        ['an invalid source', rejected({cause: 'transaction_invalid', transaction_id_fail: 'source6', message: 'invalid input date'}), ['source6'], 1],
-        ['an aggregation that fails its own check after the proxy took it', {error: 'transaction_invalid', transaction_list: TRANSACTIONS}, [], 0],
-        ['no proxy', {error: 'proxy_not_found'}, [], 0]
+    test('names the output a proxy holds spent when the double spend is the payment\'s own', () => {
+        const source6 = {output_transaction_id: 'source6', output_position: 0};
+        assert.deepEqual(proxyHeldOutput(rejected({cause: 'transaction_double_spend', transaction_id_fail: 'refresh', transaction_input_double_spend: source6})), source6);
+        // a source failed, not the payment: sourceToRecheck's
+        assert.equal(proxyHeldOutput(rejected({cause: 'transaction_double_spend', transaction_id_fail: 'source6', transaction_input_double_spend: source6})), null);
+        // the payment does not spend the output named
+        assert.equal(proxyHeldOutput(rejected({cause: 'transaction_double_spend', transaction_id_fail: 'aggregate', transaction_input_double_spend: source6})), null);
+        assert.equal(proxyHeldOutput(rejected({cause: 'transaction_double_spend', transaction_id_fail: 'refresh'})), null);
+        assert.equal(proxyHeldOutput(rejected({cause: 'transaction_invalid', transaction_id_fail: 'refresh', transaction_input_double_spend: source6})), null);
+        assert.equal(proxyHeldOutput({error: 'proxy_not_found'}), null);
+        assert.equal(proxyHeldOutput(undefined), null);
+    });
+
+    for (const [name, failure, reopened, synced, held] of [
+        ['a double spend of the aggregation itself', rejected({cause: 'transaction_double_spend', transaction_id_fail: 'refresh', transaction_input_double_spend: {output_transaction_id: 'source6', output_position: 0}}), [], 1, [{output_transaction_id: 'source6', output_position: 0}]],
+        ['an invalid source', rejected({cause: 'transaction_invalid', transaction_id_fail: 'source6', message: 'invalid input date'}), ['source6'], 1, []],
+        ['an aggregation that fails its own check after the proxy took it', {error: 'transaction_invalid', transaction_list: TRANSACTIONS}, [], 0, []],
+        ['no proxy', {error: 'proxy_not_found'}, [], 0, []]
     ]) {
-        test(`${name} reopens ${reopened.length ? reopened.join(', ') : 'no source'}`, async t => {
+        test(`${name} reopens ${reopened.length ? reopened.join(', ') : 'no source'}${held.length ? ', and holds the output spent' : ''}`, async t => {
             const reset   = t.mock.method(wallet, 'resetValidation', async () => {});
             const sync    = t.mock.method(wallet, 'syncWalletTransactions', async () => {});
             const update  = t.mock.method(wallet, '_doWalletUpdate', () => {});
+            const hint    = t.mock.method(wallet, '_onProxyHeldOutput', async () => {});
             t.mock.method(peer, 'transactionSend', () => {});
             t.mock.getter(network, 'registeredClients', () => []);
             await assert.rejects(wallet.processTransaction(() => Promise.reject(failure)), error => error === failure);
             assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), reopened.length ? [reopened] : []);
             assert.equal(update.mock.callCount(), reopened.length ? 1 : 0);
             assert.equal(sync.mock.callCount(), synced);
+            assert.deepEqual(hint.mock.calls.map(call => call.arguments[0]), held);
+        });
+    }
+
+    for (const [stored, asked] of [[[], 1], [['a-spend'], 0]]) {
+        test(`an output a proxy holds spent stays out this run, its spends are settled again, and ${asked ? 'with none stored the peers are asked for theirs' : 'with one stored no peer is asked'}`, async t => {
+            const held    = {output_transaction_id: 'held-source', output_position: 2};
+            t.after(() => wallet._proxyHeldOutputs.delete('held-source_2'));
+            t.mock.method(console, 'log', () => {});
+            const resolve = t.mock.method(walletTransactionConsensus, 'resolveOutput', async () => ({winner: null, needed: false, undecided: false, spender_list: stored}));
+            const request = t.mock.method(peer, 'transactionOutputSpendRequest', async () => ({transaction_list: []}));
+            await wallet._onProxyHeldOutput(held);
+            assert.equal(wallet.isProxyHeldOutput(held), true);
+            assert.deepEqual(resolve.mock.calls.map(call => call.arguments), [[held, {reason: 'proxy'}]]);
+            assert.deepEqual(request.mock.calls.map(call => call.arguments), asked ? [['held-source', 2]] : []);
         });
     }
 });
@@ -225,7 +294,10 @@ describe('a payment of an nft', () => {
                 throw {cause: 'transaction_double_spend', transaction_id_fail: id};
             }
         });
-        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
+        // both stored pending, seen in time
+        t.mock.method(walletTransactionConsensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
+            final: false, rejected: false, firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
+        }])));
 
         const used = await sendWithData.getTransactionOutputToSpend({
             transaction_data_type       : 'tangled_nft',
@@ -234,19 +306,18 @@ describe('a payment of an nft', () => {
             transaction_output_list     : [{amount: 1}]
         });
         assert.deepEqual(used.map(o => o.transaction_id), ['nft-parent', 'clear', 'contested']);
-        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'losing-spend']);
+        // the losing spend holds nothing: checked again with finality set aside
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'losing-spend', 'losing-spend']);
     });
 });
 
 describe('a spend stored as rejected that still validates', () => {
     const keyOf = o => `${o.transaction_id}:${o.output_position}`;
 
-    test('goes back to the consensus once a run, and once confirmed the balance and the free outputs leave out what it spends', {timeout: 30000}, async t => {
+    test('goes to a peer vote once a run, and once confirmed the balance and the free outputs leave out what it spends', {timeout: 30000}, async t => {
+        spendRules(t);
         const {main, address, funding, input, refresh, consensus} = await setup(t);
         t.mock.method(console, 'log', () => {});
-        // the wallet resets through the node's consensus, started as the
-        // node starts it
-        walletTransactionConsensus.clearState();
         const winner = await refresh([input(funding)]);
         // invalidated as the invalidate_transaction api does: the outputs it
         // spent are free again
@@ -260,9 +331,9 @@ describe('a spend stored as rejected that still validates', () => {
         // the node counts the output its stored rejection spends
         assert.ok(before.includes(spent));
 
-        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId');
+        const reset = t.mock.method(consensus, '_reopen');
         assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding)]), []);
-        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), [winner.transaction_id]);
+        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), [[winner.transaction_id]]);
 
         // the network confirms it: the consensus writes it stable
         await consensus._persistValid(winner.transaction_id, winner);
@@ -283,14 +354,14 @@ describe('a spend stored as rejected that still validates', () => {
         await markInvalid(overspend);
         // pending: the consensus decides it anyway
         await refresh([input(funding, 1)]);
-        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId', async () => {});
+        const redecide = t.mock.method(consensus, 'redecideSpend');
         assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding), output(funding, 1)]), [output(funding)]);
-        assert.equal(reset.mock.callCount(), 0);
+        assert.equal(redecide.mock.callCount(), 0);
     });
 });
 
 describe('the held output check', () => {
-    test('reads every page of free outputs and sends back a spend stored as rejected that validates', async t => {
+    test('reads every page of free outputs and sends a spend stored as rejected that validates to a peer vote', async t => {
         const KEY      = '1WalletKeyAAAAAAAAAAAAAAAAAAAAAAAA';
         const list     = _.times(300, i => ({transaction_id: `free${String(i).padStart(4, '0')}`, output_position: 0, amount: 1000 + i}));
         const spenders = {'free0299:0': ['stale-spend'], 'free0005:0': ['pending-spend']};
@@ -310,12 +381,13 @@ describe('the held output check', () => {
         const key = wallet.defaultKeyIdentifier;
         wallet.defaultKeyIdentifier = KEY;
         t.after(() => wallet.defaultKeyIdentifier = key);
+        spendRules(t);
         t.mock.method(walletTransactionConsensus, '_validateTransaction', async () => {});
-        t.mock.method(wallet, 'readVerifiedTransaction', async id => ({
-            stored: {status: id === 'stale-spend' ? 3 : 1, transaction_output_list: []}
-        }));
-        const reset = t.mock.method(wallet, 'resetTransactionValidationByTransactionId', async () => {});
+        t.mock.method(walletTransactionConsensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
+            final: false, rejected: id === 'stale-spend', firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
+        }])));
+        const redecide = t.mock.method(walletTransactionConsensus, 'redecideSpend', async () => 'started');
         await wallet._doHeldOutputCheck();
-        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), ['stale-spend']);
+        assert.deepEqual(redecide.mock.calls.map(call => call.arguments[0]), ['stale-spend']);
     });
 });

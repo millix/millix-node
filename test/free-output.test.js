@@ -9,7 +9,7 @@ import walletTransactionConsensus from '../core/wallet/wallet-transaction-consen
 import console from '../core/console';
 import {selectOutputs} from '../core/wallet/output-selection';
 import {compareOutput, FreeOutputCursor, outputsForAggregation, outputsForSpend} from '../core/wallet/free-output';
-import {stubRepositories} from './helper';
+import {spendRules, stubRepositories} from './helper';
 
 // a spend and an aggregation read only the free outputs they can use, and
 // choose from them exactly what they choose from every free output: on
@@ -264,6 +264,15 @@ describe('the wallet\'s aggregation and send read by page', () => {
         signed = null;
         return start().then(() => signed, e => e && e.error);
     };
+    // the node stored both spends as rejected, seen in time; the one that
+    // validates goes to a peer vote
+    const rejectedSpends = t => {
+        spendRules(t);
+        t.mock.method(walletTransactionConsensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
+            final: false, rejected: true, firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
+        }])));
+        return t.mock.method(walletTransactionConsensus, 'redecideSpend', async () => 'started');
+    };
 
     test('an aggregation signs what it signs from every free output', async() => {
         for (const list of [WALLETS['dust of a few amounts'], WALLETS['random amounts'], WALLETS['tiny, some empty']]) {
@@ -294,7 +303,7 @@ describe('the wallet\'s aggregation and send read by page', () => {
             }
         });
         t.mock.method(console, 'log', () => {});
-        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
+        const redecide = rejectedSpends(t);
         serve(list, {
             [held] : ['valid-spend'],
             [freed]: ['losing-spend']
@@ -303,7 +312,9 @@ describe('the wallet\'s aggregation and send read by page', () => {
         restore();
         assert.ok(!after.srcInputs.map(key).includes(held));
         assert.ok(after.srcInputs.map(key).includes(freed));
-        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]).sort(), ['losing-spend', 'valid-spend']);
+        // each once as this node ranks spends and once with finality set aside
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]).sort(), ['losing-spend', 'losing-spend', 'valid-spend', 'valid-spend']);
+        assert.deepEqual(redecide.mock.calls.map(call => call.arguments[0]), ['valid-spend']);
         // the same choice as from every free output but the one held
         serve([]);
         const whole = await run(() => wallet.aggregateOutputs(list.filter(o => !spending(o) && `${o.transaction_id}:${o.output_position}` !== held).sort(compareOutput)));
@@ -326,7 +337,7 @@ describe('the wallet\'s aggregation and send read by page', () => {
     // spend
     const spends = t => {
         t.mock.method(console, 'log', () => {});
-        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
+        rejectedSpends(t);
         return t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
             if (id === 'losing-spend') {
                 throw {

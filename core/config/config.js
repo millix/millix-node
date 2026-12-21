@@ -906,6 +906,15 @@ export const CONSENSUS_SPEND_RULES_ACTIVATION_DATE              = getConstValue(
 // after its signed date is late, and a transaction waits this long after
 // this node first saw it before its own consensus round starts.
 export const CONSENSUS_SPEND_SETTLE_WINDOW                     = 120;
+// when this node holds another spend of an output than the one the spend
+// rules rank first with finality set aside (the earliest spend seen in
+// time), the ledger audit and the wallet send that winner to a peer vote,
+// and on a valid vote the spends it beats give way, final or not
+// (walletTransactionConsensus.redecideSpend). false: the audit only
+// reports such outputs.
+export const LEDGER_AUDIT_RESOLVE                              = true;
+// the most such votes under way at once
+export const LEDGER_AUDIT_RESOLVE_MAX                          = 5;
 export const NODE_CONNECTION_INBOUND_MAX                       = 60;
 export const NODE_CONNECTION_OUTBOUND_MAX                      = 60;
 export const NODE_CONNECTION_PUBLIC_PERCENT                    = 0.2;
@@ -1382,6 +1391,8 @@ export default {
     TRANSACTION_OUTPUT_EXPIRE_OLDER_THAN,
     CONSENSUS_SPEND_RULES_ACTIVATION_DATE,
     CONSENSUS_SPEND_SETTLE_WINDOW,
+    LEDGER_AUDIT_RESOLVE,
+    LEDGER_AUDIT_RESOLVE_MAX,
     NETWORK_LONG_TIME_WAIT_MAX,
     NETWORK_SHORT_TIME_WAIT_MAX,
     WALLET_ADDRESS_GENERATE_MAX,

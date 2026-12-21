@@ -383,7 +383,10 @@ describe('the wallet\'s send', () => {
 
     test('the unspent output summary leaves out an output a stored spend still holds, as a payment does', async t => {
         t.mock.method(walletTransactionConsensus, '_validateTransaction', async () => {});
-        t.mock.method(walletTransactionConsensus, '_recheckStoredRejection', async () => false);
+        // stored pending, seen in time
+        t.mock.method(walletTransactionConsensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
+            final: false, rejected: false, firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
+        }])));
         t.mock.method(console, 'log', () => {});
         const free = [3000, 50300, 2000].map(freeOutput);
         assert.deepEqual(await summary(free, {[`${free[1].transaction_id}:${free[1].output_position}`]: ['valid-spend']}), {
