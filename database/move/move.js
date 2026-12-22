@@ -112,6 +112,10 @@ async function withMysql(connection, databaseName, fn) {
     }
 }
 
+// MySQL answers a table's size and row count as it last noted them, up to a day
+// ago: from here on this connection reads them as they are
+const readsNow = pool => pool.query('SET SESSION information_schema_stats_expiry = 0');
+
 const mysqlDatabases = pool => pool.query('SELECT schema_name AS name FROM information_schema.schemata').then(rows => rows.map(row => row.name));
 
 /**
@@ -664,6 +668,7 @@ export class DatabaseMove {
         const trial      = `${quoted(main)}.database_move_trial`;
         await withMysql(connection, undefined, async pool => {
             const names   = (await mysqlDatabases(pool)).filter(DatabaseMove._isOf(main));
+            await readsNow(pool);
             const [large] = await pool.query('SELECT table_name AS name FROM information_schema.tables WHERE table_schema IN (?) AND table_rows > ? LIMIT 1', [names, this.smallTable / 2]);
             if (!large) {
                 return;
@@ -1194,7 +1199,8 @@ export class DatabaseMove {
         }
         const connection = choice.connection('mysql');
         return withMysql(connection, undefined, async pool => {
-            const names  = (await mysqlDatabases(pool)).filter(DatabaseMove._isOf(mainDatabaseName(connection)));
+            const names    = (await mysqlDatabases(pool)).filter(DatabaseMove._isOf(mainDatabaseName(connection)));
+            await readsNow(pool);
             const [{size}] = names.length > 0 ? await pool.query('SELECT COALESCE(SUM(data_length + index_length), 0) AS size FROM information_schema.tables WHERE table_schema IN (?)', [names]) : [{size: 0}];
             return Number(size);
         });

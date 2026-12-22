@@ -153,6 +153,29 @@ after(async() => {
     fs.rmSync(base, {recursive: true, force: true});
 });
 
+// the first of these tests: the server counts a filled table again within some
+// seconds, but only after the tables the others leave it to count
+test('the size of a ledger on the server is what it is now, not what MySQL noted before', {skip}, async() => {
+    const node = place(true);
+    await onServer(node, async connection => {
+        const {database} = node.server;
+        const noted      = async() => Number((await connection.query('SELECT SUM(data_length) AS size FROM information_schema.tables WHERE table_schema = ?', [database]))[0][0].size);
+        await connection.query(`CREATE DATABASE \`${database}\``);
+        await connection.query(`CREATE TABLE \`${database}\`.filled (id INT AUTO_INCREMENT PRIMARY KEY, content LONGTEXT)`);
+        const empty = await noted();
+        for (let i = 0; i < 40; i++) {
+            await connection.query(`INSERT INTO \`${database}\`.filled (content) VALUES (REPEAT('x', 200000))`);
+        }
+        let size = 0;
+        for (let waited = 0; size < 4000000 && waited < 30; waited++) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            size = await new DatabaseMove().ledgerSize('mysql');
+        }
+        assert.ok(size >= 4000000, `${size}`);
+        assert.strictEqual(await noted(), empty, 'MySQL still answers what it noted');
+    });
+});
+
 test('to MySQL and back while the node writes: every row the same, the old copy put aside', {skip}, async t => {
     const node = place();
     const there = await switched(node, 'mysql');
