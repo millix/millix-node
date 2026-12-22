@@ -13,7 +13,7 @@ import {Pool as SqlitePool} from '../../../database/pool/pool';
 import Schema from '../../../database/repositories/schema';
 
 export const NODE   = 'mzPPDwP9BJvHXyvdoBSJJsCQViRTtPbcqA';
-export const SHARDS = ['AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M', 'qMoveTestShard5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2Mz'];
+export const SHARDS = process.env.MOVE_TEST_SHARDS ? process.env.MOVE_TEST_SHARDS.split(',') : ['AyAC3kjLtjM4vktAJ5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2M', 'qMoveTestShard5Xq6mbXKjzEqXoSsmGhhgjnkXUvjtF2Mz']; // MOVE_TEST_SHARDS: a real ledger's own
 const OWN           = /^(sqlite_|database_move|schema_information$)/;
 // amounts up to all the millix there is, dates, flags, text beyond ASCII, trailing spaces, nulls
 const TEXTS         = ['', 'a', 'A', 'a ', 'é', 'e\u0301', '漢字', '😀', '\'"\\%_', '{"a": [1, null]}', 'x'.repeat(5000)];
