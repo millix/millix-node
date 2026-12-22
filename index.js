@@ -174,7 +174,7 @@ const checkPIDFile = () => {
 
     return new Promise((resolve) => {
         if (!fs.existsSync(pidFile)) {
-            fs.writeFile(pidFile, process.pid, () => {
+            fs.writeFile(pidFile, String(process.pid), () => {
                 resolve();
             });
             return;
@@ -193,7 +193,7 @@ const checkPIDFile = () => {
                 processKilled = true;
                 console.log('zombie process killed, pid:', pid);
             }
-            fs.writeFile(pidFile, process.pid, () => {
+            fs.writeFile(pidFile, String(process.pid), () => {
                 setTimeout(() => resolve(replaced), processKilled ? 1000 : 0);
             });
         });

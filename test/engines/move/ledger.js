@@ -243,8 +243,8 @@ export async function digest(engine, folder, schemaFolder = folder, main) {
         const cursors  = engine === 'mysql' ? (await database.all('SELECT table_name AS name FROM information_schema.columns WHERE table_schema = DATABASE() AND column_name = \'row_cursor\'')).map(found => found.name) :
                          ['transaction', 'transaction_input', 'transaction_output', 'transaction_output_attribute'];
         for (const [table, {columns}] of Object.entries(tables)) {
-            if (['config', 'shard'].includes(table)) {
-                continue; // refilled at each start; where the files are is not the same
+            if (table === 'shard') {
+                continue; // where the files are is not the same
             }
             const cursor = cursors.includes(table) ? `, ${engine === 'mysql' ? 'row_cursor' : 'rowid'} AS row_cursor` : '';
             const rows   = await database.all(`SELECT ${columns.map(column => `\`${column.name}\``).join(', ')}${cursor} FROM \`${table}\``);

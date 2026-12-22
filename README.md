@@ -141,7 +141,7 @@ SET PERSIST log_bin_trust_function_creators = 1;
 ```
 Without it `switch_database` refuses with the reason `triggers`; with `p2` `true` it copies the ledger while the node is stopped, and needs no trigger.
 
-Not moved, because the node makes them again at every start: the job engine's database and the `config` table. The work queues and the validation proofs are SQLite files on both engines and stay where they are.
+Not moved, because the node makes it again at every start: the job engine's database. The work queues and the validation proofs are SQLite files on both engines and stay where they are.
 
 `scripts/mysql/import-sqlite.js --folder <its data folder>` copies the ledger of a stopped node into MySQL from the command line, for a node whose engine is set by environment.
 

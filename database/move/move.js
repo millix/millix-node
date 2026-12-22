@@ -45,9 +45,6 @@ const PROGRESS_TABLE = 'database_move_progress';
 const MARK_TABLE     = 'database_move';
 const MOVE_FOLDER    = 'database_move';
 const OLD_FOLDER     = 'database_old';
-// what the node empties and fills again at each start is not moved: this
-// table, and the job engine's database
-const LEFT_TABLES    = ['config'];
 // a table of at most this many rows is copied while the node is stopped: it
 // takes seconds, and needs no triggers
 const SMALL_TABLE    = 50000;
@@ -327,7 +324,7 @@ export class DatabaseMove {
                 sqlite: {engine: 'sqlite', file: pair.file},
                 mysql : {engine: 'mysql', options: {...connectionOptions(mysql, pair.database), connectionLimit: TABLES_STOPPED + 1}}
             };
-            pair.specs  = await this.worker.ask('open', {pair: pair.id, source: sides[from], target: sides[to], except: LEFT_TABLES});
+            pair.specs  = await this.worker.ask('open', {pair: pair.id, source: sides[from], target: sides[to]});
             pair.tables = pair.specs.map(spec => spec.table);
         }
     }

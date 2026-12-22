@@ -332,7 +332,7 @@ const pairs  = new Map();
  * primary key, or the unique columns of a table without one) and whether
  * MySQL keeps SQLite's rowid beside each row
  */
-async function describe(pair, except) {
+async function describe(pair) {
     const {source, target} = pair;
     const sqlite           = source instanceof SqliteSide ? source : target;
     const mysqlSide        = source instanceof SqliteSide ? target : source;
@@ -342,8 +342,8 @@ async function describe(pair, except) {
         mysqlColumns.has(tableName) || mysqlColumns.set(tableName, new Set());
         mysqlColumns.get(tableName).add(columnName);
     }
-    const tableList = (await sqlite.all('SELECT name FROM sqlite_master WHERE type = \'table\' AND name NOT LIKE \'sqlite_%\' ORDER BY name')).map(row => row.name).filter(name => !own.includes(name) && !except.includes(name));
-    const extra     = [...mysqlColumns.keys()].filter(name => !own.includes(name) && !except.includes(name) && !tableList.includes(name));
+    const tableList = (await sqlite.all('SELECT name FROM sqlite_master WHERE type = \'table\' AND name NOT LIKE \'sqlite_%\' ORDER BY name')).map(row => row.name).filter(name => !own.includes(name));
+    const extra     = [...mysqlColumns.keys()].filter(name => !own.includes(name) && !tableList.includes(name));
     if (extra.length > 0) {
         throw new Error(`table ${extra.join(', ')} is in MySQL only`);
     }
@@ -466,12 +466,12 @@ async function applyNotes(pair, spec, upTo) {
 }
 
 const actions = {
-    async open({pair: id, source, target, except}) {
+    async open({pair: id, source, target}) {
         const pair = {source: sideOf(source), target: sideOf(target), progress: new Map()};
         await pair.source.open();
         await pair.target.open();
         pairs.set(id, pair);
-        const specs = await describe(pair, except);
+        const specs = await describe(pair);
         for (const row of await pair.target.readProgress()) {
             pair.progress.set(row.table_name, {
                 last   : JSON.parse(row.last_key),
