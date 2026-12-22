@@ -25,9 +25,12 @@ export function settleDelay() {
 }
 
 // One stored copy of a transaction, final on this node: stable and not
-// invalid or a double spend.
+// invalid or a double spend. listSpendStanding supplies the output count
+// and whether any output is double spent instead of materializing them.
 export function isFinalRecord(stored, outputs) {
-    return stored?.is_stable === 1 && stored.status !== 3 && outputs.length > 0 && outputs.every(output => output.is_double_spend !== 1);
+    return stored?.is_stable === 1 && stored.status !== 3 && (outputs ?
+        outputs.length > 0 && outputs.every(output => output.is_double_spend !== 1) :
+        stored.output_count > 0 && stored.is_double_spend === 0);
 }
 
 // time: the signed date in ms. firstSeen: when this node stored it, in

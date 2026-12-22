@@ -951,6 +951,37 @@ test('a vacancy excluded by the preferred round remains usable by the watching p
     assert.equal(near.roundStats.priorityRequests, 1);
 });
 
+for (const excluded of [false, true]) {
+    test(`a blocked payment shares a vacancy with a settled payment only if the validator is eligible (excluded=${excluded})`, async t => {
+        let now = Date.now();
+        t.mock.method(Date, 'now', () => now);
+        const {consensus, requests, reads} = setupValidators(t, ['offered']);
+        const first = consensus.doValidateTransaction();
+        await select(reads[0], 'blocked');
+        const {ws, requestID} = requests[0];
+        requests[0].resolve({type: 'node_not_available', reason: 'capacity', notify_available: true, request_id: requestID});
+        await flush();
+        const second = consensus.doValidateTransaction();
+        await select(reads[1], 'settled');
+        const {blocked, settled} = consensus._consensusRoundState;
+        blocked.fundingBlocked = true;
+        assert.equal(settled.selectedForSettledInputs, true);
+        if (excluded) {
+            settled.consensus_round_node_discard.add(ws.nodeID);
+        }
+        now += 1000;
+        consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+        consensus.processTransactionValidationAvailable({request_id: requestID}, ws);
+        assert.deepEqual(requests.map(r => r.transactionID), ['blocked', excluded ? 'blocked' : 'settled']);
+        assert.equal(settled.roundStats.sharedVacancies || 0, excluded ? 0 : 1);
+        assert.equal(consensus._roundStatus(settled).votes, 0);
+        assert.equal(consensus._roundStatus(blocked).votes, 0);
+        assert.notEqual(requests[1].requestID, requestID);
+        consensus.clearState();
+        await Promise.all([first, second]);
+    });
+}
+
 test('a delayed vacancy can help a close round after the watcher fills its reserve slots', async t => {
     let now = Date.now();
     t.mock.method(Date, 'now', () => now);

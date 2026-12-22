@@ -3322,6 +3322,21 @@ export default class Transaction {
         });
     }
 
+    // Both engines store dates in seconds. Return one row per header,
+    // including headers without outputs (which cannot be final).
+    async listSpendStanding(transactionIDs) {
+        const rows = [];
+        for (const ids of _.chunk(transactionIDs, config.TRANSACTION_INPUT_MAX)) {
+            rows.push(...await this._allRows(`SELECT t.transaction_id, t.transaction_date, t.create_date,
+                t.status, t.is_stable, COUNT(o.output_position) AS output_count,
+                MAX(o.is_double_spend) AS is_double_spend
+                FROM \`transaction\` t LEFT JOIN transaction_output o ON o.transaction_id = t.transaction_id
+                WHERE t.transaction_id IN (${marks(ids)})
+                GROUP BY t.transaction_id`, ids));
+        }
+        return rows;
+    }
+
     getTransaction(transactionID, shardID) {
         return new Promise((resolve, reject) => {
             const {

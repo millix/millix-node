@@ -40,6 +40,8 @@ const ROUND_PROGRESS_INTERVAL = 30 * 1000;
 const BACKLOG_INTERVAL = 60 * 1000;
 const BACKLOG_TASK = 'wallet_transaction_consensus_backlog';
 const MAX_CONSENSUS_REJECTIONS = 4096;
+const FUNDING_SYNC_RETRY_MS = 60 * 1000;
+const FUNDING_SYNC_SEARCH_DEPTH = 512;
 // a peer vote on a spend rules winner (redecideSpend) no longer counts as
 // under way after this long
 const REDECISION_TIMEOUT = 30 * 60 * 1000;
@@ -119,6 +121,8 @@ export class WalletTransactionConsensus {
         this._nextWalletBacklogCheck                = 0;
         this._nextRejectedOutputCheck               = 0;
         this._stalledTransactions                   = new Map();
+        this._preferSettledAfterStall               = false;
+        this._fundingSync                           = {retryAt: new Map()};
         this._validatorBackoff                      = new Map();
         this._capacityWaiters                       = new Map();
         this._validationPrepareState                = {
@@ -181,6 +185,7 @@ export class WalletTransactionConsensus {
 
     stop() {
         this._clearLocalRetries();
+        this._fundingSync = null;
         task.removeTask('wallet_transaction_consensus_do_transaction_validation');
         task.removeTask(BACKLOG_TASK);
         this._backlogRead = null;
@@ -304,6 +309,7 @@ export class WalletTransactionConsensus {
     _rememberStall(transactionID, eligibleAt) {
         // Keep the history independent of wallet cleanup of the retry time.
         this._stalledTransactions.set(transactionID, eligibleAt + config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX);
+        this._preferSettledAfterStall = true;
     }
 
     /**
@@ -590,6 +596,12 @@ export class WalletTransactionConsensus {
                 // Record it before disputed history turns the miss into an abstention.
                 if (error?.cause === 'transaction_not_found') {
                     context.evidence?.missing.add(transactionID);
+                    // Only a missing input of a locally checked payment can
+                    // trigger wallet sync. A competitor index or a peer's
+                    // reported failure is not a funding reference.
+                    if (context.local && fundingDepth !== undefined) {
+                        context.missingFunding = transactionID;
+                    }
                 }
                 else if (context.evidence && error?.cause !== 'consensus_timeout') {
                     context.evidence.unavailable = true;
@@ -648,7 +660,7 @@ export class WalletTransactionConsensus {
         if (spendRulesActive()) {
             let standing;
             try {
-                standing = await this._readSpendStanding(candidates.map(candidate => candidate.transactionID));
+                standing = await this._rankingStanding(candidates.map(candidate => candidate.transactionID), context);
             }
             catch (error) {
                 return unavailable(targetID);
@@ -850,7 +862,10 @@ export class WalletTransactionConsensus {
         return job.background;
     }
 
-    _checkValidationTime({nodeID, validationSlot, proxyTimeStart, proxyTimeLimit}, depth) {
+    _checkValidationTime({nodeID, validationSlot, proxyTimeStart, proxyTimeLimit, fundingSync}, depth) {
+        if (fundingSync && fundingSync !== this._fundingSync) {
+            throw {cause: 'consensus_timeout', depth};
+        }
         if (nodeID || validationSlot) {
             const job = (validationSlot || this._transactionValidationState[nodeID])?.job;
             if (!job || !this._canContinueValidation(job)) {
@@ -990,7 +1005,9 @@ export class WalletTransactionConsensus {
                 context.evidence?.steps.add(transactionID);
                 return;
             }
-            if (depth >= config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX) {
+            // Only the isolated, non-voting sync search can look farther.
+            // No validation, local decision or proof uses that context.
+            if (depth >= (context.fundingSync ? FUNDING_SYNC_SEARCH_DEPTH : config.CONSENSUS_VALIDATION_REQUEST_DEPTH_MAX)) {
                 throw {cause: 'transaction_validation_max_depth', transaction_id_fail: transactionID};
             }
             if (unopposed && result?.valid && await this._reuseFundingResult(completed, pair, context, depth)) {
@@ -1971,13 +1988,19 @@ export class WalletTransactionConsensus {
         notice.expiresAt = Math.max(now, notice.earliestRetryAt) + VALIDATOR_POLL_INTERVAL;
         notice.stats.capacityNotifications++;
         const wake = () => {
-            // The watcher may have filled its last slot during the retry
-            // delay. Give another eligible round a chance before expiry.
-            if (round.yieldTo || !this._isNeedNodesInConsensusRound(round)) {
-                this._priorityRound(Date.now())?.requestPeerValidation(true);
+            const priority = this._priorityRound(Date.now());
+            const waiting = !round.yieldTo && this._isNeedNodesInConsensusRound(round);
+            // Give an uncovered vote on an independent payment first use
+            // of a vacancy before spending it on a blocked walk or a spare.
+            // Normal close-round priority and its return turn come first.
+            if (!priority && this._shareVacancy(ws, round)) {
+                return;
+            }
+            if (waiting) {
+                round.requestPeerValidation();
             }
             else {
-                round.requestPeerValidation();
+                priority?.requestPeerValidation(true);
             }
         };
         if (notice.earliestRetryAt > now) {
@@ -1992,6 +2015,27 @@ export class WalletTransactionConsensus {
         }
     }
 
+    _shareVacancy(ws, watcher) {
+        const covered = round => Object.keys(round.consensus_round_response[round.consensus_round_count]).length >= config.CONSENSUS_ROUND_NODE_COUNT;
+        const spare = watcher.yieldTo || covered(watcher);
+        if (!spare && !watcher.fundingBlocked) {
+            return false;
+        }
+        const now = Date.now();
+        for (const [id, round] of Object.entries(this._consensusRoundState)) {
+            const started = this._validationWatchDogState[id]?.timestamp;
+            if (round === watcher || !round.active || round.yieldTo || !round.requestPeerValidation || covered(round) ||
+                (started !== undefined && now - started >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX) ||
+                (!spare && (!round.selectedForSettledInputs || round.fundingBlocked))) {
+                continue;
+            }
+            if (round.requestPeerValidation(true, ws)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     _selectNodesForConsensusRound(numberOfNodes = config.CONSENSUS_ROUND_NODE_COUNT, excludeNodeSet = new Set(), transaction = null, poll = null) {
         // escrow transactions are validated only by nodes that know the
         // escrow rules
@@ -2003,6 +2047,9 @@ export class WalletTransactionConsensus {
         for (const ws of network.registeredClients) {
             const backoff = this._validatorBackoff?.get(ws.nodeID);
             const offered = this._hasCapacityHint(ws, backoff, now);
+            if (poll?.vacancy && (ws !== poll.vacancy || !offered)) {
+                continue;
+            }
             if (!offered && backoff?.retryAt > now) {
                 // Wake the round at the earliest capacity retry instead of
                 // waiting another full poll interval or starting a timer per peer.
@@ -2184,7 +2231,7 @@ export class WalletTransactionConsensus {
 
     // No peer slot, proxy bodies or cached votes. A negative result must
     // come from the signed history we can verify on this node right now.
-    async _localSpendFailure(pair, parent, payloadVerified = false) {
+    async _localSpendFailure(pair, parent, payloadVerified = false, round = null) {
         if (pair.unreliable) {
             throw {cause: 'peer_error', transaction_id_fail: pair.transaction.transaction_id};
         }
@@ -2203,6 +2250,13 @@ export class WalletTransactionConsensus {
         }
         catch (failure) {
             if (!provesInvalidSpend(failure)) {
+                if (round?.active && this._consensusRoundState[id] === round &&
+                    (context.missingFunding || failure?.cause === 'transaction_validation_max_depth')) {
+                    round.fundingBlocked = true;
+                    if (round.is_wallet_transaction || config.MODE_NODE_SYNC_FULL) {
+                        this._recoverFunding(id, context.missingFunding, failure.transaction_id_fail);
+                    }
+                }
                 throw failure;
             }
             // The ordinary walk stops at the first failure. If a previously
@@ -2234,6 +2288,56 @@ export class WalletTransactionConsensus {
             if (!context.work.uncacheable && failure.message !== 'transaction_date_invalid') {
                 return failure;
             }
+        }
+    }
+
+    // Sync is advisory. Never reuse a probe's result, evidence or depth
+    // budget in a vote. Only the normal sync queue can store a missing body.
+    _recoverFunding(paymentID, missing, boundary) {
+        const sync = this._fundingSync;
+        if (!sync) {
+            return;
+        }
+        const now = Date.now();
+        for (const [id, until] of sync.retryAt) {
+            if (until <= now) {
+                sync.retryAt.delete(id);
+            }
+        }
+        const enqueue = id => {
+            if (id && sync === this._fundingSync && !sync.retryAt.has(id)) {
+                sync.retryAt.set(id, Date.now() + FUNDING_SYNC_RETRY_MS);
+                walletSync.add(id, {priority: 1});
+                console.log('[wallet-transaction-consensus-status] funding sync requested', id, 'for', paymentID);
+            }
+        };
+        if (missing) {
+            enqueue(missing);
+        }
+        else if (boundary && !sync.running && !sync.retryAt.has(boundary)) {
+            // Keep the original root so that a losing competitor does not
+            // end the search before we reach its sibling's funding.
+            sync.retryAt.set(boundary, now + FUNDING_SYNC_RETRY_MS);
+            sync.running = this._findMissingFunding(sync, paymentID).then(enqueue)
+                .catch(error => console.error('[wallet-transaction-consensus] funding lookup failed', paymentID, error))
+                .finally(() => sync.running = null);
+        }
+    }
+
+    async _findMissingFunding(sync, paymentID) {
+        const context = this._createValidationContext(null, {
+            proxyTimeStart: Date.now(), proxyTimeLimit: config.CONSENSUS_VALIDATION_WAIT_TIME_MAX
+        });
+        context.local = {};
+        context.fundingSync = sync;
+        try {
+            await this._validateSpend(paymentID, context, 0);
+        }
+        catch (error) {
+            if (error instanceof Error) {
+                throw error;
+            }
+            return context.missingFunding;
         }
     }
 
@@ -2477,7 +2581,7 @@ export class WalletTransactionConsensus {
             // A spend rules winner under a peer vote (redecideSpend) asks
             // the peers even when a final spend here disproves it.
             const failure = await this._redecisionCheck(transactionID, pair) ? undefined :
-                            await this._localSpendFailure(pair, null, true).catch(() => undefined);
+                            await this._localSpendFailure(pair, null, true, consensusData).catch(() => undefined);
             if (failure && isCurrentRound() && consensusData.active) {
                 await this._commitVerdict(() => {
                     if (isCurrentRound() && consensusData.active) {
@@ -2504,7 +2608,7 @@ export class WalletTransactionConsensus {
                         }, delay);
                     }
                 };
-                const requestPeerValidation = (firstPick = false) => {
+                const requestPeerValidation = (firstPick = false, vacancy = null) => {
                     console.log('[wallet-transaction-consensus-validation] requesting peer for validation.');
                     if (!isCurrentRound() || !consensusData.active || this._yieldingWalletSlot(transactionID, consensusData) ||
                         !this._isNeedNodesInConsensusRound(consensusData)) {
@@ -2523,7 +2627,7 @@ export class WalletTransactionConsensus {
                             }
                         }
                     }
-                    const poll = {delay: VALIDATOR_POLL_INTERVAL};
+                    const poll = {delay: VALIDATOR_POLL_INTERVAL, vacancy};
                     const [selectedWS] = this._selectNodesForConsensusRound(1, this._excludedValidators(consensusData), transaction, poll);
                     const stats = this._getRoundStats(consensusData);
 
@@ -2538,6 +2642,9 @@ export class WalletTransactionConsensus {
 
                     if (firstPick && !consensusData.deferredForPriority) {
                         stats.priorityRequests = (stats.priorityRequests || 0) + 1;
+                    }
+                    if (vacancy) {
+                        stats.sharedVacancies = (stats.sharedVacancies || 0) + 1;
                     }
                     delete consensusData.deferredForPriority;
                     console.log('[wallet-transaction-consensus-validation] new node selected for consensus ', selectedWS.nodeID);
@@ -3195,32 +3302,48 @@ export class WalletTransactionConsensus {
             .filter(Boolean);
     }
 
+    // Repeated conflicts in a single walk often involve exactly the same
+    // spenders. Only ranking may reuse these rows. Finality checks before a
+    // local rejection or commit always read again.
+    async _rankingStanding(ids, context) {
+        let snapshot = context.standing;
+        if (!snapshot?.unchanged()) {
+            snapshot = context.standing = {unchanged: this._captureValidationRevisions(), rows: new Map()};
+        }
+        const missing = ids.filter(id => !snapshot.rows.has(id));
+        if (missing.length) {
+            const fresh = await this._readSpendStanding(missing);
+            if (!snapshot.unchanged()) {
+                // A write during the read invalidates earlier hits too.
+                return missing.length === ids.length ? fresh : this._readSpendStanding(ids);
+            }
+            for (const [id, row] of fresh) {
+                snapshot.rows.set(id, row);
+            }
+        }
+        return new Map(ids.map(id => [id, snapshot.rows.get(id)]));
+    }
+
     // For each spend: final, if some stored copy here is final; rejected, if
     // some stored copy is invalid or a double spend; firstSeen, the earliest
     // create_date of its copies, or null when this node has not stored it;
     // date, its signed date in seconds as stored, or null. A read error
     // rejects.
     async _readSpendStanding(transactionIDs) {
-        const repositories = this._transactionRepositories();
-        const standing = new Map();
-        for (const id of transactionIDs) {
-            const known = {final: false, rejected: false, firstSeen: null, date: null};
-            for (const repository of repositories) {
-                const [stored, outputs] = await Promise.all([repository.getTransaction(id), repository.getTransactionOutputs(id)]);
-                if (stored) {
-                    known.final ||= isFinalRecord(stored, outputs);
-                    known.rejected ||= stored.status === 3 || outputs.some(output => output.is_double_spend === 1);
-                    if (Number.isFinite(stored.create_date)) {
-                        known.firstSeen = Math.min(known.firstSeen ?? Infinity, stored.create_date);
-                    }
-                    // getTransaction gives the date as a Date
-                    const date = stored.transaction_date == null ? NaN : Math.floor(new Date(stored.transaction_date).getTime() / 1000);
-                    if (Number.isFinite(date)) {
-                        known.date ??= date;
-                    }
+        const standing = new Map(transactionIDs.map(id => [id, {final: false, rejected: false, firstSeen: null, date: null}]));
+        // Keep shard zero first in case a transaction moves while we read.
+        for (const repository of this._transactionRepositories()) {
+            for (const stored of await repository.listSpendStanding(transactionIDs)) {
+                const known = standing.get(stored.transaction_id);
+                known.final ||= isFinalRecord(stored);
+                known.rejected ||= stored.status === 3 || stored.is_double_spend === 1;
+                if (Number.isFinite(stored.create_date)) {
+                    known.firstSeen = Math.min(known.firstSeen ?? Infinity, stored.create_date);
+                }
+                if (Number.isFinite(stored.transaction_date)) {
+                    known.date ??= stored.transaction_date;
                 }
             }
-            standing.set(id, known);
         }
         return standing;
     }
@@ -3859,7 +3982,11 @@ export class WalletTransactionConsensus {
         console.log('[wallet-transaction-consensus-status] get wallet unstable transactions');
         // Keep one slot on the oldest work. Avoid spending every other slot
         // on its descendants when a payment with settled funding can run.
-        if (Object.values(this._consensusRoundState).some(round => round.active && !round.selectedForSettledInputs)) {
+        // After a timeout give a settled payment one turn even when the
+        // other slot is already on settled work. Then restore oldest-first.
+        if (this._preferSettledAfterStall ||
+            Object.values(this._consensusRoundState).some(round => round.active && !round.selectedForSettledInputs)) {
+            this._preferSettledAfterStall = false;
             const ready = await this._findPendingTransaction(reservations, true, true);
             if (ready?.[0] || reservations !== this._validationReservations) {
                 return ready;
@@ -3983,10 +4110,17 @@ export class WalletTransactionConsensus {
         return now - round.roundStartedAt >= windows * config.CONSENSUS_VALIDATION_WAIT_TIME_MAX;
     }
 
-    _findHandoffTransaction(reservations, round) {
+    async _findHandoffTransaction(reservations, round) {
         // A round with substantial votes only yields to untried work with
         // settled funding. Apply the same test under the selection mutex.
-        return this._findPendingTransaction(reservations, true, firstRoundVotes(round) > 2);
+        const requireSettled = firstRoundVotes(round) > 2;
+        if (requireSettled || round.fundingBlocked) {
+            const ready = await this._findPendingTransaction(reservations, true, true);
+            if (requireSettled || ready?.[0] || reservations !== this._validationReservations) {
+                return ready;
+            }
+        }
+        return this._findPendingTransaction(reservations, true);
     }
 
     // Probe on the selection task, never block the watchdog on SQL.
