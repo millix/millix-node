@@ -3,8 +3,8 @@ import {DEFAULT_PROOF_CACHE_MIB} from './validation-cache';
 const const_value_default = {
     'MODE_DEBUG'                : false,
     'MODE_TEST_NETWORK'         : false,
-    'NODE_MILLIX_BUILD_DATE'    : 1797856568,
-    'NODE_MILLIX_VERSION'       : '1.27.3',
+    'NODE_MILLIX_BUILD_DATE'    : 1797953207,
+    'NODE_MILLIX_VERSION'       : '1.27.4',
     'DATA_BASE_DIR_MAIN_NETWORK': './millix',
     'DATA_BASE_DIR_TEST_NETWORK': './millix-testnet',
     'DEBUG_LOG_FILTER'          : [],
