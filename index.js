@@ -211,9 +211,13 @@ logger.initialize().then(() => {
         .then(() => db.initialize())
         .then(() => configLoader.cleanConfigsFromDatabase())
         .then(() => configLoader.load(false))
-        .then(() => services.initialize())
         .then(() => {
+            // not after the services: with no wallet made by itself they
+            // wait for the user to unlock theirs
             databaseMove.opened();
+            return services.initialize();
+        })
+        .then(() => {
             logManager.logSize = 1000;
             if (config.MODE_TEST) {
                 request.post('http://' + config.NODE_TEST_HOST + ':' + config.NODE_TEST_PORT + '/ytgY8lWDDcEwL3PN', //node_register
