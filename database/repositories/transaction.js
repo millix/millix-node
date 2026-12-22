@@ -14,6 +14,7 @@ import wallet from '../../core/wallet/wallet';
 import walletUtils, {UNBOUND_SIGNER_STATUS} from '../../core/wallet/wallet-utils';
 import {settleDelay} from '../../core/wallet/spend-rules';
 import {settledInputsSQL} from './eligible-backlog';
+import {noLiveSpendSQL} from './live-spend';
 import runTransaction from '../pool/run-transaction.cjs';
 import competingInputs from './sqlite-competing-inputs.cjs';
 import ledgerAuditSQL from './ledger-audit-sql.cjs';
@@ -56,6 +57,12 @@ export default class Transaction {
 
     setNormalizationRepository(repository) {
         this.normalizationRepository = repository;
+    }
+
+    // no stored spend, here or in an attached shard zero, holds the output
+    // (live-spend.js): a free output and a balance count only such outputs
+    _noLiveSpend(output) {
+        return noLiveSpendSQL(output, this.database.shardZero);
     }
 
     setAddressRepository(repository) {
@@ -187,7 +194,8 @@ export default class Transaction {
             this.database.get('SELECT COALESCE(SUM(AMOUNT), 0) as amount FROM transaction_output ' +
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND transaction_output.is_stable = ' + (stable ? 1 : 0) +
-                              ' AND is_spent = 0 AND is_double_spend = 0 AND `transaction`.status != 3 AND transaction_output.status != 3 AND transaction_output.address not like "%' + config.ADDRESS_VERSION_NFT + '%" AND transaction_output.address not like "%' + config.ADDRESS_VERSION_BRIDGE + '%"', [keyIdentifier],
+                              ' AND is_spent = 0 AND is_double_spend = 0 AND `transaction`.status != 3 AND transaction_output.status != 3 AND transaction_output.address not like "%' + config.ADDRESS_VERSION_NFT + '%" AND transaction_output.address not like "%' + config.ADDRESS_VERSION_BRIDGE + '%"' +
+                              ' AND ' + this._noLiveSpend('transaction_output'), [keyIdentifier],
                 (err, row) => {
                     resolve(row ? row.amount || 0 : 0);
                 });
@@ -197,7 +205,8 @@ export default class Transaction {
     getAddressBalance(address, stable) {
         return new Promise((resolve) => {
             this.database.get('SELECT COALESCE(SUM(AMOUNT), 0) as amount FROM transaction_output INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
-                              'WHERE address=? AND transaction_output.is_stable = ' + (stable ? 1 : 0) + ' AND is_spent = 0 AND is_double_spend = 0 AND `transaction`.status != 3 AND transaction_output.address not like "%' + config.ADDRESS_VERSION_NFT + '%" AND transaction_output.address not like "%' + config.ADDRESS_VERSION_BRIDGE + '%"', [address],
+                              'WHERE address=? AND transaction_output.is_stable = ' + (stable ? 1 : 0) + ' AND is_spent = 0 AND is_double_spend = 0 AND `transaction`.status != 3 AND transaction_output.address not like "%' + config.ADDRESS_VERSION_NFT + '%" AND transaction_output.address not like "%' + config.ADDRESS_VERSION_BRIDGE + '%"' +
+                              ' AND ' + this._noLiveSpend('transaction_output'), [address],
                 (err, row) => {
                     resolve(row ? row.amount || 0 : 0);
                 });
@@ -3032,7 +3041,8 @@ export default class Transaction {
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND is_spent = 0 AND transaction_output.is_stable = 1 AND is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +
-                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%"',
+                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%" ' +
+                              'AND ' + this._noLiveSpend('transaction_output'),
                 [
                     addressKeyIdentifier,
                     now
@@ -3070,6 +3080,7 @@ export default class Transaction {
                               'WHERE transaction_output.address_key_identifier=? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 AND transaction_output.is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%" ' +
+                              'AND ' + this._noLiveSpend('transaction_output') + ' ' +
                               cursor +
                               `ORDER BY transaction_output.amount ${direction}, transaction_output.transaction_id ${direction}, transaction_output.output_position ${direction} LIMIT ?`,
                 parameters, (err, rows) => err ? reject(err) : resolve(rows));
@@ -3083,7 +3094,8 @@ export default class Transaction {
                               'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
                               'WHERE transaction_output.address_key_identifier=? AND is_spent = 0 AND transaction_output.is_stable = 1 AND is_double_spend = 0 AND transaction_output.status != 3 AND `transaction`.transaction_date < ? ' +
                               'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_NFT + '%" ' +
-                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%"',
+                              'AND transaction_output.address NOT LIKE "%' + config.ADDRESS_VERSION_BRIDGE + '%" ' +
+                              'AND ' + this._noLiveSpend('transaction_output'),
                 [
                     addressKeyIdentifier,
                     now

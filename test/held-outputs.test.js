@@ -73,12 +73,13 @@ describe('the free output filter', () => {
 
     // a validator over spenders by output, with given verdicts. every spend
     // is stored pending and was seen in time, but those named in rejected,
-    // which this node stored as rejected
-    function stubbed(t, spenders, verdict, rejected = []) {
+    // which this node stored as rejected, and those named in final, stored
+    // final
+    function stubbed(t, spenders, verdict, rejected = [], final = []) {
         const consensus = new WalletTransactionConsensus();
         t.mock.method(console, 'log', () => {});
         t.mock.method(consensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
-            final    : false,
+            final    : final.includes(id),
             rejected : rejected.includes(id),
             firstSeen: Math.floor(Date.now() / 1000),
             date     : Math.floor(Date.now() / 1000)
@@ -107,8 +108,21 @@ describe('the free output filter', () => {
                 bad    : {cause: 'transaction_invalid_amount', transaction_id_fail: id},
                 double : {cause: 'transaction_double_spend', transaction_id_fail: id}
             }[id];
-        });
+        }, ['unknown', 'future', 'bad', 'double']);
         assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), [outputs[2]]);
+    });
+
+    test('leaves out an output while a spend proven invalid is still undecided here: pending, final, or at a peer vote', async t => {
+        const four = [...outputs, {transaction_id: 'd', output_position: 0}];
+        const {consensus} = stubbed(t, {'a:0': ['pending'], 'b:0': ['final'], 'c:0': ['voted'], 'd:0': ['settled']}, async id => {
+            throw {cause: 'transaction_double_spend', transaction_id_fail: id};
+        }, ['voted', 'settled'], ['final']);
+        // a vote under way, its spend still stored as rejected
+        consensus._redecisions = new Map([['voted', {transaction_id: 'voted', state: 'pending', demoted: [], started_at: Date.now(), finished_at: null}]]);
+        assert.deepEqual(await consensus.createFreeOutputFilter()(four), [four[3]]);
+        // the vote ends with the spend rejected: the output is free
+        consensus._redecisions.get('voted').state = 'rejected';
+        assert.deepEqual(await consensus.createFreeOutputFilter()(four), four.slice(2));
     });
 
     test('checks spends, both ways, for one TRANSACTION_TIME_LIMIT_PROXY in all, then leaves out the outputs it did not reach', async t => {
@@ -118,7 +132,7 @@ describe('the free output filter', () => {
         const {consensus, validate} = stubbed(t, {'a:0': ['first'], 'b:0': ['second'], 'c:0': ['third']}, async id => {
             clock += config.TRANSACTION_TIME_LIMIT_PROXY * 0.4;
             throw {cause: 'transaction_double_spend', transaction_id_fail: id};
-        });
+        }, ['first', 'second', 'third']);
         // first: disproved both ways; second: as this node ranks spends
         // only, then the time is up
         assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), outputs.slice(0, 1));
@@ -146,12 +160,12 @@ describe('the free output filter', () => {
         assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), [outputs[0], outputs[2]]);
     });
 
-    test('keeps every output when the spenders cannot be looked up, as before the check', async t => {
+    test('leaves out every output when the spenders cannot be looked up', async t => {
         const {consensus, validate} = stubbed(t, {}, async () => {});
         consensus._lookupSpenders.mock.mockImplementation(async () => {
             throw {cause: 'peer_error', transaction_id_fail: null};
         });
-        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), outputs);
+        assert.deepEqual(await consensus.createFreeOutputFilter()(outputs), []);
         assert.equal(validate.mock.callCount(), 0);
     });
 });
@@ -268,12 +282,12 @@ describe('a payment of an nft', () => {
     test('pays its fee with the smallest outputs no stored spend still holds', async t => {
         const KEY     = '1WalletKeyAAAAAAAAAAAAAAAAAAAAAAAA';
         const nft     = {transaction_id: 'nft-parent', output_position: 0, amount: 1};
-        const free    = ['held', 'clear', 'contested', 'large'].map((id, i) => ({
+        const free    = ['held', 'clear', 'undecided', 'contested', 'large'].map((id, i) => ({
             transaction_id : id,
             output_position: 0,
             amount         : id === 'large' ? 5000 : 1000 + i
         }));
-        const spenders = {'held:0': ['valid-spend'], 'contested:0': ['losing-spend']};
+        const spenders = {'held:0': ['valid-spend'], 'undecided:0': ['pending-spend'], 'contested:0': ['losing-spend']};
         const restore  = stubRepositories({
             transaction: {
                 listTransactionOutput         : async () => [nft],
@@ -290,13 +304,14 @@ describe('a payment of an nft', () => {
         wallet.defaultKeyIdentifier = KEY;
         t.after(() => wallet.defaultKeyIdentifier = key);
         const validate = t.mock.method(walletTransactionConsensus, '_validateTransaction', async id => {
-            if (id === 'losing-spend') {
+            if (id !== 'valid-spend') {
                 throw {cause: 'transaction_double_spend', transaction_id_fail: id};
             }
         });
-        // both stored pending, seen in time
+        // seen in time; stored pending, but the losing spend, stored as
+        // rejected
         t.mock.method(walletTransactionConsensus, '_readSpendStanding', async ids => new Map(ids.map(id => [id, {
-            final: false, rejected: false, firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
+            final: false, rejected: id === 'losing-spend', firstSeen: Math.floor(Date.now() / 1000), date: Math.floor(Date.now() / 1000)
         }])));
 
         const used = await sendWithData.getTransactionOutputToSpend({
@@ -305,9 +320,11 @@ describe('a payment of an nft', () => {
             transaction_output_fee      : {amount: 1500},
             transaction_output_list     : [{amount: 1}]
         });
+        // a pending spend holds its output though it is proven invalid; the
+        // losing spend, rejected here, holds nothing
         assert.deepEqual(used.map(o => o.transaction_id), ['nft-parent', 'clear', 'contested']);
-        // the losing spend holds nothing: checked again with finality set aside
-        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'losing-spend', 'losing-spend']);
+        // each checked again with finality set aside
+        assert.deepEqual(validate.mock.calls.map(call => call.arguments[0]), ['valid-spend', 'pending-spend', 'pending-spend', 'losing-spend', 'losing-spend']);
     });
 });
 
@@ -357,6 +374,59 @@ describe('a spend stored as rejected that still validates', () => {
         const redecide = t.mock.method(consensus, 'redecideSpend');
         assert.deepEqual(await consensus.createFreeOutputFilter()([output(funding), output(funding, 1)]), [output(funding)]);
         assert.equal(redecide.mock.callCount(), 0);
+    });
+});
+
+// Dec 22: 17 outputs a node counted as 17,000 stable were marked unspent
+// while a final or pending spend there still spent them (a reset of a
+// source, or the startup checkup, frees every output of a transaction). Such
+// an output is neither free nor counted until every spend of it is rejected
+// here.
+describe('an output marked unspent that a stored spend still holds', () => {
+    const keyOf = o => `${o.transaction_id}:${o.output_position}`;
+
+    test('counts in no balance and is not free until every spend of it is rejected here', {timeout: 30000}, async t => {
+        const {main, address, funding, input, refresh, markInvalid, consensus, update} = await setup(t);
+        t.mock.method(console, 'log', () => {});
+        const owner  = address.address_key_identifier;
+        const amount = input(funding).amount;
+        const unmark = () => update('UPDATE transaction_output SET is_spent = 0, spent_date = NULL WHERE transaction_id = ?', funding.transaction_id);
+        const state  = async () => ({
+            page   : (await main.listFreeOutputPage(owner, {limit: 10})).map(keyOf).sort(),
+            all    : (await main.getFreeOutput(owner)).map(keyOf).sort(),
+            count  : await main.countWalletFreeOutput(owner),
+            balance: await main.getWalletBalance(owner, true)
+        });
+        const spent   = keyOf(output(funding));
+        const base    = await state();
+        assert.ok(base.page.includes(spent) && base.all.includes(spent));
+        const without = {
+            page   : base.page.filter(key => key !== spent),
+            all    : base.all.filter(key => key !== spent),
+            count  : base.count - 1,
+            balance: base.balance - amount
+        };
+
+        // a pending spend
+        const first = await refresh([input(funding)]);
+        await unmark();
+        assert.deepEqual(await state(), without);
+
+        // rejected here: free again
+        await markInvalid(first);
+        await unmark();
+        assert.deepEqual(await state(), base);
+
+        // another spend, final here: the output is spent, what it received
+        // counts
+        const second = await refresh([input(funding)]);
+        await consensus._persistValid(second.transaction_id, second);
+        await unmark();
+        const received = second.transaction_output_list.filter(item => item.address_key_identifier === owner);
+        const after    = await state();
+        assert.ok(!after.page.includes(spent) && !after.all.includes(spent));
+        assert.equal(after.count, without.count + received.length);
+        assert.equal(after.balance, without.balance + _.sumBy(received, 'amount'));
     });
 });
 

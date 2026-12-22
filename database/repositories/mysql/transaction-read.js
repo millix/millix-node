@@ -9,6 +9,7 @@ import cache from '../../../core/cache';
 import {UNBOUND_SIGNER_STATUS} from '../../../core/wallet/wallet-utils';
 import {settleDelay} from '../../../core/wallet/spend-rules';
 import {settledInputsSQL} from '../eligible-backlog';
+import {noLiveSpendSQL} from '../live-spend';
 import {singleValidationQuery} from '../validation-metadata';
 
 // SQLite's LIKE ignores the case of ASCII letters; the tables' own collation
@@ -122,13 +123,15 @@ export default Base => class TransactionReadMysql extends Base {
     // by the index, and each one's transaction by its key, also for a wallet
     // holding most of the outputs (where the optimizer would read every
     // transaction, or every output: FORCE INDEX keeps the read to the
-    // wallet's own outputs)
+    // wallet's own outputs). an output a stored spend still holds counts for
+    // nothing (live-spend.js): one probe of transaction_input_spent_output
+    // for each output
     getWalletBalance(keyIdentifier, stable) {
         return this.database.query(
             'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o FORCE INDEX (transaction_output_wallet_balance) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address_key_identifier = ? AND o.is_stable = ? AND o.is_spent = 0 AND o.is_double_spend = 0 ' +
-            `AND t.status <> 3 AND o.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE}`,
+            `AND t.status <> 3 AND o.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE} AND ${this._noLiveSpend('o')}`,
             [keyIdentifier, stable ? 1 : 0, ...addressExclusions()]
         ).then(([row]) => row ? amountOf(row.amount) || 0 : 0);
     }
@@ -142,7 +145,7 @@ export default Base => class TransactionReadMysql extends Base {
             'SELECT COALESCE(SUM(o.amount), 0) AS amount FROM transaction_output o FORCE INDEX (transaction_output_address_balance) ' +
             'STRAIGHT_JOIN `transaction` t ON t.transaction_id = o.transaction_id ' +
             'WHERE o.address = ? AND o.is_stable = ? AND o.is_spent = 0 AND o.is_double_spend = 0 ' +
-            `AND t.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE}`,
+            `AND t.status <> 3 AND o.address ${ADDRESS_NOT_LIKE} AND o.address ${ADDRESS_NOT_LIKE} AND ${this._noLiveSpend('o')}`,
             [address, stable ? 1 : 0, ...addressExclusions()]
         ).then(([row]) => row ? amountOf(row.amount) || 0 : 0);
     }
@@ -876,7 +879,7 @@ export default Base => class TransactionReadMysql extends Base {
             'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
             'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
             'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
-            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE}`,
+            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE} AND ${this._noLiveSpend('transaction_output')}`,
             [addressKeyIdentifier, Math.floor(ntp.now().getTime() / 1000), ...addressExclusions()]
         ).catch(() => undefined);
     }
@@ -909,6 +912,7 @@ export default Base => class TransactionReadMysql extends Base {
             'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
             'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
             `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE} ` +
+            `AND ${this._noLiveSpend('transaction_output')} ` +
             cursor +
             `ORDER BY transaction_output.amount ${direction}, transaction_output.transaction_id ${direction}, transaction_output.output_position ${direction} LIMIT ?`,
             parameters
@@ -923,7 +927,7 @@ export default Base => class TransactionReadMysql extends Base {
             'INNER JOIN `transaction` ON `transaction`.transaction_id = transaction_output.transaction_id ' +
             'WHERE transaction_output.address_key_identifier = ? AND transaction_output.is_spent = 0 AND transaction_output.is_stable = 1 ' +
             'AND transaction_output.is_double_spend = 0 AND transaction_output.status <> 3 AND `transaction`.transaction_date < ? ' +
-            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE}`,
+            `AND transaction_output.address ${ADDRESS_NOT_LIKE} AND transaction_output.address ${ADDRESS_NOT_LIKE} AND ${this._noLiveSpend('transaction_output')}`,
             [addressKeyIdentifier, Math.floor(ntp.now().getTime() / 1000), ...addressExclusions()]
         ).then(([row]) => amountOf(row.count));
     }

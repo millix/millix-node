@@ -1239,10 +1239,12 @@ export class WalletTransactionConsensus {
     // here set aside (settleOutput), as a node that finalized another spend
     // ranks its spenders. One TRANSACTION_TIME_LIMIT_PROXY covers all of it.
     // An output stays out unless every spender is proven invalid in time
-    // both ways, and when a proxy rejected a payment of it this run
-    // (wallet.isProxyHeldOutput). A failed lookup keeps every output, as
-    // before this check. When this node's ledger disagrees with an output's
-    // winner, the winner goes to a peer vote (redecideSpend).
+    // both ways and stored here as rejected, none of them at a peer vote, and
+    // when a proxy rejected a payment of it this run
+    // (wallet.isProxyHeldOutput): while its spends are being decided it is
+    // not free. A failed lookup leaves every output out. When this node's
+    // ledger disagrees with an output's winner, the winner goes to a peer
+    // vote (redecideSpend).
     createFreeOutputFilter() {
         // finality counted: the proof each spender is invalid, or null
         const disproofs = new Map();
@@ -1305,13 +1307,20 @@ export class WalletTransactionConsensus {
                 if (settlement.needed) {
                     await this.redecideSpend(settlement.winner, {output: input, reason: 'wallet'});
                 }
-                return holder ?? settlement.winner ?? (settlement.undecided ? 'a spend not yet checked' : null);
+                return holder ?? settlement.winner ?? undecidedHere(ids, standing) ?? (settlement.undecided ? 'a spend not yet checked' : null);
             }
             catch (error) {
                 console.log('[wallet-transaction-consensus] could not settle the spenders of a free output', outputKey(input), error);
-                return holder;
+                return holder ?? 'a spend not yet settled';
             }
         };
+        // A spend this node has not decided against holds the output even
+        // when it is proven invalid now: one final or pending here, or at a
+        // peer vote. Its output is free once the node stores it as rejected.
+        const undecidedHere = (ids, standing) => ids.find(id => {
+            const known = standing.get(id);
+            return known.final || !known.rejected || this._isUnderRedecision(this._redecisions?.get(id));
+        }) ?? null;
 
         return async outputs => {
             if (!outputs.length) {
@@ -1326,8 +1335,9 @@ export class WalletTransactionConsensus {
                 byOutput = await this._lookupSpenders(inputs, null);
             }
             catch (error) {
-                console.log('[wallet-transaction-consensus] could not look up the spenders of the free outputs', error);
-                return outputs;
+                // Not knowing who spends them, the node cannot say they are free.
+                console.log(`[wallet-transaction-consensus] ${outputs.length} free outputs left out, their spenders could not be looked up`, error);
+                return [];
             }
             const free = [];
             const held = [];
