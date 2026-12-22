@@ -1,5 +1,6 @@
 import database from '../../database/database';
 import Endpoint from '../endpoint';
+import databaseMove from '../../database/move/move';
 import server from '../server';
 import network from '../../net/network';
 import ntp from '../../core/ntp';
@@ -21,6 +22,13 @@ class _FAow0eot8ZejZUTJ extends Endpoint {
      * @param res
      */
     handler(app, req, res) {
+        if (databaseMove.isMoving) {
+            return res.status(409).send({
+                api_status : 'fail',
+                api_message: 'the ledger is being moved to another database'
+            });
+        }
+
         const shardID        = req.query.p0;
         const shardAttribute = req.query.p1 ? JSON.parse(req.query.p1) : {};
         if (!shardID) {

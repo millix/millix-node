@@ -17,8 +17,7 @@ export function isMysql() {
 /**
  * the name of the node's main MySQL database (shard zero)
  */
-export function mainDatabaseName() {
-    const connection = config.DATABASE_CONNECTION;
+export function mainDatabaseName(connection = config.DATABASE_CONNECTION) {
     return connection.DATABASE || (config.MODE_TEST_NETWORK ? connection.DATABASE_TEST_NETWORK : connection.DATABASE_MAIN_NETWORK);
 }
 
@@ -27,16 +26,15 @@ export function mainDatabaseName() {
  * a MySQL database's name need not be (it is a folder's name on the
  * server), so the name is made from a hash of the id.
  */
-export function shardDatabaseName(shardID) {
-    return `${mainDatabaseName()}_shard_${crypto.createHash('sha256').update(String(shardID)).digest('hex').substring(0, 24)}`;
+export function shardDatabaseName(shardID, connection) {
+    return `${mainDatabaseName(connection)}_shard_${crypto.createHash('sha256').update(String(shardID)).digest('hex').substring(0, 24)}`;
 }
 
-export function jobEngineDatabaseName() {
-    return `${mainDatabaseName()}_job_engine`;
+export function jobEngineDatabaseName(connection) {
+    return `${mainDatabaseName(connection)}_job_engine`;
 }
 
-export function readPasswordFile() {
-    const connection = config.DATABASE_CONNECTION;
+export function readPasswordFile(connection = config.DATABASE_CONNECTION) {
     if (connection.PASSWORD_FILE && !connection.PASSWORD) {
         connection.PASSWORD = fs.readFileSync(connection.PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '');
     }

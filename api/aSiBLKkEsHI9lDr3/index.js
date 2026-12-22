@@ -1,5 +1,6 @@
 import database from '../../database/database';
 import Endpoint from '../endpoint';
+import databaseMove from '../../database/move/move';
 import path from 'path';
 import os from 'os';
 import config from '../../core/config/config';
@@ -26,6 +27,13 @@ class _aSiBLKkEsHI9lDr3 extends Endpoint {
      * @param res
      */
     handler(app, req, res) {
+        if (databaseMove.isMoving) {
+            return res.status(409).send({
+                api_status : 'fail',
+                api_message: 'the ledger is being moved to another database'
+            });
+        }
+
         if (!req.query.p0 || !req.query.p1 || req.query.p2 === undefined) {
             return res.status(400).send({
                 api_status : 'fail',

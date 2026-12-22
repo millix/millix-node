@@ -4,6 +4,9 @@ import db from './database/database';
 import eventBus from './core/event-bus';
 import config from './core/config/config';
 import configLoader from './core/config/config-loader';
+import databaseChoice from './core/config/database-choice';
+import databaseMove from './database/move/move';
+import waiting from './api/waiting';
 import genesisConfig from './core/genesis/genesis-config';
 import request from 'request';
 import services from './core/services/services';
@@ -137,9 +140,11 @@ async function shutdownNode(signal) {
     if (!shutdown) {
         shutdown = true;
         console.log('\n[main] gracefully shutting down from', signal);
+        await databaseMove.stop();
         await services.stop();
         console.log('[main] closing all db connections');
         await db.close();
+        databaseMove.stopped();
         console.log('[main] all db connections closed');
 
         // A replacement process may have claimed this file during the drain.
@@ -154,6 +159,13 @@ async function shutdownNode(signal) {
 process.on('SIGINT', shutdownNode).on('SIGTERM', shutdownNode).on('unhandledRejection', (reason, p) => {
     console.error('[millix-node] unhandled rejection at promise:', reason);
 });
+
+// what started the node with a pid file starts it again when it ends
+if (pidFile) {
+    databaseMove.restart = () => shutdownNode('the switch of its database');
+}
+
+// resolves the process this one takes the place of, if any
 const checkPIDFile = () => {
     if (!pidFile) {
         console.log('pid file not in use');
@@ -171,6 +183,7 @@ const checkPIDFile = () => {
         fs.readFile(pidFile, 'utf-8', (err, data) => {
             let pid           = parseInt(data);
             let processKilled = false;
+            const replaced    = pid;
             if (Number.isInteger(pid)) {
                 try {
                     process.kill(pid);
@@ -181,7 +194,7 @@ const checkPIDFile = () => {
                 console.log('zombie process killed, pid:', pid);
             }
             fs.writeFile(pidFile, process.pid, () => {
-                setTimeout(() => resolve(), processKilled ? 1000 : 0);
+                setTimeout(() => resolve(replaced), processKilled ? 1000 : 0);
             });
         });
     });
@@ -190,11 +203,17 @@ const checkPIDFile = () => {
 logger.initialize().then(() => {
     console.log('starting millix-core');
     checkPIDFile()
+        .then(replaced => {
+            databaseChoice.load(dataFolder);
+            return waiting.during(() => databaseMove.finish(replaced));
+        })
+        .then(() => waiting.untilAnswered())
         .then(() => db.initialize())
         .then(() => configLoader.cleanConfigsFromDatabase())
         .then(() => configLoader.load(false))
         .then(() => services.initialize())
         .then(() => {
+            databaseMove.opened();
             logManager.logSize = 1000;
             if (config.MODE_TEST) {
                 request.post('http://' + config.NODE_TEST_HOST + ':' + config.NODE_TEST_PORT + '/ytgY8lWDDcEwL3PN', //node_register

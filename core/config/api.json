@@ -1088,6 +1088,51 @@
       "version_released": "1.27.0",
       "permission": "{\"require_identity\": true, \"private\": true}",
       "enable": true
+    },
+    {
+      "id": "VR8QJBuBjjzxKW8d",
+      "name": "get_database",
+      "description": "returns the database engine the node keeps its ledger in (sqlite or mysql) and the ledger's size, whether the user was asked which to use, the MySQL server kept (never its password), the old copy an earlier switch left, and how far a switch under way is",
+      "method": "GET",
+      "version_released": "1.28.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "EGRJNEFMsLzNq87h",
+      "name": "check_database_server",
+      "description": "tells whether the ledger can go to a MySQL server: its version, what the user may do there, and that no other ledger is in the way. it changes nothing",
+      "method": "POST",
+      "version_released": "1.28.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "BuNPbLwE5fIhdfI6",
+      "name": "switch_database",
+      "description": "moves the node's ledger to the other database engine, sqlite or mysql, and goes on there. the node runs while its ledger is copied, then ends itself to be started again on the new engine. until the last step the node is on the engine it had",
+      "method": "POST",
+      "version_released": "1.28.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "Kh0JwRfD5m65UGye",
+      "name": "cancel_database_switch",
+      "description": "stops a switch of the database engine that is under way: the node stays on the engine it has and the unfinished copy is removed",
+      "method": "POST",
+      "version_released": "1.28.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
+    },
+    {
+      "id": "lElx5PURXq3UrqI3",
+      "name": "delete_database_copy",
+      "description": "deletes the copy of the ledger that a switch of the database engine left on the engine it went from, never the ledger in use",
+      "method": "POST",
+      "version_released": "1.28.0",
+      "permission": "{\"require_identity\": true, \"private\": true}",
+      "enable": true
     }
   ]
 }

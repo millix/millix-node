@@ -309,13 +309,15 @@ export class Database {
     }
 
     /**
-     * makes the MySQL database if the server has none of that name
+     * makes the MySQL database if the server has none of that name. a switch
+     * between the engines names the server itself (connection): the node still
+     * runs on the other one
      */
-    static createMysqlDatabase(databaseName) {
+    static createMysqlDatabase(databaseName, connection = config.DATABASE_CONNECTION) {
         if (!/^[A-Za-z0-9_]+$/.test(databaseName)) {
             return Promise.reject(new Error(`[database] invalid mysql database name ${databaseName}`));
         }
-        const admin = new MysqlPool(config.DATABASE_CONNECTION, undefined, undefined, {size: 1});
+        const admin = new MysqlPool(connection, undefined, undefined, {size: 1});
         return admin.query(`CREATE DATABASE IF NOT EXISTS \`${databaseName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
                     .finally(() => admin.close());
     }
@@ -381,7 +383,7 @@ export class Database {
                 }
                 catch (err) {
                     if (err.code !== 'ER_DUP_KEYNAME') {
-                        throw new Error(`[database] ${scriptFile}: ${err.message}`);
+                        throw Object.assign(new Error(`[database] ${scriptFile}: ${err.message}`), {code: err.code});
                     }
                     await Database.rebuildMysqlIndexIfChanged(pool, statement);
                 }

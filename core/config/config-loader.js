@@ -10,6 +10,9 @@ import {NodeVersion} from '../utils/utils';
 class _ConfigLoader {
     constructor() {
         this.reservedConfigNameList = new Set([
+            // set at start (database-choice.js): a row of the config table must
+            // not change the engine under a running node
+            'DATABASE_ENGINE',
             'DATABASE_CONNECTION',
             'STORAGE_CONNECTION',
             'NODE_MILLIX_VERSION',
