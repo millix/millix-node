@@ -28,7 +28,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import sqlite3 from 'sqlite3';
-import {execFile} from 'child_process';
+import {execFile, execFileSync} from 'child_process';
 import {Worker} from 'worker_threads';
 import choice from '../../core/config/database-choice';
 import config from '../../core/config/config';
@@ -202,14 +202,28 @@ class CopyWorker {
 
 const wait = time => new Promise(resolve => setTimeout(resolve, time));
 
-const isRunning = pid => {
+// an ended process is still listed, in the state Z, until the one that started
+// it asks how it ended. Tangled does not ask as long as it runs
+const isLeftover = pid => {
+    try {
+        const state = process.platform === 'linux' ? fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop()
+                                                   : execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], {encoding: 'utf8'});
+        return state.trim().startsWith('Z');
+    }
+    catch (error) {
+        return false;
+    }
+};
+
+export const isRunning = pid => {
     try {
         process.kill(pid, 0);
-        return true;
     }
     catch (error) {
         return error.code === 'EPERM';
     }
+    // Windows lists none that has ended
+    return process.platform === 'win32' || !isLeftover(pid);
 };
 
 // when this computer was started (seconds). it moves a little when the clock is set
