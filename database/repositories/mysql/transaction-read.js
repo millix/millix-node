@@ -677,13 +677,19 @@ export default Base => class TransactionReadMysql extends Base {
                    .then(([row]) => amountOf(row.total));
     }
 
-    // the stats counts (get_stat_summary): MySQL keeps one transaction table, no shard_zero
+    // the stats counts (get_stat_summary): this shard's transactions and shard
+    // zero's, as on SQLite
+    _countLedger(where) {
+        const side = table => `(SELECT COUNT(*) FROM ${table}${where})`;
+        return this.database.query(`SELECT ${side('`transaction`')} + ${side(`${this.shardZero}.\`transaction\``)} AS total`).then(([row]) => amountOf(row.total) || 0);
+    }
+
     countAllTransactions() {
-        return this.database.query('SELECT COUNT(*) AS total FROM `transaction`').then(([row]) => amountOf(row.total) || 0);
+        return this._countLedger('');
     }
 
     countAllUnstableTransactions() {
-        return this.database.query('SELECT COUNT(*) AS total FROM `transaction` WHERE is_stable = 0').then(([row]) => amountOf(row.total) || 0);
+        return this._countLedger(' WHERE is_stable = 0');
     }
 
     // the transactions of the wallet's outputs no input spends: its outputs
