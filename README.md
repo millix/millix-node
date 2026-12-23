@@ -93,8 +93,9 @@ On the MySQL server, once (the node's user may make and use every database whose
 ```
 CREATE USER 'millix'@'%' IDENTIFIED BY '<a password>';
 GRANT ALL PRIVILEGES ON `millix%`.* TO 'millix'@'%';
+SET PERSIST log_bin_trust_function_creators = 1;
 ```
-Then build and start the node:
+The last line lets the node [go back to SQLite](#switching-a-node-between-sqlite-and-mysql) while it runs. Then build and start the node:
 ```
 npm install
 npm run dist:enterprise
@@ -110,19 +111,39 @@ At its first start the node makes its databases itself: the main database (`mill
 
 `docker/docker-compose.enterprise.yml` starts a MySQL server and a node that uses it.
 
-### Moving a node from SQLite to the enterprise version
+### Switching a node between SQLite and MySQL
 
-A node that has run on SQLite keeps its ledger when it moves: its SQLite databases are copied into MySQL, and it starts on them. With the MySQL server set up as above and the `MILLIX_DATABASE_*` settings pointing at it:
+A node goes from SQLite to MySQL, and back, with its ledger, from the API (`private`, with the node's identity). Both builds can do both.
 
-1. Stop the node.
-2. From the millix-node folder, copy its data folder's databases into MySQL:
-   ```
-   npx babel-node scripts/mysql/import-sqlite.js --folder <its data folder>
-   ```
-   It copies every table of the main, job engine and shard databases, then compares each table's row count on both sides. It refuses to copy into MySQL databases that already hold a ledger.
-3. Start the node on the same data folder with `MILLIX_DATABASE_ENGINE=mysql` (the enterprise build starts on MySQL by itself).
+| call | |
+|---|---|
+| `get_database` `VR8QJBuBjjzxKW8d` | the engine, the ledger's size, whether the user was asked which to use (`asked`, false at a first run), the MySQL server kept (never its password), the old copy, and how far a switch is |
+| `check_database_server` `EGRJNEFMsLzNq87h` | `p0` the server: whether the ledger can go there. Changes nothing |
+| `switch_database` `BuNPbLwE5fIhdfI6` | `p0` `sqlite` or `mysql`, `p1` the server: begins the switch, answers at once |
+| `cancel_database_switch` `Kh0JwRfD5m65UGye` | stops it; the node stays where it is |
+| `delete_database_copy` `lElx5PURXq3UrqI3` | deletes the ledger the switch left behind |
 
-The SQLite files are only read: they stay as they were, and the node can go back to them.
+The server is `{"host", "port", "socket", "user", "password", "database", "ssl", "ssl_ca"}`; what is left out takes the default in the table above. A refusal has a `reason` for a program and a sentence for the user.
+
+1. The ledger is copied while the node runs. Triggers note each row the node writes meanwhile, and those rows are copied again until none is left. Every copied row is compared with its source.
+2. The node ends itself, copies the last rows, compares the row counts and starts on the other engine. What started the node has to start it again, as Tangled does; a node started without `--pid-file` stays on and answers `needs_restart: true`.
+3. The ledger it left stays as the old copy: the SQLite files in `database_old/` in the data folder, or the databases on the server.
+
+Until step 2 is over the node is on the engine it had. A stop at any moment, a power cut included, loses nothing: the next start goes on, begins the copy again, or stays on the old engine.
+
+The choice is kept in the data folder, in `database.json`, and the MySQL password in `database_password`, both readable by the node's user only. `MILLIX_DATABASE_ENGINE`, or `DATABASE_ENGINE` in `environment.js`, comes before it, and then the calls refuse to change it.
+
+When the MySQL server does not answer at start, the node waits for it and answers the first three calls: `switch_database` then names where the server is now, or goes on with SQLite.
+
+To go back to SQLite the node makes triggers in its MySQL databases. A server with its binary log on, which is MySQL's default, allows that to the node's user after this, once:
+```
+SET PERSIST log_bin_trust_function_creators = 1;
+```
+Without it `switch_database` refuses with the reason `triggers`; with `p2` `true` it copies the ledger while the node is stopped, and needs no trigger.
+
+Not moved, because the node makes it again at every start: the job engine's database. The work queues and the validation proofs are SQLite files on both engines and stay where they are.
+
+`scripts/mysql/import-sqlite.js --folder <its data folder>` copies the ledger of a stopped node into MySQL from the command line, for a node whose engine is set by environment.
 
 ### What the enterprise version does differently
 
@@ -134,7 +155,7 @@ The SQLite files are only read: they stay as they were, and the node can go back
 
 ### Tests
 
-`npm test` runs on SQLite, and on MySQL with `MILLIX_DATABASE_ENGINE=mysql` and the settings above pointing at a test server. `test/engines` runs each repository on both engines on the same ledger and checks they answer the same.
+`npm test` runs on SQLite, and on MySQL with `MILLIX_DATABASE_ENGINE=mysql` and the settings above pointing at a test server. `test/engines` runs each repository on both engines on the same ledger and checks they answer the same. `test/engines/move.test.js` switches a ledger both ways while it is written to, and with the node killed at every stage; its first lines say what it needs.
 
 ## Node stat summary
 

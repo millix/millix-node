@@ -3,6 +3,7 @@ import wallet from '../../core/wallet/wallet';
 import network from '../../net/network';
 import peer from '../../net/peer';
 import Endpoint from '../endpoint';
+import databaseMove from '../../database/move/move';
 
 
 /**
@@ -22,6 +23,13 @@ class _4wR3kjTwwC67R94Z extends Endpoint {
      * @param res
      */
     handler(app, req, res) {
+        if (databaseMove.isMoving) {
+            return res.status(409).send({
+                api_status : 'fail',
+                api_message: 'the ledger is being moved to another database'
+            });
+        }
+
         wallet.stop();
         network.stop();
         peer.stop();

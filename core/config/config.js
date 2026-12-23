@@ -1110,8 +1110,9 @@ export const NETWORK_SHORT_TIME_WAIT_MAX                       = 1500;
 // the database the node keeps its ledger in. 'sqlite' is the normal version:
 // files in the data folder. 'mysql' is the enterprise version: a MySQL server
 // (8.0.19 or newer). the build sets the default (npm run dist: sqlite, npm run
-// dist:enterprise: mysql); MILLIX_DATABASE_ENGINE, DATABASE_ENGINE in
-// core/config/environment.js or --database-engine change it at start.
+// dist:enterprise: mysql); the user's choice kept in the data folder
+// (core/config/database-choice.js) comes before it, and MILLIX_DATABASE_ENGINE
+// or DATABASE_ENGINE in core/config/environment.js before both.
 export const DATABASE_ENGINE_LIST                              = [
     'sqlite',
     'mysql'
@@ -1120,6 +1121,9 @@ export const DATABASE_ENGINE_DEFAULT                           = typeof __MILLIX
 export const DATABASE_ENGINE                                   = DATABASE_ENGINE_LIST.includes(process.env.MILLIX_DATABASE_ENGINE) ? process.env.MILLIX_DATABASE_ENGINE
                                                                                                                                   : environment && DATABASE_ENGINE_LIST.includes(environment['DATABASE_ENGINE']) ? environment['DATABASE_ENGINE']
                                                                                                                                                                                                               : DATABASE_ENGINE_DEFAULT;
+// whether the environment or environment.js names the engine: the choice kept
+// in the data folder (database-choice.js) then changes nothing
+export const isDatabaseEngineFixed                             = () => DATABASE_ENGINE_LIST.includes(process.env.MILLIX_DATABASE_ENGINE) || !!environment && DATABASE_ENGINE_LIST.includes(environment['DATABASE_ENGINE']);
 export const DATABASE_CONNECTION                               = {};
 export const STORAGE_CONNECTION                                = {};
 export const MILLIX_CIRCULATION                                = 9e15;
@@ -1189,6 +1193,8 @@ export function setDatabaseEngine(target, engine) {
         connection.SCRIPT_MIGRATION_SHARD_DIR    = './scripts/migration/shard';
     }
     else {
+        // the scripts are chosen by kind (Database.mysqlScripts)
+        ['MAX_CONNECTIONS', 'SCRIPT_INIT_MILLIX', 'SCRIPT_INIT_MILLIX_SHARD', 'SCRIPT_INIT_MILLIX_JOB_ENGINE', 'SCRIPT_MIGRATION_DIR', 'SCRIPT_MIGRATION_SHARD_DIR'].forEach(name => delete connection[name]);
         const env                                = process.env;
         connection.HOST                          = connection.HOST || env.MILLIX_DATABASE_HOST || '127.0.0.1';
         connection.PORT                          = connection.PORT || parseInt(env.MILLIX_DATABASE_PORT) || 3306;

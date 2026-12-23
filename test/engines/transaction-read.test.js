@@ -103,6 +103,14 @@ test('getWalletBalance', async(t) => {
     assert.strictEqual(await equal(SHARD_ZERO, 'getWalletBalance', 'no-such-wallet', true), 0);
 });
 
+// each counts this shard's and shard zero's
+test('countAllTransactions, countAllUnstableTransactions', async(t) => {
+    const all     = await equal('transaction', 'countAllTransactions');
+    const pending = await equal('transaction', 'countAllUnstableTransactions');
+    t.diagnostic(`${all} transactions, ${pending} unstable`);
+    assert.ok(all > 0);
+});
+
 test('getAddressBalance', async(t) => {
     const stable  = await equal(SHARD_ZERO, 'getAddressBalance', busyAddress, true);
     const pending = await equal(SHARD_ZERO, 'getAddressBalance', busyAddress, false);

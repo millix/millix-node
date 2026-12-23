@@ -80,29 +80,25 @@ module.exports = {
                     from: 'node_modules/sqlite3/build/**/node_sqlite3.node',
                     to  : 'build/node_sqlite3.node'
                 },
-                // the enterprise version makes its databases at its first
-                // start from these, read beside the built file: each
-                // database's schema, the stored procedures and the indexes
-                // (scripts/mysql), and its schema changes
-                // (scripts/migration/mysql)
-                ...(databaseEngine === 'mysql' ? [
-                    {
-                        from: 'scripts/mysql/schema',
-                        to  : 'scripts/mysql/schema'
-                    },
-                    {
-                        from: 'scripts/mysql/procedures',
-                        to  : 'scripts/mysql/procedures'
-                    },
-                    {
-                        from: 'scripts/mysql/indexes',
-                        to  : 'scripts/mysql/indexes'
-                    },
-                    {
-                        from: 'scripts/migration/mysql',
-                        to  : 'scripts/migration/mysql'
-                    }
-                ] : [])
+                // what a node makes its databases from, read beside the built
+                // file. both builds have both engines': either can be switched
+                // to the other (database/move). MySQL: each database's schema,
+                // the stored procedures and the indexes; SQLite: the scripts
+                // that make each file; and the schema changes of both
+                ...[
+                    'scripts/mysql/schema',
+                    'scripts/mysql/procedures',
+                    'scripts/mysql/indexes',
+                    'scripts/migration'
+                ].map(folder => ({
+                    from       : folder,
+                    to         : folder,
+                    globOptions: {ignore: ['**/*.js']}
+                })),
+                {
+                    from: 'scripts/initialize-*-sqlite3.sql',
+                    to  : 'scripts/[name][ext]'
+                }
             ]
         })
     ]
