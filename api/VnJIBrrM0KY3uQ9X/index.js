@@ -169,6 +169,15 @@ class _VnJIBrrM0KY3uQ9X extends Endpoint {
                     api_status : 'fail',
                     api_message: e?.error || e
                 });
+                if (e?.error) {
+                    // what the wallet does when its own payment is refused:
+                    // without it the output stays listed as unspent, and the
+                    // app pays with it again
+                    wallet.onPaymentRefused({
+                        ...e,
+                        transaction_list: transactionList
+                    });
+                }
             });
         }
         catch (e) {

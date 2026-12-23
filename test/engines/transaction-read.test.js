@@ -442,10 +442,12 @@ test('listTransactionOutput', async(t) => {
         'transaction_output.status!'         : 3,
         'transaction_output.address_not-like': ['%0c0%', '%0d0%']
     }, 'amount, transaction_output.transaction_id, output_position', 128);
+    const free          = await equal(SHARD_ZERO, 'listTransactionOutput', {address_key_identifier: made.ledger.busyWallet, is_spent: 0}, 'amount, transaction_output.transaction_id, output_position', 128, true);
+    const everyFree     = await equal(SHARD_ZERO, 'listTransactionOutput', undefined, 'amount, transaction_output.transaction_id, output_position', 128, true);
     const toAddress     = await equal(SHARD_ZERO, 'listTransactionOutput', {'transaction_output.address': busyAddress, is_spent: 0, is_double_spend: 0});
     const like          = await equal(SHARD_ZERO, 'listTransactionOutput', {'`transaction`.transaction_id': id, address_like: '%0A0%', is_spent: 0});
     t.diagnostic(`outputs: ${byTransaction.length} of a transaction, ${unspent.length} unspent of the wallet, ${toAddress.length} to its address, ${like.length} by a pattern`);
-    assert.ok(byTransaction.length > 0 && unspent.length > 0 && toAddress.length > 0 && like.length > 0);
+    assert.ok(byTransaction.length > 0 && unspent.length > 0 && free.length > 0 && everyFree.length > 0 && toAddress.length > 0 && like.length > 0);
     assert.ok(unspent.every(row => !('row_cursor' in row)));
 });
 

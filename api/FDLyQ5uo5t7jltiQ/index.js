@@ -1,5 +1,6 @@
 import database from '../../database/database';
 import Endpoint from '../endpoint';
+import wallet from '../../core/wallet/wallet';
 import _ from 'lodash';
 
 
@@ -13,7 +14,10 @@ class _FDLyQ5uo5t7jltiQ extends Endpoint {
 
     /**
      * returns records from table transaction_output that match the provided
-     * parameters.  it returns the newest records by default
+     * parameters.  it returns the newest records by default. the unspent
+     * ones (p10=0) are those a payment can spend, as the balances count them:
+     * an output a stored spend still holds, or a proxy refused a payment of
+     * this run, is left out whatever its is_spent flag says
      * @param app
      * @param req (p0: transaction_id, p1: date_begin, p2: date_end, p3:
      *     address_key_identifier, p4: is_double_spend, p5:
@@ -27,6 +31,7 @@ class _FDLyQ5uo5t7jltiQ extends Endpoint {
         const orderBy = req.query.p13 || 'create_date desc';
         const limit   = parseInt(req.query.p14) || 1000;
         const shardID = req.query.p15 || undefined;
+        const unspent = String(req.query.p10) === '0';
         database.applyShards((dbShardID) => {
             const transactionRepository = database.getRepository('transaction', dbShardID);
             if (!transactionRepository) {
@@ -48,8 +53,12 @@ class _FDLyQ5uo5t7jltiQ extends Endpoint {
                 spent_date_end                        : req.query.p12,
                 'transaction_output.shard_id'         : shardID,
                 '`transaction`.status!'               : 3,
-            }, orderBy, limit);
+            }, orderBy, limit, unspent);
         }, orderBy, limit, shardID)
+                .then(data => !unspent ? data : data.filter(output => !wallet.isProxyHeldOutput({
+                    output_transaction_id: output.transaction_id,
+                    output_position      : output.output_position
+                })))
                 .then(data => res.send(_.uniqBy(data, i => `${i.transaction_id}_${i.output_position}`)))
                 .catch(e => res.send({
                     api_status : 'fail',

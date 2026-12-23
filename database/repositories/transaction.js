@@ -2267,12 +2267,17 @@ export default class Transaction {
         });
     }
 
-    listTransactionOutput(where, orderBy, limit) {
+    /**
+     * @param notHeld leaves out the outputs a stored spend still holds
+     * (live-spend.js)
+     */
+    listTransactionOutput(where, orderBy, limit, notHeld = false) {
         return new Promise((resolve, reject) => {
             let {
                     sql,
                     parameters
-                } = Database.buildQuery('SELECT transaction_output.*, `transaction`.transaction_date, `transaction`.create_date as transaction_create_date, `transaction`.status as transaction_status FROM `transaction_output` INNER JOIN `transaction` ON transaction_output.transaction_id = `transaction`.transaction_id', where, orderBy, limit);
+                } = Database.buildQuery('SELECT transaction_output.*, `transaction`.transaction_date, `transaction`.create_date as transaction_create_date, `transaction`.status as transaction_status FROM `transaction_output` INNER JOIN `transaction` ON transaction_output.transaction_id = `transaction`.transaction_id' +
+                                        (notHeld ? ` AND ${this._noLiveSpend('transaction_output')}` : ''), where, orderBy, limit);
             this.database.all(sql,
                 parameters, (err, rows) => {
                     if (err) {
