@@ -510,15 +510,7 @@ class Wallet {
                         this._transactionSendInterrupt = false;
                         unlock();
                         reject(e);
-                        const source = sourceToRecheck(e);
-                        if (source) {
-                            this.resetValidation([source]).then(_ => _);
-                            this._doWalletUpdate();
-                        }
-                        const held = proxyHeldOutput(e);
-                        if (held) {
-                            this._onProxyHeldOutput(held).then(_ => _);
-                        }
+                        this.onPaymentRefused(e);
 
                         if (e?.error === 'transaction_proxy_rejected') {
                             const ws = _.sample(network.registeredClients);
@@ -527,6 +519,25 @@ class Wallet {
                     });
             });
         });
+    }
+
+    /**
+     * a payment was refused: the source the refusal names is checked again
+     * (sourceToRecheck), and the output a proxy holds spent stays out of
+     * payments (proxyHeldOutput). for the payments this wallet makes and for
+     * those an app signs and sends through the api (VnJIBrrM0KY3uQ9X)
+     * @param error the rejection, with the payment in transaction_list
+     */
+    onPaymentRefused(error) {
+        const source = sourceToRecheck(error);
+        if (source) {
+            this.resetValidation([source]).then(_ => _);
+            this._doWalletUpdate();
+        }
+        const held = proxyHeldOutput(error);
+        if (held) {
+            this._onProxyHeldOutput(held).then(_ => _);
+        }
     }
 
     // whether a proxy refused a payment of this output this run

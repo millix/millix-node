@@ -12,6 +12,9 @@ import network from '../net/network';
 import peer from '../net/peer';
 import aggregation from '../api/kC5N9Tz06b2rA4Pg/index';
 import sendWithData from '../api/XQmpDjEVF691r2gX/index';
+import listOutput from '../api/FDLyQ5uo5t7jltiQ/index';
+import sendSigned from '../api/VnJIBrrM0KY3uQ9X/index';
+import walletUtils from '../core/wallet/wallet-utils';
 import {walletErrorMessage} from '../api/api-error';
 import {compareOutput} from '../core/wallet/free-output';
 import {spendRules} from './helper';
@@ -427,6 +430,92 @@ describe('an output marked unspent that a stored spend still holds', () => {
         assert.ok(!after.page.includes(spent) && !after.all.includes(spent));
         assert.equal(after.count, without.count + received.length);
         assert.equal(after.balance, without.balance + _.sumBy(received, 'amount'));
+    });
+});
+
+// an app that keeps its own keys picks its outputs from list_transaction_output,
+// signs, and sends through send_transaction. a proxy refused its payment for an
+// output already spent on the network; the node listed the output as unspent
+// still, and the app paid with it again
+describe('an app that pays with its own keys', () => {
+    const keyOf = o => `${o.transaction_id}:${o.output_position}`;
+
+    const unspent = (owner, query = {p3: owner, p10: '0'}) =>
+        new Promise(send => listOutput.handler(null, {query}, {send})).then(list => list.map(keyOf).sort());
+
+    test('is listed as unspent only the outputs no stored spend holds; every other list is as it was', {timeout: 30000}, async t => {
+        const {address, funding, input, refresh, markInvalid, update} = await setup(t);
+        t.mock.method(console, 'log', () => {});
+        const owner  = address.address_key_identifier;
+        const unmark = () => update('UPDATE transaction_output SET is_spent = 0, spent_date = NULL WHERE transaction_id = ?', funding.transaction_id);
+        const spent  = keyOf(output(funding));
+        const base   = await unspent(owner);
+        assert.ok(base.includes(spent));
+
+        const spend = await refresh([input(funding)]);
+        await unmark();
+        const listed = await unspent(owner);
+        assert.ok(!listed.includes(spent) && listed.includes(keyOf(output(funding, 1))));
+        // without p10, or asked for one transaction, nothing is left out
+        assert.ok((await unspent(owner, {p3: owner})).includes(spent));
+        assert.ok((await unspent(owner, {p0: funding.transaction_id})).includes(spent));
+
+        await markInvalid(spend);
+        await unmark();
+        assert.deepEqual(await unspent(owner), base);
+    });
+
+    // a proxy that refuses: the api's answer to a payment, for a refusal
+    const refusing = t => {
+        t.mock.method(console, 'log', () => {});
+        t.mock.method(walletUtils, 'verifyTransaction', async () => [true]);
+        t.mock.method(network, 'getNodeSocket', () => ({nodeID: 'proxy'}));
+        const proxy = t.mock.method(peer, 'transactionProxy', () => {});
+        return (payment, refusal) => {
+            proxy.mock.mockImplementation(() => Promise.reject(refusal));
+            return new Promise(send => sendSigned.handler(null, {method: 'POST', body: {p0: [payment]}}, {send}));
+        };
+    };
+
+    test('is not listed an output a proxy refused its payment for, though this node stores no spend of it', {timeout: 30000}, async t => {
+        const {address, funding} = await setup(t);
+        const owner   = address.address_key_identifier;
+        const refused = {output_transaction_id: funding.transaction_id, output_position: 0};
+        t.after(() => wallet._proxyHeldOutputs.delete(`${funding.transaction_id}_0`));
+        const resolve = t.mock.method(walletTransactionConsensus, 'resolveOutput', async () => ({spender_list: []}));
+        const request = t.mock.method(peer, 'transactionOutputSpendRequest', async () => ({transaction_list: []}));
+        const payment = {transaction_id: 'payment', node_id_proxy: 'proxy', transaction_input_list: [refused]};
+        const base    = await unspent(owner);
+        assert.deepEqual(await refusing(t)(payment, {
+            error: 'transaction_proxy_rejected',
+            data : {cause: 'transaction_double_spend', transaction_id_fail: 'payment', transaction_input_double_spend: refused}
+        }), {api_status: 'fail', api_message: 'transaction_proxy_rejected'});
+        assert.deepEqual(await unspent(owner), base.filter(key => key !== keyOf(output(funding))));
+        // settled as the wallet settles its own: the peers are asked for the spend
+        await new Promise(setImmediate);
+        assert.deepEqual(resolve.mock.calls.map(call => call.arguments), [[refused, {reason: 'proxy'}]]);
+        assert.deepEqual(request.mock.calls.map(call => call.arguments), [[funding.transaction_id, 0]]);
+    });
+
+    test('keeps its outputs when its payment is refused for another reason', async t => {
+        const send  = refusing(t);
+        const hold  = t.mock.method(wallet, '_onProxyHeldOutput', async () => {});
+        const reset = t.mock.method(wallet, 'resetValidation', async () => {});
+        t.mock.method(wallet, '_doWalletUpdate', () => {});
+        const payment = {transaction_id: 'payment', node_id_proxy: 'proxy', transaction_input_list: [{output_transaction_id: 'source', output_position: 0}]};
+        for (const refusal of [
+            {error: 'proxy_time_limit_exceed'},
+            {error: 'proxy_network_error'},
+            {error: 'transaction_proxy_rejected', data: {cause: 'peer_error', transaction_id_fail: 'source'}},
+            'proxy_unavailable'
+        ]) {
+            assert.deepEqual(await send(payment, refusal), {api_status: 'fail', api_message: refusal.error || refusal});
+        }
+        assert.equal(hold.mock.callCount(), 0);
+        assert.equal(reset.mock.callCount(), 0);
+        // a source the proxy finds invalid is checked again, as for the wallet's own
+        await send(payment, {error: 'transaction_proxy_rejected', data: {cause: 'transaction_invalid', transaction_id_fail: 'source'}});
+        assert.deepEqual(reset.mock.calls.map(call => call.arguments[0]), [['source']]);
     });
 });
 

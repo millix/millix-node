@@ -657,12 +657,14 @@ export default Base => class TransactionReadMysql extends Base {
     // outputs with their transaction's date, create_date and status, by a
     // where (whereOf); read by the index of the filter given (the key,
     // transaction_output_wallet_balance, transaction_output_address_balance),
-    // each transaction by its key
-    listTransactionOutput(where, orderBy, limit) {
+    // each transaction by its key. notHeld leaves out the outputs a stored
+    // spend still holds (live-spend.js)
+    listTransactionOutput(where, orderBy, limit, notHeld = false) {
         const filter = whereOf(where);
         return this.database.query(
             `SELECT ${columnsOf('transaction_output', OUTPUT_COLUMNS)}, \`transaction\`.transaction_date, \`transaction\`.create_date AS transaction_create_date, \`transaction\`.status AS transaction_status ` +
             'FROM transaction_output INNER JOIN `transaction` ON transaction_output.transaction_id = `transaction`.transaction_id' +
+            (notHeld ? ` AND ${this._noLiveSpend('transaction_output')}` : '') +
             filter.sql + (orderBy ? ` ORDER BY ${orderBy}` : '') + (limit ? ' LIMIT ?' : ''),
             limit ? [...filter.parameters, Number(limit)] : filter.parameters
         );
