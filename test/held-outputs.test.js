@@ -431,6 +431,55 @@ describe('an output marked unspent that a stored spend still holds', () => {
         assert.equal(after.count, without.count + received.length);
         assert.equal(after.balance, without.balance + _.sumBy(received, 'amount'));
     });
+
+    // An aggregation of 95 outputs was ruled a double spend for one of them.
+    // The ruling marks its outputs and leaves its inputs status 2, so it
+    // still held the others, and they were missing from the balance.
+    test('counts again once its spend is ruled a double spend of another output, until that ruling is taken back', {timeout: 30000}, async t => {
+        const {main, address, funding, input, refresh, consensus, update} = await setup(t);
+        t.mock.method(console, 'log', () => {});
+        const owner = address.address_key_identifier;
+        const free  = () => update('UPDATE transaction_output SET is_spent = 0, spent_date = NULL WHERE transaction_id = ? AND output_position = 0', funding.transaction_id);
+        const kept  = keyOf(output(funding));
+        const lost  = keyOf(output(funding, 1));
+        const state = async () => ({
+            page   : (await main.listFreeOutputPage(owner, {limit: 10})).map(keyOf).sort(),
+            all    : (await main.getFreeOutput(owner)).map(keyOf).sort(),
+            count  : await main.countWalletFreeOutput(owner),
+            balance: await main.getWalletBalance(owner, true),
+            address: await main.getAddressBalance(paid, true)
+        });
+        const {address: paid} = (await main.getFreeOutput(owner)).find(item => keyOf(item) === kept);
+
+        // another payment of the second output is final
+        const winner = await refresh([input(funding, 1)]);
+        await consensus._persistValid(winner.transaction_id, winner);
+        await update('UPDATE transaction_output SET is_spent = 1 WHERE transaction_id = ? AND output_position = 1', funding.transaction_id);
+        const base = await state();
+        assert.ok(base.page.includes(kept) && !base.page.includes(lost));
+
+        // the aggregation spends both: it holds the first while undecided
+        const loser = await refresh([input(funding), input(funding, 1)]);
+        await free();
+        const held = await state();
+        assert.deepEqual(held, {
+            page   : base.page.filter(key => key !== kept),
+            all    : base.all.filter(key => key !== kept),
+            count  : base.count - 1,
+            balance: base.balance - input(funding).amount,
+            address: base.address - input(funding).amount
+        });
+
+        // ruled a double spend of the second: the first is free and counted
+        await main.updateTransactionAsDoubleSpend(loser.transaction_id, input(funding, 1));
+        await free();
+        assert.deepEqual(await state(), base);
+
+        // back to pending: held again
+        await main.resetTransaction(loser.transaction_id, 'test');
+        await free();
+        assert.deepEqual(await state(), held);
+    });
 });
 
 // an app that keeps its own keys picks its outputs from list_transaction_output,
